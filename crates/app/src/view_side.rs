@@ -373,18 +373,21 @@ impl StrataApp {
         }
         ui.add_space(12.0);
         // ---- filters, when there is more than one group to choose from
-        let groups = [Safety::Safe, Safety::Rebuild, Safety::Review, Safety::Info].iter().filter(|s| cards.iter().any(|&ii| a.insights[ii].safety == **s)).count();
-        if groups < 2 {
+        let kinds = |m: u8, ii: usize| m | 1 << a.insights[ii].safety as u8;
+        let groups = cards.iter().fold(0, |m, &ii| kinds(m, ii)).count_ones();
+        // the filter is about the whole drive: a part of it with one kind of card keeps it
+        if (0..a.insights.len()).fold(0, kinds).count_ones() < 2 {
             self.filter = None;
         }
+        let chips = groups >= 2 || self.filter.is_some();
         let any_open = cards.iter().any(|&ii| self.open_cards.contains(&a.insights[ii].id));
-        if groups >= 2 || any_open {
+        if chips || any_open {
             ui.horizontal_wrapped(|ui| {
                 ui.spacing_mut().item_spacing.x = 6.0;
                 // click a chip to show only that kind of card, again to show all
                 let opts: [(Option<Safety>, &str); 4] =
                     [(Some(Safety::Safe), "Safe to clean"), (Some(Safety::Rebuild), "Rebuildable"), (Some(Safety::Review), "Review first"), (Some(Safety::Info), "Good to know")];
-                for (f, label) in opts.into_iter().filter(|_| groups >= 2) {
+                for (f, label) in opts.into_iter().filter(|_| chips) {
                     let on = self.filter == f;
                     let g = ui.fonts_mut(|fo| fo.layout_no_wrap(label.to_string(), font_semi(11.5), Color32::PLACEHOLDER));
                     let (r, resp) = ui.allocate_exact_size(vec2(g.size().x + 16.0, 24.0), Sense::click());
@@ -413,6 +416,16 @@ impl StrataApp {
                     if widgets::link(ui, &pal, None, "Collapse all", 12.0).on_hover_text("Close every open card").clicked() {
                         self.open_cards.clear();
                     }
+                }
+            });
+        }
+        if self.filter.is_some_and(|f| !cards.iter().any(|&ii| a.insights[ii].safety == f)) {
+            ui.add_space(10.0);
+            let what = if scoped { format!("Nothing of this kind {inside} {}.", display_name(&tree, scope)) } else { "Nothing of this kind here.".into() };
+            ui.horizontal_wrapped(|ui| {
+                ui.label(egui::RichText::new(what).font(font(12.0)).color(pal.text3));
+                if widgets::link(ui, &pal, None, "Show all", 12.0).clicked() {
+                    self.filter = None;
                 }
             });
         }
