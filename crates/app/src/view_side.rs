@@ -493,8 +493,8 @@ impl StrataApp {
                 }
             });
             ui.add_space(4.0);
-            // biggest first, by what the card shows in this scope
-            let size = |ii: usize| if scoped { sc.bytes[ii] } else { a.insights[ii].bytes };
+            // biggest first, by what the card shows (large files by what deleting them frees)
+            let size = |ii: usize| if !scoped && a.insights[ii].category == Category::LargeFiles { a.insights[ii].bytes } else { sc.bytes[ii] };
             list.sort_by(|&x, &y| size(y).cmp(&size(x)).then_with(|| a.insights[y].score.partial_cmp(&a.insights[x].score).unwrap_or(std::cmp::Ordering::Equal)));
             for ii in list {
                 let top = ui.cursor().min.y;
