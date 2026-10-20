@@ -728,7 +728,7 @@ impl StrataApp {
                 let it = &ins.items[i];
                 let sel = self.item_selected(vi, ins, i);
                 let m = self.mode_of(vi, ins, i);
-                let (clean, bytes) = how(it, m);
+                let bytes = how(it, m).1;
                 // items with other clean modes show the one picked on the second line
                 let modes = !it.alts.is_empty();
                 let one_line = it.note.is_empty() && !modes;
@@ -766,15 +766,9 @@ impl StrataApp {
                 }
                 let shown = if bytes > 0 || it.size == 0 { bytes } else { it.size };
                 ui.painter().text(pos2(r.max.x - 4.0, ty), Align2::RIGHT_TOP, if shown > 0 { fmt::size(shown) } else { String::new() }, font_semi(12.0), pal.text);
-                // hard links the deletion leaves behind (`shared` is about the item's own mode)
-                let shared = if m == 0 {
-                    it.shared
-                } else if matches!(clean, Clean::Delete | Clean::Contents) {
-                    it.size.saturating_sub(bytes)
-                } else {
-                    0
-                };
-                if shared > (64 << 20) {
+                // hard links the deletion leaves behind: known for the item's own mode only
+                // (another mode's size also leaves out the items inside)
+                if m == 0 && it.shared > (64 << 20) {
                     ui.painter().text(pos2(r.max.x - 4.0, r.min.y + 19.0), Align2::RIGHT_TOP, format!("of {}", fmt::size(it.size)), font(10.5), pal.text3);
                 }
                 let node = it.node;
