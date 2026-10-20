@@ -604,19 +604,23 @@ impl StrataApp {
             ui.add_space(10.0);
             let room = around_list.map_or(f32::INFINITY, |a| screen_h - 24.0 - a);
             let list_h = (screen_h * 0.42).clamp(160.0, 460.0).min(room.max(72.0));
-            // ticked / total entries and ticked bytes, for the whole list and per insight
-            let mut groups: rustc_hash::FxHashMap<&str, (usize, usize, u64)> = rustc_hash::FxHashMap::default();
+            // ticked / total entries, ticked bytes deleted and ticked bytes commands may free (a
+            // guess the delete button leaves out), for the whole list and per insight
+            let mut groups: rustc_hash::FxHashMap<&str, (usize, usize, u64, u64)> = rustc_hash::FxHashMap::default();
             for e in &plan.entries {
                 let g = groups.entry(e.group.as_str()).or_default();
                 g.1 += 1;
                 if e.on {
                     g.0 += 1;
-                    // what commands free is a guess; the delete button leaves it out too
-                    g.2 += if matches!(e.mode, Clean::Command) { 0 } else { e.bytes };
+                    if matches!(e.mode, Clean::Command) {
+                        g.3 += e.bytes;
+                    } else {
+                        g.2 += e.bytes;
+                    }
                 }
             }
-            let all = groups.values().fold((0, 0, 0), |a, g| (a.0 + g.0, a.1 + g.1, a.2 + g.2));
-            let groups: rustc_hash::FxHashMap<String, (usize, usize, u64)> =
+            let all = groups.values().fold((0, 0, 0, 0), |a, g| (a.0 + g.0, a.1 + g.1, a.2 + g.2, a.3 + g.3));
+            let groups: rustc_hash::FxHashMap<String, (usize, usize, u64, u64)> =
                 if groups.len() > 1 { groups.into_iter().map(|(k, v)| (k.to_string(), v)).collect() } else { Default::default() };
             let mut tick: Option<(Option<String>, bool)> = None;
             egui::Frame::new().fill(pal.card).stroke(Stroke::new(1.0, pal.border_soft)).corner_radius(CornerRadius::same(8)).inner_margin(Margin::same(6)).show(ui, |ui| {
@@ -1032,7 +1036,7 @@ fn clock(secs: f64) -> String {
 
 /// A row that ticks or unticks a set of entries: a three-state checkbox, its
 /// label and "ticked of total · bytes ticked for deletion". True when clicked.
-fn tick_row(ui: &mut egui::Ui, pal: &crate::theme::Pal, label: &str, (on, total, bytes): (usize, usize, u64), f: egui::FontId, color: Color32) -> bool {
+fn tick_row(ui: &mut egui::Ui, pal: &crate::theme::Pal, label: &str, (on, total, bytes, cmd): (usize, usize, u64, u64), f: egui::FontId, color: Color32) -> bool {
     let (r, resp) = ui.allocate_exact_size(vec2(ui.available_width(), 26.0), Sense::click());
     if resp.hovered() {
         ui.painter().rect_filled(r, CornerRadius::same(5), pal.hover);
@@ -1045,7 +1049,13 @@ fn tick_row(ui: &mut egui::Ui, pal: &crate::theme::Pal, label: &str, (on, total,
     } else {
         widgets::check(ui, pal, on > 0, cb, resp.hovered());
     }
-    let stat = if bytes > 0 { format!("{on} of {total} · {}", fmt::size(bytes)) } else { format!("{on} of {total}") };
+    let mut stat = format!("{on} of {total}");
+    match (bytes, cmd) {
+        (0, 0) => {}
+        (b, 0) => stat.push_str(&format!(" · {}", fmt::size(b))),
+        (0, c) => stat.push_str(&format!(" · up to {} via commands", fmt::size(c))),
+        (b, c) => stat.push_str(&format!(" · {} + up to {} via commands", fmt::size(b), fmt::size(c))),
+    }
     let sr = ui.painter().text(pos2(r.max.x - 6.0, r.center().y), Align2::RIGHT_CENTER, stat, font(11.5), pal.text3);
     widgets::text_trunc(ui, pos2(r.min.x + 30.0, r.center().y), Align2::LEFT_CENTER, label, f, color, sr.min.x - r.min.x - 42.0);
     resp.on_hover_cursor(egui::CursorIcon::PointingHand).clicked()
