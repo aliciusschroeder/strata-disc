@@ -916,7 +916,7 @@ impl<'a> Ctx<'a> {
                 score: 0.0,
             });
         }
-        out.extend(self.extra.drain(..));
+        out.append(&mut self.extra);
         if self.docker_desktop {
             // With Docker Desktop's WSL integration the distro's `docker` talks to
             // Docker Desktop, so /var/lib/docker belongs to a separate engine.

@@ -4,6 +4,9 @@ version.workspace = true
 edition.workspace = true
 description = "Strata - fast disk space analyzer for Windows and WSL"
 
+[lints]
+workspace = true
+
 [[bin]]
 name = "strata"
 path = "src/main.rs"

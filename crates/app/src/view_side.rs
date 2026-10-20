@@ -526,10 +526,8 @@ impl StrataApp {
                 let node = it.node;
                 resp.context_menu(|ui| self.node_menu(ui, t, node));
             }
-            if n > limit {
-                if ui.add(egui::Label::new(egui::RichText::new(format!("Show all {n}")).font(font_semi(12.0)).color(pal.accent)).sense(Sense::click())).clicked() {
-                    self.show_all_items.insert(ins.id.clone());
-                }
+            if n > limit && ui.add(egui::Label::new(egui::RichText::new(format!("Show all {n}")).font(font_semi(12.0)).color(pal.accent)).sense(Sense::click())).clicked() {
+                self.show_all_items.insert(ins.id.clone());
             }
             if ins.category == Category::LargeFiles
                 && ui.add(egui::Label::new(egui::RichText::new("List every file over 500 MB").font(font_semi(12.0)).color(pal.accent)).sense(Sense::click())).clicked()

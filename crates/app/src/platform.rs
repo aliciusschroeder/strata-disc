@@ -391,28 +391,25 @@ pub fn scan_drive(d: &Drive, elevated: bool, prog: &Progress) -> Result<Tree, St
     let builder: TreeBuilder = {
         let mut b: Option<TreeBuilder> = None;
         if d.fs.eq_ignore_ascii_case("NTFS") && elevated {
-            match strata_core::win::WinVolume::open(d.letter) {
-                Ok(vol) => {
-                    use strata_core::ntfs::VolumeReader;
-                    let io = if vol.rotational() { 1 } else { 8 };
-                    let parse = std::thread::available_parallelism().map(|n| n.get()).unwrap_or(4);
-                    match strata_core::ntfs::scan(&vol, &name, prog, io, parse) {
-                        Ok(s) => {
-                            info.method = ScanMethod::Mft;
-                            info.records = s.records;
-                            info.bytes_read = s.bytes_read;
-                            info.serial = s.serial;
-                            b = Some(s.builder);
+            if let Ok(vol) = strata_core::win::WinVolume::open(d.letter) {
+                use strata_core::ntfs::VolumeReader;
+                let io = if vol.rotational() { 1 } else { 8 };
+                let parse = std::thread::available_parallelism().map(|n| n.get()).unwrap_or(4);
+                match strata_core::ntfs::scan(&vol, &name, prog, io, parse) {
+                    Ok(s) => {
+                        info.method = ScanMethod::Mft;
+                        info.records = s.records;
+                        info.bytes_read = s.bytes_read;
+                        info.serial = s.serial;
+                        b = Some(s.builder);
+                    }
+                    Err(e) => {
+                        if e.kind() == std::io::ErrorKind::Interrupted {
+                            return Err("cancelled".into());
                         }
-                        Err(e) => {
-                            if e.kind() == std::io::ErrorKind::Interrupted {
-                                return Err("cancelled".into());
-                            }
-                            prog.cancel.store(false, Ordering::Relaxed);
-                        }
+                        prog.cancel.store(false, Ordering::Relaxed);
                     }
                 }
-                Err(_) => {}
             }
         }
         match b {

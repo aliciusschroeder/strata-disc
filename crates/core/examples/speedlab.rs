@@ -83,7 +83,7 @@ fn ui_costs(label: &str, t: &Tree) {
     let big = (0..t.nodes.len() as u32).filter(|&i| t.node(i).flags & flags::IN_USE != 0).max_by_key(|&i| t.node(i).child_count).unwrap();
     let s = Instant::now();
     let mut kids: Vec<u32> = t.children(big).to_vec();
-    kids.sort_by(|&a, &b| t.name(a).to_lowercase().cmp(&t.name(b).to_lowercase()));
+    kids.sort_by_key(|&a| t.name(a).to_lowercase());
     println!("rebuild_rows Sort::Name for largest dir ({} children): {:.1} ms", kids.len(), ms(s));
     // path building per row
     let s = Instant::now();

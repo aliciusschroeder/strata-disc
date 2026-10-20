@@ -84,7 +84,7 @@ impl<'a> Cursor<'a> {
 
 /// Serializes `tree` (node order, parents before children).
 pub fn encode<W: Write>(tree: &Tree, info: &HelperInfo, w: &mut W) -> io::Result<()> {
-    let hdr = serde_json::to_vec(info).map_err(|e| io::Error::new(io::ErrorKind::Other, e))?;
+    let hdr = serde_json::to_vec(info).map_err(io::Error::other)?;
     w.write_all(MAGIC)?;
     w.write_all(&(hdr.len() as u32).to_le_bytes())?;
     w.write_all(&hdr)?;
@@ -133,7 +133,7 @@ pub fn encode<W: Write>(tree: &Tree, info: &HelperInfo, w: &mut W) -> io::Result
         }
     }
     enc.write_all(&buf)?;
-    enc.finish().map_err(|e| io::Error::new(io::ErrorKind::Other, e))?;
+    enc.finish().map_err(io::Error::other)?;
     Ok(())
 }
 

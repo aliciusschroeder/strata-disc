@@ -164,9 +164,7 @@ fn worst(row_sum: f64, row_min: f64, row_max: f64, side: f64) -> f64 {
 impl<'a> Builder<'a> {
     fn size_of(&self, id: u32) -> u64 {
         let n = self.t.node(id);
-        if n.flags & (flags::DELETED | flags::LINK_DUP) != 0 {
-            0
-        } else if n.flags & flags::FREE != 0 && !self.show_free {
+        if n.flags & (flags::DELETED | flags::LINK_DUP) != 0 || (n.flags & flags::FREE != 0 && !self.show_free) {
             0
         } else {
             n.alloc

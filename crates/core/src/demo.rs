@@ -225,7 +225,7 @@ fn win_tree(seed: u64) -> (Tree, u32, u32) {
     // Hugging Face
     let hub = s.path(home, ".cache\\huggingface\\hub");
     let hf = [
-        ("models--Qwen--Qwen3-8B", 16.4, 12u32),
+        ("models--Qwen--Qwen3-8B", 16.4f64, 12u32),
         ("models--meta-llama--Llama-3.1-8B-Instruct", 16.1, 210),
         ("models--black-forest-labs--FLUX.1-dev", 33.7, 160),
         ("models--openai--whisper-large-v3", 3.1, 35),
@@ -238,9 +238,9 @@ fn win_tree(seed: u64) -> (Tree, u32, u32) {
     for (name, gb, age) in hf {
         let m = s.dir(hub, name);
         let snap = s.path(m, "snapshots\\a1b2c3d4e5f6");
-        let shards = ((gb as f64 / 4.0).ceil() as u32).max(1);
+        let shards = ((gb / 4.0).ceil() as u32).max(1);
         for k in 0..shards {
-            let f = s.file(snap, &format!("model-{:05}-of-{:05}.safetensors", k + 1, shards), (gb as f64 * GB as f64 / shards as f64) as u64, age);
+            let f = s.file(snap, &format!("model-{:05}-of-{:05}.safetensors", k + 1, shards), (gb * GB as f64 / shards as f64) as u64, age);
             if name.contains("Qwen3-8B") {
                 qwen_files.push(f);
             }
@@ -632,7 +632,7 @@ fn linux_tree(seed: u64) -> (TreeBuilder, HelperInfo) {
     s.pkgtree(pnpm, 3 * GB, 80, &["", "json"], (5, 300), 2);
     let vss = s.path(home, ".vscode-server/bin");
     for (i, age) in [2u32, 30, 61, 95, 130, 170].iter().enumerate() {
-        let d = s.dir(vss, &format!("{:040x}", (i as u128 + 11) * 0x51_7cc1_b727_220a_95u128));
+        let d = s.dir(vss, &format!("{:040x}", (i as u128 + 11) * 0x517c_c1b7_2722_0a95_u128));
         s.pkgtree(d, 240 * MB, 40, &["js", "node", "json"], (*age, *age), 1);
     }
     let cs = s.path(home, ".cursor-server/bin");

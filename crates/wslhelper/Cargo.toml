@@ -3,6 +3,9 @@ name = "strata-wslhelper"
 version.workspace = true
 edition.workspace = true
 
+[lints]
+workspace = true
+
 [dependencies]
 strata-core = { path = "../core" }
 serde_json = "1"

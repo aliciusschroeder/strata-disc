@@ -688,7 +688,7 @@ mod tests {
         let dotted = format!("{}\\report.", base.to_string_lossy());
         std::fs::write(&plain, vec![1u8; 9000]).unwrap();
         std::fs::write(platform::exact_path(&dotted), vec![2u8; 9000]).unwrap();
-        let res = platform::delete_permanent(&[dotted.clone()]);
+        let res = platform::delete_permanent(std::slice::from_ref(&dotted));
         assert_eq!(res, vec![None]);
         assert!(plain.exists(), "the sibling without the dot must stay");
         assert!(!platform::exists_exact(&dotted));

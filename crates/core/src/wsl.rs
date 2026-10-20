@@ -72,9 +72,9 @@ pub fn parse_list_verbose(raw: &[u8]) -> Vec<(String, bool, u8, bool)> {
 
 /// wsl.exe writes UTF-16LE unless WSL_UTF8=1 is set.
 pub fn decode_wsl_output(raw: &[u8]) -> String {
-    let looks_utf16 = raw.len() >= 4 && raw.len() % 2 == 0 && raw.iter().skip(1).step_by(2).take(64).filter(|&&b| b == 0).count() > 16;
+    let looks_utf16 = raw.len() >= 4 && raw.len().is_multiple_of(2) && raw.iter().skip(1).step_by(2).take(64).filter(|&&b| b == 0).count() > 16;
     if looks_utf16 {
-        let w: Vec<u16> = raw.chunks_exact(2).map(|c| u16::from_le_bytes([c[0], c[1]])).collect();
+        let w: Vec<u16> = raw.as_chunks::<2>().0.iter().map(|&c| u16::from_le_bytes(c)).collect();
         String::from_utf16_lossy(&w).replace('\u{feff}', "")
     } else {
         String::from_utf8_lossy(raw).into_owned()

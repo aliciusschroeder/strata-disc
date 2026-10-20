@@ -386,7 +386,7 @@ fn read_unaligned(rdr: &dyn VolumeReader, off: u64, out: &mut [u8], sector: u32)
     let sector = sector.max(512) as u64;
     let start = off / sector * sector;
     let end = (off + out.len() as u64).div_ceil(sector) * sector;
-    if start == off && end == off + out.len() as u64 && (out.as_ptr() as usize) % 4096 == 0 {
+    if start == off && end == off + out.len() as u64 && (out.as_ptr() as usize).is_multiple_of(4096) {
         return rdr.read_at(off, out);
     }
     let mut bounce = AlignedBuf::new((end - start) as usize);
