@@ -1116,8 +1116,8 @@ impl<'a> Ctx<'a> {
 
     /// Cuts a card into the cards `Env::wsl_cards` asks for. Separate: the
     /// Windows items keep the card's id and each distro's items get a card
-    /// `<id>@wsl:<distro>`. Merged: one card where WSL items say where they
-    /// are; when sides mix, the card's command moves to the items that need it
+    /// `<id>@wsl:<distro>`. Merged: one card for both sides (the app tags the
+    /// WSL items); when sides mix, the card's command moves to the items that need it
     /// in each item's own shell, so a Linux command never runs in PowerShell or
     /// the other way round. Cards about WSL itself (Category::Wsl) are one per
     /// distro either way. Bytes and summary are left to the caller.
@@ -1138,9 +1138,6 @@ impl<'a> Ctx<'a> {
                     // the card's command for this item's side goes with the item
                     if it.clean == Clean::Command && it.cmd.is_none() {
                         it.cmd = template.as_ref().and_then(|c| cmd_on(c, side));
-                    }
-                    if let Some(d) = side.as_ref().filter(|_| !it.note.contains("WSL")) {
-                        it.note = if it.note.is_empty() { format!("WSL {d}") } else { format!("WSL {d} · {}", it.note) };
                     }
                 }
                 runnable(it, &ins.cmd, side);
@@ -3183,7 +3180,8 @@ mod tests {
             sep.insights.iter().filter(|i| i.id.starts_with("rustup")).flat_map(|i| i.items.iter()).filter_map(|i| i.cmd.as_ref()).map(|c| c.text.as_str()).collect();
         assert!(cmds.contains(&"$env:RUSTUP_HOME = 'C:\\Users\\sam\\.rustup'; rustup toolchain uninstall 1.79.0-x86_64-pc-windows-msvc; Remove-Item Env:RUSTUP_HOME"), "{cmds:?}");
         assert!(cmds.contains(&"RUSTUP_HOME=/home/sam/.rustup rustup toolchain uninstall nightly-2025-05-20-x86_64-unknown-linux-gnu"), "{cmds:?}");
-        // merged: only cards about WSL itself stay per distro; WSL items say where they are
+        // merged: only cards about WSL itself stay per distro; where an item is, its node says
+        // (the app tags it), so its note does not repeat it
         for ins in &merged.insights {
             assert!(!ins.id.contains("@wsl:") || ins.category == Category::Wsl, "{}", ins.id);
             let sides: FxHashSet<Option<String>> = ins.items.iter().map(|i| side_of(&t, i.node)).collect();
@@ -3191,7 +3189,7 @@ mod tests {
                 assert!(ins.distro.is_none(), "{}", ins.id);
                 assert!(ins.how.ends_with(kb::WSL_SPACE_NOTE));
                 for it in ins.items.iter().filter(|i| side_of(&t, i.node).is_some()) {
-                    assert!(it.note.starts_with("WSL Ubuntu-24.04"), "{} / {}", ins.id, it.note);
+                    assert!(!it.note.starts_with("WSL "), "{} / {}", ins.id, it.note);
                 }
             }
         }
