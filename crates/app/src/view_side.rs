@@ -108,7 +108,7 @@ impl StrataApp {
     }
 
     /// Back to the whole volume, keeping the selection.
-    fn unscope(&mut self, vi: usize, root: u32) {
+    pub(crate) fn unscope(&mut self, vi: usize, root: u32) {
         let gen = self.vols[vi].gen;
         let v = &mut self.vols[vi].view;
         let target = v.selected.unwrap_or(v.location);

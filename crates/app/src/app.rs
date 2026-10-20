@@ -2157,6 +2157,11 @@ impl StrataApp {
                 p.galley(pos2(pr.min.x + 9.0, pr.center().y - g.size().y / 2.0), g, pal.accent);
                 if resp.on_hover_text("Ctrl+B").clicked() {
                     self.toggle_side();
+                    // the figure is the whole drive's, and so is the list it opens
+                    self.tab = SideTab::Insights;
+                    if let Some(t) = self.tree() {
+                        self.unscope(self.cur, t.root);
+                    }
                 }
                 left_end = pr.min.x - 12.0;
             }
