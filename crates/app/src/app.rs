@@ -146,6 +146,8 @@ pub struct StrataApp {
     pub(crate) scope_cache: Option<Arc<ScopeCache>>,
     /// Cleanup history and its dialog.
     pub(crate) cleanlog: crate::cleanlog::History,
+    /// Clean mode picked per insight item (see `insights::Item::mode`), keyed like `item_sel`; absent means 0, the item's own.
+    pub(crate) item_mode: FxHashMap<(usize, u64, u32, u64), usize>,
 }
 
 /// Limits of "Expand all within", so a click on a drive root stays quick.
@@ -243,6 +245,7 @@ impl StrataApp {
             side_hold: None,
             scope_cache: None,
             cleanlog: crate::cleanlog::History::new(opts.demo),
+            item_mode: FxHashMap::default(),
         };
         if let Some(h) = app.hwnd {
             platform::set_dark_titlebar(h, dark);
@@ -912,17 +915,18 @@ impl StrataApp {
                     }
                 }
                 Msg::Picked(p) => self.scan_path(p),
+                // only the latest walk asked for: an older one finishing late would show another folder
                 Msg::TypeStats(key, kinds, exts) => {
                     if self.types_pending == Some(key) {
                         self.types_pending = None;
+                        self.types_cache = Some((key, kinds, exts));
                     }
-                    self.types_cache = Some((key, kinds, exts));
                 }
                 Msg::DetailStats(key, excl, ages) => {
                     if self.details_pending == Some(key) {
                         self.details_pending = None;
+                        self.details_cache = Some((key, excl, ages));
                     }
-                    self.details_cache = Some((key, excl, ages));
                 }
                 Msg::Dupes(i, gen, groups) => {
                     let v = &mut self.vols[i];
@@ -1833,7 +1837,7 @@ impl StrataApp {
                     None => v.root_path.clone(),
                 },
             };
-            let resp = resp.on_hover_text(tip);
+            let resp = resp.on_hover_text(tip).on_hover_cursor(egui::CursorIcon::PointingHand);
             if resp.clicked() {
                 self.acts.push(Act::SetVolume(i));
             }
@@ -1917,7 +1921,7 @@ impl StrataApp {
                 None if c.busy => format!("{} · scanning inside…", c.name),
                 None => format!("{} · {state} · {} disk file · not scanned inside yet", c.name, fmt::size(c.disk)),
             };
-            let resp = resp.on_hover_text(tip);
+            let resp = resp.on_hover_text(tip).on_hover_cursor(egui::CursorIcon::PointingHand);
             let needs_start = !c.running && !c.scanned && !c.busy;
             resp.context_menu(|ui| {
                 if c.busy {
@@ -2040,7 +2044,7 @@ impl StrataApp {
         }
         if !self.search.text.is_empty() {
             let cr = Rect::from_min_size(pos2(r.max.x - 28.0, r.center().y - 11.0), vec2(22.0, 22.0));
-            let c = ui.interact(cr, ui.scope_id().with("clear-search"), Sense::click());
+            let c = ui.interact(cr, ui.scope_id().with("clear-search"), Sense::click()).on_hover_cursor(egui::CursorIcon::PointingHand);
             icons::paint(ui.painter(), cr.shrink(5.0), Icon::Close, if c.hovered() { pal.text } else { pal.text3 });
             if c.clicked() {
                 self.search.text.clear();
@@ -2080,7 +2084,7 @@ impl StrataApp {
                         }
                         ui.painter().text(pos2(row.min.x + 6.0, row.center().y), Align2::LEFT_CENTER, ex, crate::theme::font_mono(12.0), pal.accent);
                         widgets::text_trunc(ui, pos2(row.min.x + 130.0, row.center().y), Align2::LEFT_CENTER, what, font(12.0), pal.text3, row.width() - 136.0);
-                        if resp.clicked() {
+                        if resp.on_hover_cursor(egui::CursorIcon::PointingHand).clicked() {
                             self.search.text = format!("{ex} ");
                             self.search.active = true;
                             self.search.focus = true;
@@ -2176,7 +2180,7 @@ impl StrataApp {
         };
         icons::paint(&p, Rect::from_min_size(pos2(r.min.x, r.center().y - 7.0), vec2(14.0, 14.0)), Icon::Shield, col);
         p.galley(pos2(r.min.x + 20.0, r.center().y - g.size().y / 2.0), g, if resp.hovered() { pal.text } else { pal.text3 });
-        if resp.clicked() {
+        if resp.sense.senses_click() && resp.on_hover_cursor(egui::CursorIcon::PointingHand).clicked() {
             self.acts.push(Act::RestartAdmin);
         }
         // insights hidden on a narrow window: say what is waiting there
@@ -2190,7 +2194,7 @@ impl StrataApp {
                 let resp = ui.interact(pr, ui.scope_id().with("show-insights"), Sense::click());
                 p.rect_filled(pr, CornerRadius::same(10), if resp.hovered() { with_alpha(pal.accent, 0.28) } else { with_alpha(pal.accent, 0.16) });
                 p.galley(pos2(pr.min.x + 9.0, pr.center().y - g.size().y / 2.0), g, pal.accent);
-                if resp.on_hover_text("Ctrl+B").clicked() {
+                if resp.on_hover_text("Ctrl+B").on_hover_cursor(egui::CursorIcon::PointingHand).clicked() {
                     self.toggle_side();
                 }
                 left_end = pr.min.x - 12.0;
