@@ -773,6 +773,11 @@ impl StrataApp {
     }
 
     fn save_history(&mut self, i: usize) {
+        // the demo keeps no history; its growth is compared with its own snapshot again
+        if self.vols[i].kind == VolKind::Demo {
+            self.refresh_growth(i);
+            return;
+        }
         let Some(key) = self.history_key(i) else {
             return;
         };
