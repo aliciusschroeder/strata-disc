@@ -1,0 +1,9 @@
+[package]
+name = "strata-wslhelper"
+version.workspace = true
+edition.workspace = true
+
+[dependencies]
+strata-core = { path = "../core" }
+serde_json = "1"
+libc = "0.2"
