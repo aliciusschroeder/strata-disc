@@ -824,7 +824,8 @@ impl<'a> Ctx<'a> {
         }
         let mut deductions: Vec<((u8, usize, usize), u64)> = Vec::new();
         for (&node, &loc) in &idx {
-            let bytes = self.item_at(&keys, loc).map(|i| i.bytes).unwrap_or(0);
+            // a kept item (nothing to clean) stays behind when the folder around it is swept
+            let bytes = self.item_at(&keys, loc).map(|i| if i.clean == Clean::None { t.exclusive_alloc(i.node) } else { i.bytes }).unwrap_or(0);
             if bytes == 0 {
                 continue;
             }
@@ -2351,6 +2352,43 @@ mod tests {
         let rt = a.insights.iter().find(|i| i.id == "rust-target").expect("rust target inside WSL");
         assert_eq!(rt.items[0].label, "api");
         assert!(t.path(rt.items[0].node).starts_with("\\\\wsl.localhost\\Ubuntu\\"));
+    }
+
+    fn win_tree() -> (TreeBuilder, u32) {
+        let mut b = TreeBuilder::new(true);
+        let r = b.push(NONE, "C:", flags::DIR | flags::FS_ROOT, 0, 0, 0);
+        b.root = r;
+        let w = dir(&mut b, r, "Windows");
+        dir(&mut b, w, "System32");
+        (b, r)
+    }
+
+    #[test]
+    fn vs_installer_cache_is_suggested_and_keeps_instances() {
+        let (mut b, r) = win_tree();
+        let pd = dir(&mut b, r, "ProgramData");
+        let ms = dir(&mut b, pd, "Microsoft");
+        let vs = dir(&mut b, ms, "VisualStudio");
+        let pk = dir(&mut b, vs, "Packages");
+        let inst = dir(&mut b, pk, "_Instances");
+        let i1 = dir(&mut b, inst, "8f3e5ef0");
+        file(&mut b, i1, "state.json", 3 * MB);
+        let p1 = dir(&mut b, pk, "Microsoft.VisualStudio.Component.Foo,version=17.14.1");
+        file(&mut b, p1, "payload.vsix", 900 * MB);
+        let t = b.finalize(TreeInfo { root_path: "C:\\".into(), ..Default::default() });
+        let a = analyze(&t, &env());
+        let ins = a.insights.iter().find(|i| i.id == "dev-installers").expect("dev-installers card");
+        assert_eq!(ins.safety, Safety::Safe);
+        let pk = t.resolve("ProgramData\\Microsoft\\VisualStudio\\Packages").unwrap();
+        let inst = t.resolve("ProgramData\\Microsoft\\VisualStudio\\Packages\\_Instances").unwrap();
+        let cache = ins.items.iter().find(|i| i.node == pk).unwrap();
+        assert!(cache.selected && cache.admin && cache.clean == Clean::Delete);
+        // the instance records are listed as kept and not counted as freed
+        let kept = ins.items.iter().find(|i| i.node == inst).expect("instance records item");
+        assert_eq!(kept.clean, Clean::None);
+        assert!(!kept.selected);
+        assert_eq!(cache.bytes, t.exclusive_alloc(pk) - t.exclusive_alloc(inst));
+        assert_eq!(explain(&t, pk, &a).and_then(|e| e.safety), Some(Safety::Safe));
     }
 
     #[test]
