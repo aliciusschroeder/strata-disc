@@ -1540,7 +1540,8 @@ fn top_on_change(ui: &mut Ui, tab: &str, key: (usize, u64)) {
 
 /// Splits an analysis by the sidebar scope `key.3` (see `ScopeCache`). Items
 /// count when their node is the scope, inside it, or around it: a folder
-/// picked inside a `node_modules` still shows that `node_modules`. Sizes are
+/// picked inside a `node_modules` still shows that `node_modules` (large files
+/// and duplicates only inside it). Sizes are
 /// in the clean modes picked in `modes`.
 fn scope_items(t: &Tree, a: &insights::Analysis, key: (usize, u64, u64, u32), modes: &FxHashMap<(usize, u64, u32, u64), usize>) -> ScopeCache {
     let scope = key.3;
@@ -1550,10 +1551,12 @@ fn scope_items(t: &Tree, a: &insights::Analysis, key: (usize, u64, u64, u32), mo
     // (node, bytes, the picked mode deletes, the analysis took nested items out of the folders around them)
     let mut by_safety: [Vec<(u32, u64, bool, bool)>; 3] = Default::default();
     for ins in &a.insights {
+        // a large file or duplicate holding the scope (a WSL disk around its distro) is not about it
+        let around = !matches!(ins.category, Category::LargeFiles | Category::Duplicates);
         let idx: Vec<u32> = (0..ins.items.len() as u32)
             .filter(|&i| {
                 let n = ins.items[i as usize].node;
-                all || t.is_ancestor(scope, n) || t.is_ancestor(n, scope)
+                all || t.is_ancestor(scope, n) || (around && t.is_ancestor(n, scope))
             })
             .collect();
         let picked = |i: u32| how(&ins.items[i as usize], mode_in(modes, key.0, ins, i as usize));
@@ -1734,6 +1737,14 @@ mod tests {
         let inner = t.children(target)[0];
         let sc = scope_items(&t, &a, (0, 1, 1, inner), &FxHashMap::default());
         assert!(a.insights.iter().enumerate().any(|(ii, ins)| ins.items.iter().enumerate().any(|(i, it)| it.node == target && sc.has(ii, i))));
+        // inside a distro the WSL disk around it is no large file "here"; folders around still are
+        let uv = t.resolve_from(t.grafts[0].fs_root, &["home", "sam", ".cache", "uv"]).unwrap();
+        let deep = t.children(uv)[0];
+        let sc = scope_items(&t, &a, (0, 1, 1, deep), &FxHashMap::default());
+        let vhdx = t.grafts[0].container;
+        let large = a.insights.iter().position(|i| i.category == Category::LargeFiles && i.items.iter().any(|it| it.node == vhdx)).unwrap();
+        assert!(sc.items[large].is_empty());
+        assert!(a.insights.iter().enumerate().any(|(ii, ins)| ins.items.iter().enumerate().any(|(i, it)| it.node == uv && sc.has(ii, i))));
     }
 
     #[test]
