@@ -8,12 +8,12 @@ One portable `strata.exe`, no installer. The Linux helper that scans WSL distros
 
 - MFT scan: when elevated, NTFS volumes are read raw, with several concurrent readers and a pool of record parsers. Without elevation, or on ReFS, exFAT and network shares, a parallel directory walker using `GetFileInformationByHandleEx` takes over.
 - WSL: each WSL 2 distro is scanned from inside by a static Linux helper streamed in through `wsl.exe`. The result is grafted into the Windows tree under the distro's `ext4.vhdx`, together with the virtual disk's trapped free space.
-- Treemap: squarified cushion treemap, rendered on worker threads. Color by file type or by age. A grafted WSL file system gets a dashed frame and a tag with its distro, also around the whole picture when zoomed inside it.
-- Tree table: sortable by size, name, file count and modification time. "Collapse all" in its header; a folder's right-click menu expands or collapses everything within it (nearest levels first, up to 5,000 folders and a list of 100,000 rows).
+- Treemap: squarified cushion treemap, rendered on worker threads. Color by file type, age or cleanup safety. A click selects and goes one level deeper on each further click; a double-click selects the item under the pointer. A grafted WSL file system gets a dashed frame and a tag with its distro, also around the whole picture when zoomed inside it.
+- Tree table: sortable by size, name, file count and modification time. "Collapse all" in its header closes every folder except the way to the selection and to the treemap's location; a folder's right-click menu expands or collapses everything within it (nearest levels first, up to 5,000 folders and a list of 100,000 rows).
 - Rescans keep the view: location, selection (its nearest folder when it is gone), expanded folders, the rows in view, the sidebar scope, ticks and clean modes of insight items and the picked search result follow by path, also into WSL once the distro is grafted again; the previous insights stay up, dimmed, until the new ones are in.
-- Insights: ranked, explained, hard-link-aware suggestions in 13 categories: dev artifacts, package caches, AI models, app caches, system, WSL, downloads, duplicates, cold data, growth, large files, virtual machines, games. Each suggestion states what the location is and how to clean it. Where a tool offers more than one way (prune the pnpm store or uv cache, or delete it whole), the chip under the item picks how; sizes, totals and the cleanup plan follow it.
+- Insights: ranked, explained, hard-link-aware suggestions in 13 categories: dev artifacts, package caches, AI models, app caches, system, WSL, downloads, duplicates, cold data, growth, large files, virtual machines, games. Each suggestion states what the location is and how to clean it; browser cache items name their browser and profile. Insights and Types follow the selection in the tree and cover only that folder, with "Whole drive" going back. Cards tick items one by one or all at once, list 8 items and "Show next 20" or all. A setting puts WSL items in separate cards per distro (tagged with the distro) or together with the Windows items. Where a tool offers more than one way (prune the pnpm store or uv cache, or delete it whole), the chip under the item picks how; sizes, totals and the cleanup plan follow it.
 - Duplicates: size groups, then a hash of three 64 KiB samples, then a full BLAKE3 hash within a read budget. Matching works across the WSL boundary, so model weights downloaded both on Windows and inside Linux are found.
-- History: scan snapshots are kept under `%LOCALAPPDATA%\Strata\history` (40 by default) and compared to show what grew.
+- History: scan snapshots are kept under `%LOCALAPPDATA%\Strata\history` (40 by default) and compared to show what grew, on the whole drive or inside the folder Insights cover.
 - Cleanup: a confirmed plan moves items to the Recycle Bin or deletes them permanently, deletes inside WSL through the helper, runs the cleaning commands some locations require (one terminal per shell), and optionally compacts the affected WSL disks with `diskpart` afterwards. The dialog ticks entries all at once or per insight, shows progress while it runs and can be stopped part-way; every run is kept in a cleanup history (`%LOCALAPPDATA%\Strata\cleanups.jsonl`, the last 300) with what went where and how long it took, and can be exported as a diagnostics file.
 
 ## Search
@@ -50,7 +50,7 @@ Space-separated terms; all must match.
 | Del, Shift+Del | move to Recycle Bin / delete permanently |
 | Ctrl+C | copy the path |
 | Ctrl+B | show or hide the insights panel |
-| Esc | clear search, type filter or selection |
+| Esc | clear the search, the type filter or the extra selected items |
 | Click (treemap) | select; click again to go one level deeper |
 | Double-click (treemap) | select the item under the pointer |
 | Wheel (treemap) | zoom in / out |
