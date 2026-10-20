@@ -654,6 +654,11 @@ impl StrataApp {
         }
     }
 
+    /// Per-item sidebar state of volume `i` onto a new analysis (see `carry::carry_keys`).
+    fn carry_items(&mut self, i: usize, from: Option<&Tree>, to: Option<(&Tree, &Analysis)>, settle: bool) {
+        crate::carry::carry_keys(&mut self.item_sel, i, from, to, settle);
+    }
+
     fn maybe_save_history(&mut self, i: usize) {
         let v = &self.vols[i];
         if v.history_pending && !v.mutating && v.queue.is_empty() && !v.wsl.iter().any(|s| s.state.busy()) {
@@ -918,10 +923,16 @@ impl StrataApp {
                             }
                         }
                         v.cleanup = Arc::new(map);
-                        v.analysis = Some(Arc::new(a));
+                        let a = Arc::new(a);
+                        v.analysis = Some(a.clone());
                         v.analysis_gen = gen;
                         v.analysis_seq += 1;
-                        v.stale = None;
+                        // ticks made on the insights of an earlier tree follow their items by path
+                        let from = v.stale.take().map(|s| s.tree);
+                        let (t, settle) = (v.tree.clone(), !v.awaits_changes());
+                        if let Some(t) = t {
+                            self.carry_items(i, from.as_deref(), Some((&t, &a)), settle);
+                        }
                     }
                     if start_dupes {
                         self.start_dupes(i);
@@ -1322,12 +1333,15 @@ impl StrataApp {
                         if let ScanState::Scanning { prog, .. } = &self.vols[i].scan {
                             prog.cancel.store(true, std::sync::atomic::Ordering::Relaxed);
                         }
+                        // ticks wait by path for the folder to be opened again
+                        if let Some(t) = self.vols[i].stale.take().map(|s| s.tree).or_else(|| self.vols[i].tree.clone()) {
+                            self.carry_items(i, Some(&t), None, false);
+                        }
                         let v = &mut self.vols[i];
                         v.hidden = true;
                         v.dupes_cancel.store(true, Ordering::Relaxed);
                         v.tree = None;
                         v.analysis = None;
-                        v.stale = None;
                         v.view.restore = None;
                         v.dupes = None;
                         v.gen += 1;

@@ -3,11 +3,16 @@
 //! it is grafted again, a moment later.
 
 use crate::state::{ScopeHold, View};
-use rustc_hash::{FxHashMap, FxHashSet};
+use rustc_hash::{FxHashMap, FxHashSet, FxHasher};
+use std::hash::{Hash, Hasher};
+use strata_core::insights::Analysis;
 use strata_core::tree::{flags, Tree, NONE};
 
 /// Expanded folders kept across a tree change, shallowest first.
 pub const KEEP_EXPANDED: usize = 20_000;
+
+/// Key of per-item sidebar state (see `view_side::sel_key`): volume, insight, node, label.
+pub type SelKey = (usize, u64, u32, u64);
 
 /// Finds nodes of one tree in another by path, walking each shared ancestor once.
 pub struct Remap<'a> {
@@ -348,9 +353,52 @@ fn carry_view(old: &Tree, new: &Tree, v: &mut View, gen: u64, same_ids: bool, fa
     }
 }
 
+const PARKED: usize = 1 << (usize::BITS - 1);
+
+fn parked(k: SelKey, path: u64) -> SelKey {
+    (k.0 | PARKED, k.1, 0, k.3 ^ path.rotate_left(17))
+}
+
+fn path_hash(t: &Tree, n: u32) -> u64 {
+    let mut h = FxHasher::default();
+    t.path(n).hash(&mut h);
+    h.finish()
+}
+
+/// Moves per-item sidebar state of volume `vi` (ticks, chosen clean modes)
+/// onto a new analysis. Entries keyed by node ids of `from` (the tree the
+/// previous analysis was shown on) are parked by path; parked entries whose
+/// item `to` lists get their node id back; with `settle` (no more grafts
+/// coming) whatever is still parked is dropped.
+pub fn carry_keys<V>(map: &mut FxHashMap<SelKey, V>, vi: usize, from: Option<&Tree>, to: Option<(&Tree, &Analysis)>, settle: bool) {
+    if let Some(t) = from {
+        let keys: Vec<SelKey> = map.keys().filter(|k| k.0 == vi && (k.2 as usize) < t.nodes.len()).copied().collect();
+        for k in keys {
+            if let Some(x) = map.remove(&k) {
+                map.insert(parked(k, path_hash(t, k.2)), x);
+            }
+        }
+    }
+    if let Some((t, a)) = to.filter(|_| map.keys().any(|k| k.0 == vi | PARKED)) {
+        for ins in &a.insights {
+            for i in 0..ins.items.len() {
+                let k = crate::view_side::sel_key(vi, ins, i);
+                if let Some(x) = map.remove(&parked(k, path_hash(t, k.2))) {
+                    map.insert(k, x);
+                }
+            }
+        }
+    }
+    if settle {
+        map.retain(|k, _| k.0 != vi | PARKED);
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::view_side::sel_key;
+    use strata_core::insights::{self, Env, WslCards};
     use strata_core::tree::{TreeBuilder, TreeInfo};
 
     const MB: u64 = 1 << 20;
@@ -518,6 +566,54 @@ mod tests {
         for n in (0..new.nodes.len() as u32).filter(|&n| new.is_dir(n) && new.depth(n) <= 2 && new.name(n) != "0pad") {
             assert!(v.expanded.contains(&n), "{}", new.path(n));
         }
+    }
+
+    #[test]
+    fn ticks_follow_their_items_by_path() {
+        let env = Env { now: 30_000_000, min_bytes: 1, user: Some("me".into()), large_file: 1 << 30, ..Default::default() };
+        let inner = linux();
+        let old = grafted(win(false, true), &inner);
+        let a_old = insights::analyze(&old, &env);
+        // everything unticked (the defaults are ticked)
+        let mut ticks: FxHashMap<SelKey, bool> = FxHashMap::default();
+        for ins in &a_old.insights {
+            for i in 0..ins.items.len() {
+                ticks.insert(sel_key(0, ins, i), false);
+            }
+        }
+        let had: FxHashSet<String> = a_old.insights.iter().flat_map(|i| i.items.iter()).map(|it| old.path(it.node)).collect();
+        // every item that was there before is still unticked
+        let unticked = |m: &FxHashMap<SelKey, bool>, t: &Tree, a: &Analysis| {
+            let mut n = 0;
+            for ins in &a.insights {
+                for (i, it) in ins.items.iter().enumerate().filter(|(_, it)| had.contains(&t.path(it.node))) {
+                    assert_eq!(m.get(&sel_key(0, ins, i)), Some(&false), "{} {}", ins.id, it.label);
+                    n += 1;
+                }
+            }
+            n
+        };
+        let wsl_items = |t: &Tree, a: &Analysis| a.insights.iter().flat_map(|i| i.items.iter()).filter(|it| t.graft_of(it.node).is_some()).count();
+        assert!(wsl_items(&old, &a_old) > 0);
+        let all = unticked(&ticks, &old, &a_old);
+        // F5: the Windows tree, numbered anew, the distro not back yet
+        let fresh = win(true, true);
+        let a_fresh = insights::analyze(&fresh, &env);
+        let node_of = |a: &Analysis| a.insights.iter().find(|i| i.id == "rust-target").unwrap().items[0].node;
+        assert_ne!(node_of(&a_old), node_of(&a_fresh));
+        carry_keys(&mut ticks, 0, Some(&old), Some((&fresh, &a_fresh)), false);
+        assert!(unticked(&ticks, &fresh, &a_fresh) > 0);
+        // then the inside of the distro: its items get their ticks back
+        let full = grafted(fresh.clone(), &inner);
+        let a_full = insights::analyze(&full, &env);
+        assert!(wsl_items(&full, &a_full) > 0);
+        carry_keys(&mut ticks, 0, None, Some((&full, &a_full)), true);
+        assert_eq!(unticked(&ticks, &full, &a_full), all);
+        assert!(ticks.keys().all(|k| k.0 == 0), "nothing left parked");
+        // WSL items in their own cards or merged with Windows: the same ticks
+        let merged = insights::analyze(&full, &Env { wsl_cards: WslCards::Merged, ..env.clone() });
+        assert!(merged.insights.iter().all(|i| !i.id.contains("@wsl:") || i.category == insights::Category::Wsl));
+        assert_eq!(unticked(&ticks, &full, &merged), all);
     }
 
     #[test]

@@ -1164,7 +1164,8 @@ pub(crate) fn sel_key(vi: usize, ins: &Insight, i: usize) -> (usize, u64, u32, u
     use std::hash::{Hash, Hasher};
     let it = &ins.items[i];
     let mut a = rustc_hash::FxHasher::default();
-    ins.id.hash(&mut a);
+    // the card without its distro: ticks stay when WSL items move between separate and merged cards
+    ins.id.split("@wsl:").next().unwrap_or_default().hash(&mut a);
     let mut b = rustc_hash::FxHasher::default();
     it.label.hash(&mut b);
     (vi, a.finish(), it.node, b.finish())
