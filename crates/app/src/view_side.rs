@@ -395,17 +395,22 @@ impl StrataApp {
             });
         }
         // ---- growth: the drive's, or what grew or shrank inside the scope
+        // (the scope's own change comes from the snapshot compared with: the rows are only the largest ones)
+        let mut exact = None;
         let growth = self.vols[vi].growth.clone().and_then(|mut g| {
+            let mut delta = g.used_after as i64 - g.used_before as i64;
             if scoped {
-                g.changes = changes_in(&g.changes, &tree.path(scope));
-                return (!g.changes.is_empty()).then_some(g);
+                let path = tree.path(scope);
+                g.changes = changes_in(&g.changes, &path);
+                exact = self.vols[vi].baseline.as_ref().and_then(|b| snap_alloc(b, &path)).map(|old| tree.node(scope).alloc as i64 - old as i64);
+                delta = exact.unwrap_or(0);
             }
-            // nothing worth a card when the drive barely changed
-            (!g.changes.is_empty() || (g.used_after as i64 - g.used_before as i64).unsigned_abs() >= 64 << 20).then_some(g)
+            // nothing worth a card when it barely changed
+            (!g.changes.is_empty() || delta.unsigned_abs() >= 64 << 20).then_some(g)
         });
         if let Some(g) = growth {
             ui.add_space(10.0);
-            self.growth_card(ui, &g, vi, scoped.then(|| display_name(&tree, scope)));
+            self.growth_card(ui, &g, vi, scoped.then(|| (display_name(&tree, scope), exact)));
         }
         ui.add_space(12.0);
         // ---- filters, when there is more than one group to choose from
@@ -514,11 +519,12 @@ impl StrataApp {
         }
     }
 
-    /// How the drive changed since the last scan, or with `scope` (its name) the rows of `g` inside it.
-    fn growth_card(&mut self, ui: &mut Ui, g: &strata_core::history::Growth, vi: usize, scope: Option<String>) {
+    /// How the drive changed since the snapshot compared with; with `scope`, its
+    /// name and own change (when the snapshot has it) and the rows of `g` inside it.
+    fn growth_card(&mut self, ui: &mut Ui, g: &strata_core::history::Growth, vi: usize, scope: Option<(String, Option<i64>)>) {
         let pal = self.pal;
-        let delta = match scope {
-            Some(_) => g.changes.iter().map(|c| c.delta()).sum(),
+        let delta = match &scope {
+            Some((_, d)) => d.unwrap_or(0),
             None => g.used_after as i64 - g.used_before as i64,
         };
         let age = (strata_core::fmt::now_secs() - g.since).max(0);
@@ -536,13 +542,15 @@ impl StrataApp {
             ui.horizontal(|ui| {
                 let (r, _) = ui.allocate_exact_size(vec2(18.0, 18.0), Sense::hover());
                 icons::paint(ui.painter(), r, Icon::History, pal.accent);
+                // without the scope's own figure the rows' sum would understate it: name no total
                 let head = match &scope {
-                    Some(n) => format!("{} in {n} {since}", fmt::delta(delta)),
+                    Some((n, Some(_))) => format!("{} in {n} {since}", fmt::delta(delta)),
+                    Some((n, None)) => format!("Largest changes in {n} {since}"),
                     None => format!("{} {since}", fmt::delta(delta)),
                 };
                 let w = ui.available_width();
                 let (r, _) = ui.allocate_exact_size(vec2(w, 18.0), Sense::hover());
-                widgets::text_trunc(ui, r.left_center(), Align2::LEFT_CENTER, &head, font_semi(13.5), if delta > 0 { pal.text } else { pal.safe }, w);
+                widgets::text_trunc(ui, r.left_center(), Align2::LEFT_CENTER, &head, font_semi(13.5), if delta >= 0 { pal.text } else { pal.safe }, w);
             });
             // the line is the whole drive's
             if scope.is_none() && g.series.len() >= 3 {
@@ -1481,6 +1489,12 @@ fn changes_in(changes: &[strata_core::history::Change], path: &str) -> Vec<strat
         .collect()
 }
 
+/// What folder `path` took in snapshot `s`, when the snapshot has it.
+fn snap_alloc(s: &strata_core::history::Snapshot, path: &str) -> Option<u64> {
+    let p = path.trim_end_matches('\\');
+    s.dirs.iter().find(|d| d.0.trim_end_matches('\\').eq_ignore_ascii_case(p)).map(|d| d.1)
+}
+
 /// Scrolls a sidebar tab back to the top when the part of the volume it covers changes.
 fn top_on_change(ui: &mut Ui, tab: &str, key: (usize, u64)) {
     let id = egui::Id::unique(("side-scope-seen", tab));
@@ -1733,6 +1747,10 @@ mod tests {
         assert!(paths("C:\\Users\\sam\\Down").is_empty());
         assert_eq!(paths("C:\\").len(), 3);
         assert_eq!(paths("\\\\wsl.localhost\\Ubuntu\\home"), ["\\\\wsl.localhost\\Ubuntu\\home\\sam\\.cache"]);
+        // a folder's own change is in the snapshot when it was big enough then
+        let snap = strata_core::history::Snapshot { ts: 0, key: String::new(), used: 0, total: 0, files: 0, dirs: vec![("C:\\Users\\sam".into(), 5, 1), ("C:\\".into(), 9, 2)] };
+        assert_eq!(snap_alloc(&snap, "c:\\users\\SAM"), Some(5));
+        assert_eq!(snap_alloc(&snap, "C:\\Users\\sam\\code"), None);
     }
 
     /// The demo app with its analysis in place (the app runs it on a worker).
