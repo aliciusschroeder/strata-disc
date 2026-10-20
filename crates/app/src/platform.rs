@@ -1294,114 +1294,184 @@ fn is_dir_link(_: &std::fs::Metadata) -> bool {
 /// Deletes paths permanently, folders in parallel.
 #[cfg(any(test, not(windows)))]
 pub fn delete_permanent(paths: &[String]) -> Vec<Option<String>> {
-    delete_permanent_ex(paths, &AtomicBool::new(false), &AtomicU64::new(0)).into_iter().map(|r| r.unwrap_or_default()).collect()
-}
-
-/// Like `delete_permanent`, but stops between files once `stop` is set: a
-/// path not started yet answers None, one stopped part-way an error. The
-/// size of every file removed is added to `removed` as it goes.
-pub fn delete_permanent_ex(paths: &[String], stop: &AtomicBool, removed: &AtomicU64) -> Vec<Option<Option<String>>> {
-    use rayon::prelude::*;
-    paths
-        .par_iter()
-        .map(|p| {
-            if stop.load(Ordering::Relaxed) {
-                return None;
-            }
-            let exact = exact_path(p);
-            let path = exact.as_path();
-            let meta = match std::fs::symlink_metadata(path) {
-                Ok(m) => m,
-                Err(e) => return Some(Some(e.to_string())),
-            };
-            let r = if meta.is_dir() {
-                // parallel over top-level entries, then the folder itself
-                let entries: Vec<_> = std::fs::read_dir(path).map(|r| r.flatten().collect()).unwrap_or_default();
-                let errs: Vec<std::io::Error> = entries.par_iter().filter_map(|e| remove_entry(e, stop, removed).err()).collect();
-                match errs.into_iter().next() {
-                    Some(e) => Err(e),
-                    None => remove_dir_force(path),
-                }
-            } else {
-                let r = remove_file_force(path);
-                if r.is_ok() {
-                    removed.fetch_add(meta.len(), Ordering::Relaxed);
-                }
-                r
-            };
-            Some(r.err().map(|e| if e.kind() == std::io::ErrorKind::Interrupted { STOPPED_PART_WAY.to_string() } else { e.to_string() }))
+    delete_permanent_ex(paths, &AtomicBool::new(false), &|_, _| 0, &AtomicU64::new(0))
+        .into_iter()
+        .map(|r| match r {
+            Deleted::Done => None,
+            Deleted::Failed(e) | Deleted::Stopped(Some(e)) => Some(e),
+            Deleted::NotStarted | Deleted::Stopped(None) => Some("stopped".into()),
         })
         .collect()
 }
 
-/// Error of a folder whose deletion was stopped half-way.
-pub const STOPPED_PART_WAY: &str = "stopped part-way";
+/// What became of one path given to `delete_permanent_ex`.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum Deleted {
+    /// Not started: the stop came first.
+    NotStarted,
+    Done,
+    Failed(String),
+    /// A folder stopped part-way (some of what was in it is gone), with the
+    /// error of a part that could not be deleted, if any.
+    Stopped(Option<String>),
+}
 
-/// Removes one folder entry (a whole subfolder, without following links).
-fn remove_entry(e: &std::fs::DirEntry, stop: &AtomicBool, removed: &AtomicU64) -> std::io::Result<()> {
-    if stop.load(Ordering::Relaxed) {
-        return Err(std::io::ErrorKind::Interrupted.into());
-    }
-    let p = e.path();
-    let r = (|| {
-        // the entry's own metadata (no extra call on Windows, links not followed)
-        let m = e.metadata()?;
-        if m.is_dir() {
-            for c in std::fs::read_dir(&p)? {
-                remove_entry(&c?, stop, removed)?;
+/// Deletes paths permanently, several at once. A folder is emptied one
+/// direct child at a time (several in parallel): a subfolder goes with
+/// `std::fs::remove_dir_all`, which works through handles and never follows
+/// links, so nothing is ever deleted by walking paths that a junction could
+/// redirect. `stop` is looked at before each child: a stop waits only for
+/// the children being deleted (one subfolder cannot be interrupted).
+/// Before each child the folder is checked to still be a real folder, not a
+/// link put in its place; on Windows it is also held open without delete
+/// sharing while it is emptied, so it cannot be renamed or replaced.
+/// `child_bytes(i, name)` is what the child `name` of `paths[i]` is worth (from
+/// the scan); it is added to `removed` once that child is gone.
+pub fn delete_permanent_ex(paths: &[String], stop: &AtomicBool, child_bytes: &(dyn Fn(usize, &str) -> u64 + Sync), removed: &AtomicU64) -> Vec<Deleted> {
+    use rayon::prelude::*;
+    paths
+        .par_iter()
+        .enumerate()
+        .map(|(i, p)| {
+            if stop.load(Ordering::Relaxed) {
+                return Deleted::NotStarted;
             }
-            remove_dir_force(&p)
-        } else if is_dir_link(&m) {
-            // links to folders are removed as links, never followed
-            std::fs::remove_dir(&p)
-        } else {
-            remove_file_force(&p)?;
-            removed.fetch_add(m.len(), Ordering::Relaxed);
-            Ok(())
-        }
-    })();
-    // gone in the meantime: nothing left to do
+            let path = exact_path(p);
+            let meta = match std::fs::symlink_metadata(&path) {
+                Ok(m) => m,
+                Err(e) => return Deleted::Failed(e.to_string()),
+            };
+            if !meta.is_dir() {
+                // a file, or a link: the link itself goes, never what it points to
+                let r = if is_dir_link(&meta) { std::fs::remove_dir(&path) } else { remove_exact(&path, false) };
+                return r.map_or_else(|e| Deleted::Failed(e.to_string()), |_| Deleted::Done);
+            }
+            let hold = hold_dir(&path);
+            if let Err(e) = &hold {
+                return Deleted::Failed(e.to_string());
+            }
+            let children: Vec<std::fs::DirEntry> = match std::fs::read_dir(&path) {
+                Ok(rd) => rd.flatten().collect(),
+                Err(e) => return Deleted::Failed(e.to_string()),
+            };
+            let stopped = AtomicBool::new(false);
+            let errs: Vec<String> = children
+                .par_iter()
+                .filter_map(|c| {
+                    if stop.load(Ordering::Relaxed) {
+                        stopped.store(true, Ordering::Relaxed);
+                        return None;
+                    }
+                    // the folder must still be the real folder that was checked
+                    if !std::fs::symlink_metadata(&path).is_ok_and(|m| m.is_dir()) {
+                        return Some("the folder was replaced while it was being emptied; nothing more was deleted".to_string());
+                    }
+                    match remove_child(&c.path()) {
+                        Ok(()) => {
+                            removed.fetch_add(child_bytes(i, &c.file_name().to_string_lossy()), Ordering::Relaxed);
+                            None
+                        }
+                        // gone in the meantime: nothing left to do
+                        Err(e) if e.kind() == std::io::ErrorKind::NotFound => None,
+                        Err(e) => Some(e.to_string()),
+                    }
+                })
+                .collect();
+            drop(hold);
+            if stopped.load(Ordering::Relaxed) {
+                return Deleted::Stopped(errs.into_iter().next());
+            }
+            if let Some(e) = errs.into_iter().next() {
+                return Deleted::Failed(e);
+            }
+            remove_exact(&path, true).map_or_else(|e| Deleted::Failed(e.to_string()), |_| Deleted::Done)
+        })
+        .collect()
+}
+
+/// Removes one entry of a folder being emptied, without following links.
+fn remove_child(p: &std::path::Path) -> std::io::Result<()> {
+    let m = std::fs::symlink_metadata(p)?;
+    if m.is_dir() {
+        std::fs::remove_dir_all(p)
+    } else if is_dir_link(&m) {
+        std::fs::remove_dir(p)
+    } else {
+        remove_exact(p, false)
+    }
+}
+
+/// Keeps a folder from being renamed or replaced while it is emptied (Windows:
+/// open without delete sharing; a folder that is a link is refused).
+#[cfg(windows)]
+fn hold_dir(p: &std::path::Path) -> std::io::Result<Option<std::fs::File>> {
+    use std::os::windows::fs::OpenOptionsExt;
+    // FILE_LIST_DIRECTORY: an access that takes part in sharing; FILE_SHARE_READ | WRITE
+    // (no DELETE); FILE_FLAG_BACKUP_SEMANTICS | FILE_FLAG_OPEN_REPARSE_POINT
+    match std::fs::OpenOptions::new().access_mode(0x0001 | 0x0080).share_mode(0x1 | 0x2).custom_flags(0x0200_0000 | 0x0020_0000).open(p) {
+        Ok(f) if f.metadata()?.is_dir() => Ok(Some(f)),
+        Ok(_) => Err(std::io::Error::other("it is a link, not a folder")),
+        // opened elsewhere for deleting: emptied without the hold, still checked before each part
+        Err(e) if e.raw_os_error() == Some(32) => Ok(None),
+        Err(e) => Err(e),
+    }
+}
+
+#[cfg(not(windows))]
+fn hold_dir(_: &std::path::Path) -> std::io::Result<Option<std::fs::File>> {
+    Ok(None)
+}
+
+/// Deletes one file or empty folder. A read-only one goes without its
+/// attributes being touched where Windows allows it (NTFS, 10 1809+);
+/// otherwise read-only is cleared on that entry alone and put back when
+/// deleting fails. A read-only file with other hard links is then kept, as
+/// clearing it would change the file those links still show.
+fn remove_exact(p: &std::path::Path, dir: bool) -> std::io::Result<()> {
+    let r = if dir { std::fs::remove_dir(p) } else { std::fs::remove_file(p) };
     match r {
-        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(()),
+        #[cfg(windows)]
+        Err(e) if e.kind() == std::io::ErrorKind::PermissionDenied => delete_read_only(p).map_err(|x| if x.kind() == std::io::ErrorKind::Other { x } else { e }),
         r => r,
     }
 }
 
-/// Removes an empty folder; a read-only one, or one whose files Windows is
-/// still finishing to delete, gets a few more tries.
-fn remove_dir_force(p: &std::path::Path) -> std::io::Result<()> {
-    let mut tries = 0u64;
-    loop {
-        match std::fs::remove_dir(p) {
-            Err(e) if tries < 5 && e.kind() == std::io::ErrorKind::PermissionDenied => {
-                let Ok(m) = std::fs::symlink_metadata(p) else { return Err(e) };
-                let mut perm = m.permissions();
-                #[allow(clippy::permissions_set_readonly_false)]
-                perm.set_readonly(false);
-                std::fs::set_permissions(p, perm).map_err(|_| e)?;
-            }
-            Err(e) if tries < 5 && e.kind() == std::io::ErrorKind::DirectoryNotEmpty => std::thread::sleep(std::time::Duration::from_millis(10 << tries)),
-            r => return r,
-        }
-        tries += 1;
+#[cfg(windows)]
+fn delete_read_only(p: &std::path::Path) -> std::io::Result<()> {
+    use std::os::windows::fs::OpenOptionsExt;
+    use std::os::windows::io::AsRawHandle;
+    use windows::Win32::Foundation::HANDLE;
+    use windows::Win32::Storage::FileSystem::*;
+    // DELETE | FILE_READ_ATTRIBUTES | FILE_WRITE_ATTRIBUTES, all sharing, the entry itself (no link following)
+    let f = std::fs::OpenOptions::new().access_mode(0x0001_0000 | 0x0080 | 0x0100).share_mode(0x7).custom_flags(0x0200_0000 | 0x0020_0000).open(p)?;
+    let h = HANDLE(f.as_raw_handle());
+    let set = |class, info: *const std::ffi::c_void, size: usize| unsafe { SetFileInformationByHandle(h, class, info, size as u32) };
+    let ex = FILE_DISPOSITION_INFO_EX {
+        Flags: FILE_DISPOSITION_INFO_EX_FLAGS(FILE_DISPOSITION_FLAG_DELETE.0 | FILE_DISPOSITION_FLAG_POSIX_SEMANTICS.0 | FILE_DISPOSITION_FLAG_IGNORE_READONLY_ATTRIBUTE.0),
+    };
+    if set(FileDispositionInfoEx, &ex as *const _ as _, std::mem::size_of_val(&ex)).is_ok() {
+        return Ok(());
     }
-}
-
-fn remove_file_force(p: &std::path::Path) -> std::io::Result<()> {
-    match std::fs::remove_file(p) {
-        Ok(()) => Ok(()),
-        Err(e) => {
-            if let Ok(m) = std::fs::symlink_metadata(p) {
-                let mut perm = m.permissions();
-                #[allow(clippy::permissions_set_readonly_false)]
-                perm.set_readonly(false);
-                let _ = std::fs::set_permissions(p, perm);
-                std::fs::remove_file(p)
-            } else {
-                Err(e)
-            }
-        }
+    let mut basic = FILE_BASIC_INFO::default();
+    unsafe { GetFileInformationByHandleEx(h, FileBasicInfo, &mut basic as *mut _ as _, std::mem::size_of_val(&basic) as u32) }.map_err(|e| std::io::Error::other(e.message()))?;
+    if basic.FileAttributes & FILE_ATTRIBUTE_READONLY.0 == 0 {
+        return Err(std::io::ErrorKind::PermissionDenied.into());
     }
+    let mut info = BY_HANDLE_FILE_INFORMATION::default();
+    if unsafe { GetFileInformationByHandle(h, &mut info) }.is_err() || info.nNumberOfLinks > 1 {
+        return Err(std::io::Error::other("read-only, with other hard links that would lose it; kept"));
+    }
+    // times 0: left as they are
+    let attrs = |a: u32| FILE_BASIC_INFO { FileAttributes: if a == 0 { FILE_ATTRIBUTE_NORMAL.0 } else { a }, ..Default::default() };
+    let cleared = attrs(basic.FileAttributes & !FILE_ATTRIBUTE_READONLY.0);
+    set(FileBasicInfo, &cleared as *const _ as _, std::mem::size_of_val(&cleared)).map_err(|e| std::io::Error::other(e.message()))?;
+    let del = FILE_DISPOSITION_INFO { DeleteFile: true };
+    let r = set(FileDispositionInfo, &del as *const _ as _, std::mem::size_of_val(&del));
+    if r.is_err() {
+        let back = attrs(basic.FileAttributes);
+        let _ = set(FileBasicInfo, &back as *const _ as _, std::mem::size_of_val(&back));
+    }
+    r.map_err(|e| std::io::Error::other(e.message()))
 }
 
 /// Bytes in the current account's Recycle Bin on a drive (None if unknown).
