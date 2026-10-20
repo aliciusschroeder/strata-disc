@@ -231,7 +231,7 @@ impl StrataApp {
             let p = ui.ctx().layer_painter(ui.layer_id());
             let g = p.layout_no_wrap("Updating…".into(), font(12.0), pal.text3);
             let x = clip.max.x - 14.0 - g.size().x;
-            let cy = clip.min.y - 23.0;
+            let cy = clip.min.y - 29.0;
             icons::spinner(&p, Rect::from_center_size(pos2(x - 12.0, cy), vec2(14.0, 14.0)), pal.accent, ui.input(|i| i.time));
             p.galley(pos2(x, cy - g.size().y / 2.0), g, pal.text3);
             ui.ctx().request_repaint_after(std::time::Duration::from_millis(50));
