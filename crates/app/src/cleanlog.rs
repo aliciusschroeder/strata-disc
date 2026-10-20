@@ -233,12 +233,14 @@ pub fn append(p: &Path, run: &Run) -> std::io::Result<()> {
     static SEQ: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
     let _w = WRITING.lock();
     let line = serde_json::to_string(run).map_err(std::io::Error::other)?;
-    let mut lines = read_lines(p)?;
-    lines.push(line);
-    trim(&mut lines, KEEP_RUNS, KEEP_BYTES);
     if let Some(d) = p.parent() {
         std::fs::create_dir_all(d)?;
     }
+    // and one Strata at a time
+    let _lock = FileLock::take(&p.with_extension("jsonl.lock"))?;
+    let mut lines = read_lines(p)?;
+    lines.push(line);
+    trim(&mut lines, KEEP_RUNS, KEEP_BYTES);
     // a whole new file, so a crash never leaves half a history; named per
     // process and write, so two Strata windows never share one
     let tmp = p.with_extension(format!("jsonl.{}-{}.tmp", std::process::id(), SEQ.fetch_add(1, std::sync::atomic::Ordering::Relaxed)));
@@ -247,6 +249,39 @@ pub fn append(p: &Path, run: &Run) -> std::io::Result<()> {
         let _ = std::fs::remove_file(&tmp);
     }
     r
+}
+
+/// A lock file held while the history is read and written again, so two
+/// Strata windows never write over each other's runs. One left behind by a
+/// Strata that ended while writing is taken over after half a minute.
+struct FileLock(PathBuf);
+
+impl FileLock {
+    fn take(p: &Path) -> std::io::Result<FileLock> {
+        let t0 = std::time::Instant::now();
+        loop {
+            match std::fs::OpenOptions::new().write(true).create_new(true).open(p) {
+                Ok(_) => return Ok(FileLock(p.to_path_buf())),
+                Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => {
+                    let stale = std::fs::metadata(p).and_then(|m| m.modified()).is_ok_and(|t| t.elapsed().unwrap_or_default().as_secs() > 30);
+                    if stale {
+                        let _ = std::fs::remove_file(p);
+                    } else if t0.elapsed().as_secs() >= 3 {
+                        return Err(std::io::Error::other("another Strata is writing the history"));
+                    } else {
+                        std::thread::sleep(std::time::Duration::from_millis(20));
+                    }
+                }
+                Err(e) => return Err(e),
+            }
+        }
+    }
+}
+
+impl Drop for FileLock {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_file(&self.0);
+    }
 }
 
 /// Drops the oldest lines until at most `runs` remain within `bytes`; the newest always stays.
@@ -630,6 +665,20 @@ mod tests {
         append(&fresh, &run(5, 50, 0)).unwrap();
         assert_eq!(load(&fresh).unwrap().len(), 1);
         assert!(std::fs::read_dir(&dir).unwrap().flatten().all(|e| !e.file_name().to_string_lossy().ends_with(".tmp")));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn the_history_lock_is_taken_one_at_a_time() {
+        let dir = std::env::temp_dir().join(format!("strata-cleanlog-lock-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let p = dir.join("cleanups.jsonl.lock");
+        let first = FileLock::take(&p).unwrap();
+        let t0 = std::time::Instant::now();
+        assert!(FileLock::take(&p).is_err() && t0.elapsed().as_secs() >= 3);
+        drop(first);
+        assert!(!p.exists());
+        drop(FileLock::take(&p).unwrap());
         let _ = std::fs::remove_dir_all(&dir);
     }
 
