@@ -172,12 +172,21 @@ pub fn insight(t: &Tree, groups: &[DupGroup], now: u32) -> Option<Insight> {
                     keep: Vec::new(),
                 };
                 if let Some(id) = u.hf.as_ref().filter(|id| crate::insights::plain_token(id)) {
-                    it.clean = Clean::Command;
-                    let shell = match t.graft_of(n) {
-                        Some(gr) => format!("wsl:{}", gr.distro),
-                        None => "powershell".into(),
+                    // HF_HUB_CACHE names the hub this copy is in, which need not be the default one
+                    let linux = t.graft_of(n).map(|g| g.distro.clone());
+                    let hub = t.parent(u.node).map(|h| if linux.is_some() { t.linux_path(h).unwrap_or_default() } else { t.path(h) }).unwrap_or_default();
+                    let text = match linux {
+                        Some(_) => "HF_HUB_CACHE={envpath} hf cache rm {id} -y",
+                        None => "$env:HF_HUB_CACHE = {envpath}; hf cache rm {id} -y; Remove-Item Env:HF_HUB_CACHE",
                     };
-                    it.cmd = Some(Cmd { text: format!("hf cache rm {id} -y"), shell, admin: false });
+                    if let Some(text) = crate::insights::fill_cmd(text, linux.is_some(), &[("envpath", &hub), ("id", id)]) {
+                        it.clean = Clean::Command;
+                        let shell = match linux {
+                            Some(d) => format!("wsl:{d}"),
+                            None => "powershell".into(),
+                        };
+                        it.cmd = Some(Cmd { text, shell, admin: false });
+                    }
                 }
                 unit_items.insert(u.node, items.len());
                 items.push(it);
@@ -250,4 +259,19 @@ pub fn by_name_and_size(t: &Tree, groups: &[Vec<u32>]) -> Vec<DupGroup> {
         }
     }
     out
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn model_copies_are_removed_from_their_own_hub() {
+        let (t, e) = crate::demo::build(42);
+        let g = size_groups(&t, 32 << 20, 6000);
+        let ins = insight(&t, &by_name_and_size(&t, &g), e.now).expect("duplicates");
+        let it = ins.items.iter().find(|i| i.label.starts_with("Qwen/Qwen3-8B")).expect("model copy");
+        let c = it.cmd.as_ref().unwrap();
+        assert_eq!((c.text.as_str(), c.shell.as_str()), ("HF_HUB_CACHE=/home/sam/.cache/huggingface/hub hf cache rm model/Qwen/Qwen3-8B -y", "wsl:Ubuntu-24.04"));
+    }
 }

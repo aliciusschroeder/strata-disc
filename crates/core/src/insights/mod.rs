@@ -623,24 +623,39 @@ impl<'a> Ctx<'a> {
         };
         let mut it = self.item(node, r.clean.clone(), label, note, selected);
         it.admin = r.admin;
-        let cmd = |c: &str| {
-            let linux = r.scope == Scope::Linux;
-            let shell = if linux { format!("wsl:{}", self.distro_of(node).unwrap_or_default()) } else { "powershell".to_string() };
-            let mut text = c.replace("{name}", self.t.name(node));
-            if text.contains("{path}") {
-                let p = if linux { sh_arg(&self.t.linux_path(node).unwrap_or_default()) } else { ps_arg(&self.t.path(node)) };
-                text = text.replace("{path}", &p);
+        // commands name the item's own location, quoted for their shell
+        let linux = r.scope == Scope::Linux;
+        let shell = if linux { format!("wsl:{}", self.distro_of(node).unwrap_or_default()) } else { "powershell".to_string() };
+        let path = if linux { self.t.linux_path(node).unwrap_or_default() } else { self.t.path(node) };
+        let vals = [("name", self.t.name(node)), ("path", path.as_str()), ("envpath", path.as_str())];
+        let cmd = |c: &str| fill_cmd(c, linux, &vals).map(|text| Cmd { text, shell: shell.clone(), admin: r.admin });
+        // only a command that cleans is kept: on other rules `cmd` names the tool's own equivalent
+        let mut withheld = false;
+        if r.clean == Clean::Command {
+            if let Some(c) = r.cmd.filter(|c| !c.is_empty()) {
+                it.cmd = cmd(c);
+                withheld = it.cmd.is_none();
             }
-            Cmd { text, shell, admin: r.admin }
-        };
-        it.cmd = r.cmd.filter(|c| !c.is_empty()).map(cmd);
-        if !r.alts.is_empty() {
-            it.mode_label = r.mode.to_string();
-            it.alts = r
-                .alts
-                .iter()
-                .map(|a| Alt { label: a.label.to_string(), note: a.note.to_string(), clean: a.clean.clone(), cmd: a.cmd.map(cmd), bytes: self.freed(node, &a.clean) })
-                .collect();
+        }
+        if withheld {
+            // a location the shell could misread: nothing runs for it
+            (it.clean, it.bytes, it.selected) = (Clean::None, 0, false);
+            it.note = if it.note.is_empty() { "no command for this location".into() } else { format!("{} · no command for this location", it.note) };
+        }
+        it.alts = r
+            .alts
+            .iter()
+            .filter_map(|a| {
+                // an alternative whose command cannot be built is not offered
+                let c = match a.cmd {
+                    Some(c) if a.clean == Clean::Command => Some(cmd(c)?),
+                    _ => None,
+                };
+                Some(Alt { label: a.label.to_string(), note: a.note.to_string(), clean: a.clean.clone(), cmd: c, bytes: self.freed(node, &a.clean) })
+            })
+            .collect();
+        if !it.alts.is_empty() {
+            it.mode_label = if withheld { "no command for this location".into() } else { r.mode.to_string() };
         }
         // children that always stay, whether excluded from insights or tiny:
         // the cleanup goes around them and the item does not count them
@@ -1722,21 +1737,19 @@ impl<'a> Ctx<'a> {
                 if stable && lone_stable {
                     continue;
                 }
-                let it = Item {
-                    selected: !stable && self.env.now.saturating_sub(t.node(k).mtime) > 60 * DAY,
-                    cmd: Some(Cmd {
-                        text: format!("rustup toolchain uninstall {nm}"),
-                        shell: if linux { format!("wsl:{}", self.distro_of(k).unwrap_or_default()) } else { "powershell".into() },
-                        admin: false,
-                    }),
-                    ..self.item(
-                        k,
-                        Clean::Command,
-                        nm.to_string(),
-                        if stable { "stable channel".into() } else { format!("installed {}", fmt::age(t.node(k).mtime, self.env.now)) },
-                        false,
-                    )
+                let note = if stable { "stable channel".into() } else { format!("installed {}", fmt::age(t.node(k).mtime, self.env.now)) };
+                let mut it = self.item(k, Clean::Command, nm.to_string(), note, !stable && self.env.now.saturating_sub(t.node(k).mtime) > 60 * DAY);
+                // RUSTUP_HOME names this installation, not the rustup on PATH
+                let home = t.parent(tc).map(|h| if linux { t.linux_path(h).unwrap_or_default() } else { t.path(h) }).unwrap_or_default();
+                let text = if linux {
+                    "RUSTUP_HOME={envpath} rustup toolchain uninstall {name}"
+                } else {
+                    "$env:RUSTUP_HOME = {envpath}; rustup toolchain uninstall {name}; Remove-Item Env:RUSTUP_HOME"
                 };
+                match fill_cmd(text, linux, &[("envpath", &home), ("name", nm)]) {
+                    Some(text) => it.cmd = Some(Cmd { text, shell: shell_of(&self.distro_of(k)), admin: false }),
+                    None => (it.clean, it.bytes, it.selected, it.note) = (Clean::None, 0, false, format!("{} · no command for this toolchain", it.note)),
+                }
                 ins.items.push(it);
             }
             installed.insert(tc, kids.len());
@@ -2214,7 +2227,56 @@ impl<'a> Ctx<'a> {
 /// A rule label with `{star}` (what the rule's first `*` component matched)
 /// and `{name}` (the node's own name) filled in.
 fn fill_label(label: &str, star: Option<&str>, name: &str) -> String {
-    label.replace("{star}", star.unwrap_or(name)).replace("{name}", name)
+    subst(label, |k| match k {
+        "star" => Some(star.unwrap_or(name).to_string()),
+        "name" => Some(name.to_string()),
+        _ => None,
+    })
+}
+
+/// Replaces every `{key}` that `f` knows in one pass, so a value that itself
+/// holds `{…}` is never filled in again; unknown keys stay as written.
+fn subst(text: &str, mut f: impl FnMut(&str) -> Option<String>) -> String {
+    let mut out = String::with_capacity(text.len() + 32);
+    let mut rest = text;
+    while let Some(i) = rest.find('{') {
+        out.push_str(&rest[..i]);
+        let tail = &rest[i..];
+        match tail.find('}').and_then(|j| f(&tail[1..j]).map(|v| (v, j))) {
+            Some((v, j)) => {
+                out.push_str(&v);
+                rest = &tail[j + 1..];
+            }
+            None => {
+                out.push('{');
+                rest = &tail[1..];
+            }
+        }
+    }
+    out.push_str(rest);
+    out
+}
+
+/// Characters cmd.exe acts on when PowerShell hands a bare argument to a
+/// .cmd shim (pnpm, npm, conda…): such a value cannot be passed safely.
+const CMD_META: &[char] = &['&', '|', '<', '>', '^', '%', '!', '"', '(', ')'];
+
+/// A command for one shell with its placeholders filled in one pass, each
+/// value quoted for that shell (`vals`: key → value). `{name}` and `{path}`
+/// are arguments of the tool; `{envpath}` is the value of a variable naming
+/// one directory, which never reaches a shim. None when a value cannot be
+/// passed safely: a leading '-' reads as an option, an argument on Windows
+/// must not hold characters cmd.exe acts on, and a variable must not hold
+/// list separators (`CONDA_PKGS_DIRS=a,b` names two directories).
+pub fn fill_cmd(text: &str, linux: bool, vals: &[(&str, &str)]) -> Option<String> {
+    let mut ok = true;
+    let out = subst(text, |k| {
+        let v = vals.iter().find(|x| x.0 == k)?.1;
+        let bad = v.is_empty() || v.starts_with('-') || if k == "envpath" { v.contains([',', ';']) } else { !linux && v.contains(CMD_META) };
+        ok &= !bad;
+        Some(if linux { sh_arg(v) } else { ps_arg(v) })
+    });
+    ok.then_some(out)
 }
 
 /// What the first wildcard component of a location rule matched for `node`
@@ -2389,9 +2451,10 @@ pub fn plain_token(s: &str) -> bool {
     !s.is_empty() && s.chars().all(|c| c.is_ascii_alphanumeric() || matches!(c, '.' | '_' | '-' | '/'))
 }
 
-/// One PowerShell argument: as is when plain, single-quoted otherwise.
+/// One PowerShell argument: as is when plain, single-quoted otherwise (also
+/// with a leading '-', which PowerShell would read as a parameter name).
 pub fn ps_arg(s: &str) -> String {
-    if plain_token(s) {
+    if plain_token(s) && !s.starts_with('-') {
         s.to_string()
     } else {
         ps_single_quoted(s)
@@ -2400,7 +2463,7 @@ pub fn ps_arg(s: &str) -> String {
 
 /// One POSIX shell argument: as is when plain, single-quoted otherwise.
 pub fn sh_arg(s: &str) -> String {
-    if plain_token(s) {
+    if plain_token(s) && !s.starts_with('-') {
         s.to_string()
     } else {
         format!("'{}'", s.replace('\'', "'\\''"))
@@ -2794,7 +2857,9 @@ mod tests {
         // uv: delete by default, prune as the alternative
         let it = item_at(&a, t.resolve("Users\\me\\AppData\\Local\\uv\\cache").unwrap());
         assert_eq!(it.clean, Clean::Delete);
-        assert_eq!(it.mode(1), (Clean::Command, ps("uv cache prune"), it.bytes));
+        assert_eq!(it.mode(1), (Clean::Command, ps("uv cache prune --cache-dir 'C:\\Users\\me\\AppData\\Local\\uv\\cache'"), it.bytes));
+        // a command on a deleted folder names the tool's equivalent but is not offered
+        assert_eq!(it.cmd, None);
         assert_eq!((it.mode_name(0), it.mode_name(1)), ("delete entire cache", "prune unused"));
         // a tool without another mode
         let it = item_at(&a, t.resolve("Users\\me\\AppData\\Local\\pip\\cache").unwrap());
@@ -2803,11 +2868,82 @@ mod tests {
         let it = item_at(&a, lin(&t, "home/me/.local/share/pnpm/store"));
         assert_eq!(it.cmd, wsl("pnpm store prune --store-dir /home/me/.local/share/pnpm/store", false));
         assert_eq!(it.mode(1).0, Clean::Delete);
-        assert_eq!(item_at(&a, lin(&t, "home/me/.cache/uv")).mode(1).1, wsl("uv cache prune", false));
+        assert_eq!(item_at(&a, lin(&t, "home/me/.cache/uv")).mode(1).1, wsl("uv cache prune --cache-dir /home/me/.cache/uv", false));
         let it = item_at(&a, lin(&t, "var/cache/apt/archives"));
         assert_eq!(it.mode(0).1, wsl("apt-get clean", true));
         assert_eq!(it.mode(1).1, wsl("apt-get autoclean", true));
-        assert_eq!(sh_arg("/home/a b/it's"), "'/home/a b/it'\\''s'");
+    }
+
+    #[test]
+    fn commands_name_their_own_location() {
+        let (mut b, r) = win_tree();
+        let users = dir(&mut b, r, "Users");
+        // a profile name cmd.exe would misread when a .cmd shim gets it
+        for u in ["me", "R&D"] {
+            let home = dir(&mut b, users, u);
+            let st = mkdirs(&mut b, home, ".pnpm-store/v10");
+            file(&mut b, st, "blob", 400 * MB);
+            let local = mkdirs(&mut b, home, "AppData/Local");
+            let uv = mkdirs(&mut b, local, "uv/cache");
+            file(&mut b, uv, "wheel", 300 * MB);
+            let pk = mkdirs(&mut b, home, "miniconda3/pkgs");
+            file(&mut b, pk, "numpy.conda", 200 * MB);
+            let gm = mkdirs(&mut b, home, "go/pkg/mod");
+            file(&mut b, gm, "x.zip", 100 * MB);
+        }
+        let t = b.finalize(TreeInfo { root_path: "C:\\".into(), ..Default::default() });
+        let a = analyze(&t, &env());
+        let it = |p: &str| item_at(&a, t.resolve(p).unwrap()).clone();
+        let text = |i: &Item| i.cmd.as_ref().map(|c| c.text.clone()).unwrap_or_default();
+        // the tool is told which folder to clean, not left to its default
+        assert_eq!(text(&it("Users\\me\\miniconda3\\pkgs")), "$env:CONDA_PKGS_DIRS = 'C:\\Users\\me\\miniconda3\\pkgs'; conda clean --all -y; Remove-Item Env:CONDA_PKGS_DIRS");
+        assert_eq!(text(&it("Users\\me\\go\\pkg\\mod")), "$env:GOMODCACHE = 'C:\\Users\\me\\go\\pkg\\mod'; go clean -modcache; Remove-Item Env:GOMODCACHE");
+        // a variable's value never reaches cmd.exe: offered for R&D too
+        assert!(text(&it("Users\\R&D\\miniconda3\\pkgs")).starts_with("$env:CONDA_PKGS_DIRS = 'C:\\Users\\R&D\\miniconda3\\pkgs';"));
+        // an argument would: pnpm's prune is withheld, deleting the store stays possible
+        let p = it("Users\\R&D\\.pnpm-store");
+        assert_eq!((p.clean.clone(), p.cmd.clone(), p.selected), (Clean::None, None, false));
+        assert_eq!(p.mode(1).0, Clean::Delete);
+        assert_eq!(p.mode_name(0), "no command for this location");
+        assert!(p.note.ends_with("no command for this location"));
+        // uv's prune alternative is dropped, deleting the cache stays
+        let u = it("Users\\R&D\\AppData\\Local\\uv\\cache");
+        assert!(u.clean == Clean::Delete && u.alts.is_empty() && u.mode_name(0).is_empty());
+        assert_eq!(it("Users\\me\\AppData\\Local\\uv\\cache").alts.len(), 1);
+    }
+
+    #[test]
+    fn placeholders_are_quoted_and_filled_once() {
+        // a folder name that is a command, and a path that looks like a placeholder
+        let vals = [("name", "x; rm -rf ~"), ("path", "{name}")];
+        assert_eq!(fill_cmd("t {name} {path} {other}", true, &vals).unwrap(), "t 'x; rm -rf ~' '{name}' {other}");
+        assert_eq!(fill_cmd("t {name} {path}", false, &vals).unwrap(), "t 'x; rm -rf ~' '{name}'");
+        assert_eq!(fill_label("{star} › {name}", Some("{name}"), "n"), "{name} › n");
+        // values that cannot be passed safely
+        assert_eq!(fill_cmd("t {name}", true, &[("name", "-rf")]), None);
+        assert_eq!(fill_cmd("t {path}", false, &[("path", "C:\\Users\\R&D")]), None);
+        assert_eq!(fill_cmd("t {path}", false, &[("path", "C:\\100%")]), None);
+        assert!(fill_cmd("t {path}", true, &[("path", "/home/R&D")]).is_some());
+        assert!(fill_cmd("X={envpath} t", false, &[("envpath", "C:\\R&D!")]).is_some());
+        assert_eq!(fill_cmd("X={envpath} t", true, &[("envpath", "/a,b")]), None);
+        assert_eq!(fill_cmd("t {path}", true, &[("path", "")]), None);
+    }
+
+    #[test]
+    fn shell_arguments_are_quoted() {
+        for (s, ps, sh) in [
+            ("plain-1.0/x_y", "plain-1.0/x_y", "plain-1.0/x_y"),
+            ("it's", "'it''s'", "'it'\\''s'"),
+            ("it\u{2019}s", "'it\u{2019}\u{2019}s'", "'it\u{2019}s'"),
+            ("$HOME", "'$HOME'", "'$HOME'"),
+            ("a`b", "'a`b'", "'a`b'"),
+            ("a b", "'a b'", "'a b'"),
+            ("Zoë", "'Zoë'", "'Zoë'"),
+            ("-rf", "'-rf'", "'-rf'"),
+            ("C:\\Users\\me", "'C:\\Users\\me'", "'C:\\Users\\me'"),
+        ] {
+            assert_eq!((ps_arg(s), sh_arg(s)), (ps.to_string(), sh.to_string()), "{s}");
+        }
     }
 
     /// Side of an item as the tests see it: None on Windows, else the distro.
@@ -2873,6 +3009,11 @@ mod tests {
             assert!(sep.insights.iter().any(|i| i.id == id), "{id} missing");
         }
         assert!(!sep.insights.iter().any(|i| i.id == "linux-caches"));
+        // rustup is told which installation a toolchain belongs to
+        let cmds: Vec<&str> =
+            sep.insights.iter().filter(|i| i.id.starts_with("rustup")).flat_map(|i| i.items.iter()).filter_map(|i| i.cmd.as_ref()).map(|c| c.text.as_str()).collect();
+        assert!(cmds.contains(&"$env:RUSTUP_HOME = 'C:\\Users\\sam\\.rustup'; rustup toolchain uninstall 1.79.0-x86_64-pc-windows-msvc; Remove-Item Env:RUSTUP_HOME"), "{cmds:?}");
+        assert!(cmds.contains(&"RUSTUP_HOME=/home/sam/.rustup rustup toolchain uninstall nightly-2025-05-20-x86_64-unknown-linux-gnu"), "{cmds:?}");
         // merged: only cards about WSL itself stay per distro; WSL items say where they are
         for ins in &merged.insights {
             assert!(!ins.id.contains("@wsl:") || ins.category == Category::Wsl, "{}", ins.id);
