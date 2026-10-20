@@ -36,7 +36,7 @@ impl StrataApp {
                 ("Ctrl+F", "search; Enter jumps to the first match"),
                 ("↑ ↓  PgUp PgDn  Home End", "move in the tree or search results"),
                 ("→ ←", "expand / collapse, go to parent"),
-                ("Numpad *", "expand all folders within the selected one"),
+                ("*", "expand all folders within the selected one"),
                 ("Enter, double-click (tree)", "zoom the treemap into the folder"),
                 ("Backspace", "zoom out one level"),
                 ("Alt+← Alt+→, mouse back/forward", "back / forward"),
