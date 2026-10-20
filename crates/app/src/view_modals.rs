@@ -472,6 +472,10 @@ impl StrataApp {
                     }
                     ui.add_space(4.0);
                 }
+                if done.commands > 0 && demo && total > 0 {
+                    let what = if done.commands == 1 { "the command was".to_string() } else { format!("the {} commands were", done.commands) };
+                    modal_note(ui, &pal, Icon::Terminal, &format!("Demo: {what} not run."));
+                }
                 if done.commands > 0 && !demo {
                     modal_note(
                         ui,
