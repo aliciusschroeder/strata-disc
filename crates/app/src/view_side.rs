@@ -609,11 +609,16 @@ impl StrataApp {
                     x += 26.0;
                 }
                 let size_w = 74.0;
-                let label_w = r.max.x - x - size_w - 6.0;
+                let mut label_w = r.max.x - x - size_w - 6.0;
                 let ty = if it.note.is_empty() { r.center().y - 8.0 } else { r.min.y + 3.0 };
+                // items inside a WSL distro say so, whatever card they are in
+                let distro = t.graft_of(it.node).map(|g| g.distro.clone());
+                if let Some(d) = &distro {
+                    label_w -= wsl_tag(ui, &pal, pos2(x + label_w, ty - 0.5), d, &it.label, label_w);
+                }
                 widgets::text_trunc(ui, pos2(x, ty), Align2::LEFT_TOP, &it.label, font(12.5), pal.text, label_w);
                 if !it.note.is_empty() {
-                    widgets::text_trunc(ui, pos2(x, r.min.y + 19.0), Align2::LEFT_TOP, &it.note, font(11.0), pal.text3, label_w);
+                    widgets::text_trunc(ui, pos2(x, r.min.y + 19.0), Align2::LEFT_TOP, &it.note, font(11.0), pal.text3, r.max.x - x - size_w - 6.0);
                 }
                 let shown = if it.bytes > 0 || it.size == 0 { it.bytes } else { it.size };
                 ui.painter().text(pos2(r.max.x - 4.0, ty), Align2::RIGHT_TOP, if shown > 0 { fmt::size(shown) } else { String::new() }, font_semi(12.0), pal.text);
@@ -624,6 +629,9 @@ impl StrataApp {
                 let tt = t.clone();
                 let resp = resp.on_hover_ui(move |ui| {
                     ui.label(tt.path(node));
+                    if let Some(d) = &distro {
+                        ui.label(egui::RichText::new(format!("Inside WSL · {d}")).color(pal.text3));
+                    }
                 });
                 if resp.clicked() {
                     // selecting from here keeps the list as it is
@@ -1125,6 +1133,21 @@ fn scope_items(t: &Tree, a: &insights::Analysis, key: (usize, u64, u64, u32)) ->
     };
     let totals = [dedup(&by_safety[0]), dedup(&by_safety[1]), dedup(&by_safety[2])];
     ScopeCache { key, items, bytes, totals }
+}
+
+/// Marks an insight item inside a WSL distro, right-aligned at `right` on the
+/// label line: penguin and distro name, or just "WSL" when the label needs the
+/// room (or names the distro already). Returns the width taken from the label.
+fn wsl_tag(ui: &Ui, pal: &Pal, right: egui::Pos2, distro: &str, label: &str, room: f32) -> f32 {
+    let f = font_semi(10.5);
+    let w_of = |s: &str| ui.fonts_mut(|fo| fo.layout_no_wrap(s.to_string(), f.clone(), Color32::PLACEHOLDER)).size().x + 26.0;
+    let text = if room - w_of(distro) >= 120.0 && !label.contains(distro) { distro } else { "WSL" };
+    let g = ui.fonts_mut(|fo| fo.layout_no_wrap(text.to_string(), f.clone(), Color32::PLACEHOLDER));
+    let r = Rect::from_min_size(pos2(right.x - g.size().x - 26.0, right.y), vec2(g.size().x + 26.0, 17.0));
+    ui.painter().rect_filled(r, CornerRadius::same(9), with_alpha(pal.text, 0.08));
+    icons::paint(ui.painter(), Rect::from_min_size(pos2(r.min.x + 5.0, r.center().y - 7.0), vec2(14.0, 14.0)), Icon::Penguin, pal.text2);
+    ui.painter().galley(pos2(r.min.x + 20.0, r.center().y - g.size().y / 2.0), g, pal.text2);
+    r.width() + 6.0
 }
 
 fn note(ui: &mut Ui, pal: &Pal, icon: Icon, text: &str) {
