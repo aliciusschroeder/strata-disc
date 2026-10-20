@@ -442,7 +442,7 @@ pub fn execute(job: &Job) -> CleanReport {
         prog.tick(bytes);
         bins_done += 1;
     }
-    let cmds_ran = if job.demo {
+    if job.demo {
         // nothing is deleted; paced so the progress can be followed (about two seconds)
         let pace = Duration::from_micros((2_000_000 / targets.len().max(1) as u64).min(300_000));
         let start = Instant::now();
@@ -473,11 +473,13 @@ pub fn execute(job: &Job) -> CleanReport {
                 c.started = true;
             }
         }
-        !prog.stopped()
     } else {
         delete(job, &targets, &mut done, elevated, &mut out);
-        !prog.stopped() && run_commands(cmds, disks.clone(), prog, &mut out)
-    };
+        if !prog.stopped() {
+            run_commands(cmds, disks.clone(), prog, &mut out);
+        }
+    }
+    let stopped = prog.stopped();
     // what a stop left untouched or half done
     let mut pending = vec![0usize; job.entries.len()];
     for (t, _) in targets.iter().zip(&done).filter(|x| !*x.1) {
@@ -498,20 +500,21 @@ pub fn execute(job: &Job) -> CleanReport {
     for (ei, e) in job.entries.iter().enumerate().filter(|x| x.1.on) {
         let l = &mut out.log[ei];
         let is_cmd = e.mode == Clean::Command;
-        let cmd_started = e.cmd.as_ref().is_some_and(|c| out.cmds.iter().any(|x| x.text == c.text && x.shell == c.shell && x.started));
+        // a command not started: stopped before it, or it failed to start
+        let cmd_missed = is_cmd && !e.cmd.as_ref().is_some_and(|c| out.cmds.iter().any(|x| x.text == c.text && x.shell == c.shell && x.started));
         let none_went = l.removed == 0 && l.bytes == 0;
-        l.status = if !prepared[ei] || (is_cmd && !cmds_ran) || (l.targets.max(l.within.is_some() as usize) > 0 && pending[ei] >= l.targets.max(1) && none_went) {
+        l.status = if !prepared[ei] || (cmd_missed && stopped) || (l.targets.max(l.within.is_some() as usize) > 0 && pending[ei] >= l.targets.max(1) && none_went) {
             Status::NotRun
         } else if pending[ei] > 0 {
             Status::Partial
-        } else if (is_cmd && !cmd_started) || (l.removed == 0 && l.error_count() > 0) {
+        } else if cmd_missed || (l.removed == 0 && l.error_count() > 0) {
             Status::Failed
         } else if l.error_count() > 0 || l.gone > 0 {
             Status::Partial
         } else {
             Status::Done
         };
-        if !prepared[ei] || pending[ei] > 0 || (is_cmd && !cmds_ran) {
+        if !prepared[ei] || pending[ei] > 0 || (cmd_missed && stopped) {
             rep.skipped.push(e.label.clone());
         }
         l.label = e.label.clone();
@@ -535,7 +538,7 @@ pub fn execute(job: &Job) -> CleanReport {
     rep.items_done = done.iter().filter(|d| **d).count() + bins_done;
     let went: FxHashSet<(usize, u32)> = rep.removed.iter().filter(|r| r.dest != Dest::Gone).map(|r| (r.vol, r.node)).collect();
     rep.items_removed = targets.iter().filter(|t| went.contains(&(t.vol, t.node))).count() + bins_emptied;
-    rep.cancelled = prog.stopped() && !rep.skipped.is_empty();
+    rep.cancelled = stopped && !rep.skipped.is_empty();
     rep.ms = prog.started.elapsed().as_millis() as u64;
     // the record for the cleanup history
     run.ended = strata_core::fmt::now_secs();
@@ -722,8 +725,8 @@ fn delete(job: &Job, targets: &[Target], done: &mut [bool], elevated: bool, out:
     }
 }
 
-/// Starts the plan's commands and the compaction. False when a stop came first.
-fn run_commands(mut cmds: Vec<Cmd>, disks: Vec<(String, String)>, prog: &CleanProgress, out: &mut Out) -> bool {
+/// Starts the plan's commands and the compaction, until a stop.
+fn run_commands(mut cmds: Vec<Cmd>, disks: Vec<(String, String)>, prog: &CleanProgress, out: &mut Out) {
     prog.set_phase(Phase::Commands);
     let started = |out: &mut Out, texts: &[String]| {
         for c in out.cmds.iter_mut().filter(|c| texts.contains(&c.text)) {
@@ -733,7 +736,7 @@ fn run_commands(mut cmds: Vec<Cmd>, disks: Vec<(String, String)>, prog: &CleanPr
     // links (steam://uninstall/…) open one by one; the app behind them asks itself
     for c in cmds.iter().filter(|c| c.shell == "url") {
         if prog.stopped() {
-            return false;
+            return;
         }
         match platform::run_command(c) {
             Ok(()) => {
@@ -762,7 +765,7 @@ fn run_commands(mut cmds: Vec<Cmd>, disks: Vec<(String, String)>, prog: &CleanPr
     if disks.is_empty() && late.is_empty() {
         for ((shell, admin), texts) in groups {
             if prog.stopped() {
-                return false;
+                return;
             }
             let joined = if shell.starts_with("wsl:") { wsl_body(&texts) } else { ps_body(&texts) };
             if let Err(err) = platform::run_command(&Cmd { text: joined, shell, admin }) {
@@ -772,7 +775,7 @@ fn run_commands(mut cmds: Vec<Cmd>, disks: Vec<(String, String)>, prog: &CleanPr
             out.rep.commands += texts.len();
             started(out, &texts);
         }
-        return true;
+        return;
     }
     // WSL and Docker Desktop get shut down: everything runs in one window, in order,
     // so nothing is cut off and the disks are compacted after the space is freed
@@ -812,7 +815,7 @@ fn run_commands(mut cmds: Vec<Cmd>, disks: Vec<(String, String)>, prog: &CleanPr
         ps.push_str(&insights::compact_script_all(&disks));
     }
     if prog.stopped() {
-        return false;
+        return;
     }
     let admin = !disks.is_empty() || cmds.iter().any(|c| c.admin);
     match platform::run_command(&Cmd { text: ps, shell: "powershell".into(), admin }) {
@@ -823,7 +826,6 @@ fn run_commands(mut cmds: Vec<Cmd>, disks: Vec<(String, String)>, prog: &CleanPr
         }
         Err(e) => out.err(None, if disks.is_empty() { "commands" } else { "compacting the WSL disk" }, e),
     }
-    true
 }
 
 /// Sampled then full hashing (within a read budget) of size-matched files,
@@ -1156,7 +1158,7 @@ mod tests {
         let p = j.progress.clone();
         // stop while the second item is on its way (demo items take 300 ms each)
         let w = std::thread::spawn(move || {
-            while p.items.load(Ordering::Relaxed) < 1 {
+            while !p.current.lock().ends_with("f1.tmp") {
                 std::thread::sleep(Duration::from_millis(2));
             }
             p.cancel.store(true, Ordering::Relaxed);
