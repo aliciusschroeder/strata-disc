@@ -20,13 +20,15 @@ pub struct Remap<'a> {
     new: &'a Tree,
     same_ids: bool,
     memo: FxHashMap<u32, u32>,
+    /// Children by name of the big folders of the new tree looked into.
+    index: FxHashMap<u32, FxHashMap<&'a [u8], u32>>,
 }
 
 impl<'a> Remap<'a> {
     /// `same_ids`: the new tree is the old one changed in place, so an id
     /// that still names the same entry is taken as it is.
     pub fn new(old: &'a Tree, new: &'a Tree, same_ids: bool) -> Self {
-        Remap { old, new, same_ids, memo: FxHashMap::default() }
+        Remap { old, new, same_ids, memo: FxHashMap::default(), index: FxHashMap::default() }
     }
 
     /// The node at `id`'s path in the new tree.
@@ -56,11 +58,33 @@ impl<'a> Remap<'a> {
         };
         for &c in chain.iter().rev() {
             if at != NONE {
-                at = child_named(new, at, old.name_bytes(c)).unwrap_or(NONE);
+                at = self.child(at, old.name_bytes(c)).unwrap_or(NONE);
             }
             self.memo.insert(c, at);
         }
         (at != NONE).then_some(at)
+    }
+
+    /// The child of `dir` in the new tree named `name`, the same case first
+    /// (Linux names are case-sensitive).
+    fn child(&mut self, dir: u32, name: &[u8]) -> Option<u32> {
+        let t = self.new;
+        let kids = t.children(dir);
+        let live = |c: &&u32| t.node(**c).flags & flags::DELETED == 0;
+        // big folders get an index: thousands of expanded folders can sit in one
+        let exact = if kids.len() > 32 {
+            let idx = self.index.entry(dir).or_insert_with(|| {
+                let mut m = FxHashMap::default();
+                for &k in kids.iter().filter(live) {
+                    m.entry(t.name_bytes(k)).or_insert(k);
+                }
+                m
+            });
+            idx.get(name).copied()
+        } else {
+            kids.iter().filter(live).find(|&&c| t.name_bytes(c) == name).copied()
+        };
+        exact.or_else(|| kids.iter().filter(live).find(|&&c| t.name_bytes(c).eq_ignore_ascii_case(name)).copied())
     }
 
     /// The deepest node on the way to `id` the new tree still has.
@@ -87,13 +111,6 @@ impl<'a> Remap<'a> {
             t.parent(n).unwrap_or(t.root)
         }
     }
-}
-
-/// The child of `dir` named `name`, the same case first (Linux names are case-sensitive).
-fn child_named(t: &Tree, dir: u32, name: &[u8]) -> Option<u32> {
-    let live = |c: &&u32| t.node(**c).flags & flags::DELETED == 0;
-    let kids = t.children(dir);
-    kids.iter().filter(live).find(|&&c| t.name_bytes(c) == name).or_else(|| kids.iter().filter(live).find(|&&c| t.name_bytes(c).eq_ignore_ascii_case(name))).copied()
 }
 
 /// What a tree change could not place, by path. It is tried again after each
@@ -629,13 +646,17 @@ mod tests {
         let (dirs, _) = crate::view_center::expand_within(&t, t.root, 5_000, 100_000);
         let mut v = View { location: t.root, ..Default::default() };
         v.expanded = dirs.into_iter().chain(std::iter::once(t.root)).collect();
-        v.multi = (0..t.nodes.len() as u32).step_by(25).filter(|&n| t.node(n).flags & flags::DELETED == 0).take(50_000).collect();
-        let (e, m) = (v.expanded.len(), v.multi.len());
-        let t0 = std::time::Instant::now();
+        let e = v.expanded.len();
         // ids are not trusted: everything goes by path
+        let t0 = std::time::Instant::now();
         carry(&t, &t, &mut v, 1, false, true);
+        let ms_e = t0.elapsed().as_millis();
+        v.multi = (0..t.nodes.len() as u32).step_by(25).filter(|&n| t.node(n).flags & flags::DELETED == 0).take(50_000).collect();
+        let m = v.multi.len();
+        let t0 = std::time::Instant::now();
+        carry(&t, &t, &mut v, 2, false, true);
         let ms = t0.elapsed().as_millis();
-        println!("carried {e} expanded and {m} picked of {} nodes in {ms} ms", t.nodes.len());
+        println!("{} nodes: {e} expanded carried in {ms_e} ms; with {m} picked too in {ms} ms", t.nodes.len());
         assert_eq!((v.expanded.len(), v.multi.len()), (e, m));
         assert!(ms < 3000, "{ms} ms");
     }
