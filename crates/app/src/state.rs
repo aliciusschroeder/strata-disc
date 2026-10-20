@@ -133,6 +133,15 @@ pub struct View {
     pub anchor: Option<u32>,
     pub tree_offset: f32,
     pub tree_view_h: f32,
+    /// Sidebar scope kept against the selection (see `ScopeHold`).
+    pub hold: Option<ScopeHold>,
+    /// First row of the tree table in view and how far it is scrolled past.
+    pub top: Option<(u32, f32)>,
+    /// Row to put back at the top of the table once the rows are built again
+    /// (the tree changed under it).
+    pub keep_top: Option<(u32, f32)>,
+    /// What the last tree change could not put back yet (see `carry::Restore`).
+    pub restore: Option<Box<crate::carry::Restore>>,
 }
 
 pub struct WslSlot {
@@ -187,6 +196,19 @@ pub struct Volume {
     pub history_pending: bool,
     /// The next install of a scan also rescans the WSL distros (F5).
     pub rescan_wsl: bool,
+    /// The insights shown before the tree was replaced, kept up (dimmed) until the new tree's arrive.
+    pub stale: Option<Stale>,
+}
+
+/// An analysis of an earlier tree, with what it takes to draw it as it was.
+pub struct Stale {
+    pub analysis: Arc<Analysis>,
+    /// The tree its node ids belong to.
+    pub tree: Arc<Tree>,
+    /// Its scope cache key: tree generation, analysis number, sidebar scope.
+    pub gen: u64,
+    pub seq: u64,
+    pub scope: u32,
 }
 
 /// A change applied to a volume's tree off the UI thread.
@@ -239,7 +261,14 @@ impl Volume {
             analysis_dirty: false,
             history_pending: false,
             rescan_wsl: false,
+            stale: None,
         }
+    }
+
+    /// More changes to the tree are on their way: a scan, grafts queued or
+    /// running, WSL distros being looked inside.
+    pub fn awaits_changes(&self) -> bool {
+        self.scan.busy() || self.mutating || !self.queue.is_empty() || self.wsl.iter().any(|s| s.state.busy())
     }
 }
 
@@ -310,6 +339,9 @@ pub struct SearchState {
     pub nested: bool,
     /// Where the syntax help was drawn (kept open while the pointer is on it).
     pub help_rect: Option<egui::Rect>,
+    /// Result to pick again once the search ran on a changed tree: (volume,
+    /// path, the index picked meanwhile; another pick drops it).
+    pub keep: Option<(usize, String, usize)>,
 }
 
 #[derive(Clone, Debug)]
@@ -463,30 +495,26 @@ pub enum SideTab {
 
 /// Scope the Insights and Types tabs keep while the selection is one the
 /// sidebar made itself (clicking an insight item) or after "Whole drive";
-/// any selection change made elsewhere ends it.
+/// it ends when the selection (or, with nothing selected, the location)
+/// moves anywhere else. Each volume has its own.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct ScopeHold {
-    pub vol: usize,
     pub gen: u64,
-    /// `selected.unwrap_or(location)` when the hold was made.
+    /// `selected.unwrap_or(location)` the hold is for.
     pub target: u32,
     pub scope: u32,
-    /// Made for the `Act::Select` the sidebar just queued; any other select ends it.
-    pub fresh: bool,
 }
 
 impl ScopeHold {
     /// The held scope, while the selection is still the one the hold was made for.
-    pub fn scope_for(&self, vol: usize, gen: u64, target: u32) -> Option<u32> {
-        (self.vol == vol && self.gen == gen && self.target == target).then_some(self.scope)
+    pub fn scope_for(&self, gen: u64, target: u32) -> Option<u32> {
+        (self.gen == gen && self.target == target).then_some(self.scope)
     }
 
-    /// The hold after `n` is selected on `vol`: it outlives only the select it was made for.
-    pub fn after_select(self, vol: usize, n: u32) -> Option<ScopeHold> {
-        if self.vol != vol {
-            return Some(self);
-        }
-        (self.fresh && self.target == n).then_some(ScopeHold { fresh: false, ..self })
+    /// The hold once the view's target is `target`: picking the same node
+    /// again keeps it, anything else ends it for good.
+    pub fn kept_for(self, target: u32) -> Option<ScopeHold> {
+        (self.target == target).then_some(self)
     }
 }
 

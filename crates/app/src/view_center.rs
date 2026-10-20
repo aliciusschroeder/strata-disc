@@ -459,12 +459,24 @@ impl StrataApp {
         if rebuilt && self.vols[vi].view.scroll_to.is_some() {
             ui.ctx().request_repaint();
         } else if let Some(target) = self.vols[vi].view.scroll_to.take() {
+            self.vols[vi].view.keep_top = None;
             if let Some(idx) = self.vols[vi].view.rows.iter().position(|r| r.0 == target) {
                 let v = &self.vols[vi].view;
                 let y = idx as f32 * ROW_H;
                 if y < v.tree_offset || y + ROW_H > v.tree_offset + v.tree_view_h {
                     force_offset = Some((y - v.tree_view_h * 0.4).max(0.0));
                 }
+            }
+        } else if let Some((n, frac)) = self.vols[vi].view.keep_top {
+            // the tree changed under the table: the same rows stay in view; set
+            // again a frame later, as egui bounds the offset by last frame's rows
+            if let Some(idx) = self.vols[vi].view.rows.iter().position(|r| r.0 == n) {
+                force_offset = Some(idx as f32 * ROW_H + frac);
+            }
+            if rebuilt {
+                ui.ctx().request_repaint();
+            } else {
+                self.vols[vi].view.keep_top = None;
             }
         }
         let mut sa = egui::ScrollArea::vertical().id_salt(("tree", vi)).auto_shrink([false, false]);
@@ -481,6 +493,7 @@ impl StrataApp {
         let v = &mut self.vols[vi].view;
         v.tree_offset = out.state.clamped_offset().y;
         v.tree_view_h = out.inner_rect.height();
+        v.top = v.rows.get((v.tree_offset / ROW_H) as usize).map(|r| (r.0, v.tree_offset % ROW_H));
     }
 
     fn tree_row(&mut self, ui: &mut Ui, t: &Arc<Tree>, n: u32, depth: u16, cols: &Cols) {

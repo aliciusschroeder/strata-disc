@@ -140,8 +140,6 @@ pub struct StrataApp {
     pub(crate) scan_queue: Vec<usize>,
     pub(crate) hwnd: Option<isize>,
     pub(crate) last_theme_check: f64,
-    /// Sidebar scope kept against the selection (see `ScopeHold`).
-    pub(crate) side_hold: Option<ScopeHold>,
     /// Insight items in the sidebar scope, for the latest key asked for.
     pub(crate) scope_cache: Option<Arc<ScopeCache>>,
     /// Cleanup history and its dialog.
@@ -242,7 +240,6 @@ impl StrataApp {
             scan_queue: Vec::new(),
             hwnd,
             last_theme_check: 0.0,
-            side_hold: None,
             scope_cache: None,
             cleanlog: crate::cleanlog::History::new(opts.demo),
             item_mode: FxHashMap::default(),
@@ -362,6 +359,36 @@ impl StrataApp {
         t.info.method = strata_core::tree::ScanMethod::Mft;
         self.vols.push(v);
         self.install_tree(0, t, false);
+    }
+
+    /// F5 on the demo: the same machine scanned again, with its WSL disk
+    /// looked inside a moment later, as on a real PC.
+    fn rescan_demo(&mut self, i: usize) {
+        if self.vols[i].scan.busy() {
+            return;
+        }
+        self.vols[i].scan = ScanState::Scanning { prog: Arc::new(Progress::default()), started: Instant::now() };
+        let distro = self.vols[i].wsl.first().map(|s| s.distro.name.clone());
+        if let Some(d) = &distro {
+            self.wsl_state.insert(d.clone(), ScanState::Scanning { prog: Arc::new(Progress::default()), started: Instant::now() });
+            self.sync_slots();
+        }
+        let tx = self.tx.clone();
+        let ctx = self.ctx.clone();
+        std::thread::spawn(move || {
+            let (mut t, inner) = strata_core::demo::scan_parts(42);
+            t.info.scan_ms = 1240;
+            t.info.records = 1_683_220;
+            t.info.bytes_read = 1_683_220 * 1024;
+            t.info.method = strata_core::tree::ScanMethod::Mft;
+            let _ = tx.send(Msg::Scanned(i, Ok(t)));
+            ctx.request_repaint();
+            std::thread::sleep(std::time::Duration::from_millis(1500));
+            if let Some(d) = distro {
+                let _ = tx.send(Msg::WslScanned(d, Ok(inner)));
+                ctx.request_repaint();
+            }
+        });
     }
 
     pub(crate) fn vol(&self) -> Option<&Volume> {
@@ -591,11 +618,21 @@ impl StrataApp {
     }
 
     fn install_tree(&mut self, i: usize, tree: Tree, from_scan: bool) {
+        let scope = self.side_scope(i);
+        if let Some(old) = self.vols[i].tree.clone() {
+            self.keep_search_pick(i, &old);
+        }
         let v = &mut self.vols[i];
         v.last_scan_ms = tree.info.scan_ms;
-        // keep view state across rescans when paths still resolve
         match v.tree.take() {
-            Some(old) => carry_view(&old, &tree, &mut v.view, false),
+            // keep the view where it was: by path, and inside WSL once the interiors are back
+            Some(old) => {
+                crate::carry::carry(&old, &tree, &mut v.view, v.gen, false, true);
+                // the insights stay up, dimmed, until the new tree's arrive
+                if let Some(a) = v.analysis.take() {
+                    v.stale = Some(Stale { analysis: a, tree: old, gen: v.gen, seq: v.analysis_seq, scope });
+                }
+            }
             None => {
                 v.view.location = tree.root;
                 v.view.selected = None;
@@ -605,6 +642,10 @@ impl StrataApp {
                 v.view.expanded.insert(tree.root);
                 v.view.back.clear();
                 v.view.fwd.clear();
+                v.view.hold = None;
+                v.view.top = None;
+                v.view.keep_top = None;
+                v.view.restore = None;
             }
         }
         let tree = Arc::new(tree);
@@ -640,6 +681,36 @@ impl StrataApp {
                 self.vols[i].history_pending = true;
             } else {
                 self.save_history(i);
+            }
+        }
+        self.settle(i);
+    }
+
+    /// Forgets what the view still waits to put back once no more tree changes are coming.
+    fn settle(&mut self, i: usize) {
+        if !self.vols[i].awaits_changes() {
+            self.vols[i].view.restore = None;
+        }
+    }
+
+    /// Per-item sidebar state of volume `i` onto a new analysis (see `carry::carry_keys`).
+    fn carry_items(&mut self, i: usize, from: Option<&Tree>, to: Option<(&Tree, &Analysis)>, settle: bool) {
+        crate::carry::carry_keys(&mut self.item_sel, i, from, to, settle);
+        crate::carry::carry_keys(&mut self.item_mode, i, from, to, settle);
+    }
+
+    /// Remembers the search result picked, by path, before volume `i`'s tree
+    /// (`old`) is replaced and the search runs again.
+    fn keep_search_pick(&mut self, i: usize, old: &Tree) {
+        let sel = self.search.selected;
+        match &mut self.search.keep {
+            // still waiting for one from an earlier change
+            Some(k) if k.2 == sel => k.2 = 0,
+            keep => {
+                *keep = self.search.results.get(sel).and_then(|&(vi, n)| {
+                    let t = if vi == i { old } else { self.vols[vi].tree.as_deref()? };
+                    ((n as usize) < t.nodes.len()).then(|| (vi, t.path(n), 0))
+                });
             }
         }
     }
@@ -798,8 +869,12 @@ impl StrataApp {
                         Err(e) if e == "cancelled" => {
                             self.vols[i].scan = if self.vols[i].tree.is_some() { ScanState::Done } else { ScanState::Idle };
                             self.toast(format!("Scan of {} cancelled", self.vols[i].name), false);
+                            self.settle(i);
                         }
-                        Err(e) => self.vols[i].scan = ScanState::Failed(e),
+                        Err(e) => {
+                            self.vols[i].scan = ScanState::Failed(e);
+                            self.settle(i);
+                        }
                     }
                 }
                 Msg::WslScanned(distro, r) => match r {
@@ -824,6 +899,7 @@ impl StrataApp {
                         self.sync_slots();
                         for i in 0..self.vols.len() {
                             self.maybe_save_history(i);
+                            self.settle(i);
                         }
                         self.toast(format!("WSL {distro}: {e}"), false);
                     }
@@ -832,21 +908,23 @@ impl StrataApp {
                     self.vols[i].mutating = false;
                     let applied = self.vols[i].gen == gen && self.vols[i].tree.is_some();
                     if applied {
+                        let scope = self.side_scope(i);
+                        if let Some(old) = self.vols[i].tree.clone() {
+                            self.keep_search_pick(i, &old);
+                        }
                         let v = &mut self.vols[i];
                         if let Some(old) = v.tree.take() {
                             // grafts append and cleaning only marks nodes; a re-graft can reuse ids
                             let stable = !regrafted
                                 && t.nodes.len() >= old.nodes.len()
                                 && old.grafts.iter().all(|g| t.grafts.iter().any(|h| h.container == g.container && h.first_node == g.first_node));
-                            let before = v.view.selected.unwrap_or(v.view.location);
-                            carry_view(&old, &t, &mut v.view, stable);
-                            // a cleanup is no selection change: the sidebar keeps the scope it held
-                            if let Some(h) = self.side_hold.filter(|h| h.vol == i) {
-                                let keep = stable && h.gen == v.gen && h.target == before && t.node(h.scope).flags & flags::DELETED == 0;
-                                self.side_hold = keep.then(|| ScopeHold { gen: v.gen + 1, target: v.view.selected.unwrap_or(v.view.location), ..h });
-                            }
+                            // a cleanup is no selection change: the sidebar keeps the scope it held,
+                            // and a selection deleted stays empty
+                            crate::carry::carry(&old, &t, &mut v.view, v.gen, stable, !cleaned);
                             if !stable {
-                                v.analysis = None;
+                                if let Some(a) = v.analysis.take() {
+                                    v.stale = Some(Stale { analysis: a, tree: old, gen: v.gen, seq: v.analysis_seq, scope });
+                                }
                                 v.cleanup = Arc::new(FxHashMap::default());
                                 v.dupes = None;
                             }
@@ -869,6 +947,7 @@ impl StrataApp {
                         self.maybe_save_history(i);
                     }
                     self.pump(i);
+                    self.settle(i);
                 }
                 Msg::Analyzed(i, gen, mut a) => {
                     if let (Some(d), Some(t)) = (&self.vols[i].dupes, &self.vols[i].tree) {
@@ -903,9 +982,16 @@ impl StrataApp {
                             }
                         }
                         v.cleanup = Arc::new(map);
-                        v.analysis = Some(Arc::new(a));
+                        let a = Arc::new(a);
+                        v.analysis = Some(a.clone());
                         v.analysis_gen = gen;
                         v.analysis_seq += 1;
+                        // ticks made on the insights of an earlier tree follow their items by path
+                        let from = v.stale.take().map(|s| s.tree);
+                        let (t, settle) = (v.tree.clone(), !v.awaits_changes());
+                        if let Some(t) = t {
+                            self.carry_items(i, from.as_deref(), Some((&t, &a)), settle);
+                        }
                     }
                     if start_dupes {
                         self.start_dupes(i);
@@ -992,7 +1078,17 @@ impl StrataApp {
                     all.sort_by(|a, b| b.2.cmp(&a.2));
                     self.search.results = all.into_iter().map(|(v, n, _)| (v, n)).collect();
                     self.search.per_vol = res;
-                    self.search.selected = 0;
+                    // the result picked before the tree changed, unless another was picked meanwhile
+                    let keep = self.search.keep.take().filter(|k| k.2 == self.search.selected);
+                    let found = keep.as_ref().and_then(|(vi, p, _)| {
+                        let n = self.vols.get(*vi)?.tree.as_ref()?.resolve(p)?;
+                        self.search.results.iter().position(|r| *r == (*vi, n))
+                    });
+                    self.search.selected = found.unwrap_or(0);
+                    // inside a WSL disk that is not back yet: the next run tries again
+                    if found.is_none() {
+                        self.search.keep = keep.filter(|k| self.vols[k.0].awaits_changes());
+                    }
                     self.search.hl = Some(Arc::new(set));
                     self.search.hl_gen += 1;
                 }
@@ -1096,9 +1192,8 @@ impl StrataApp {
     /// After a collapse: a selection now hidden moves onto the row hiding it.
     fn unhide_selection(&mut self, vi: usize) {
         if let Some(t) = self.vols[vi].tree.clone() {
-            if let Some(row) = crate::view_center::unhide_selection(&t, &mut self.vols[vi].view) {
-                self.side_hold = self.side_hold.and_then(|h| h.after_select(vi, row));
-            }
+            // the sidebar scope follows it (checked at the end of apply_acts)
+            crate::view_center::unhide_selection(&t, &mut self.vols[vi].view);
         }
     }
 
@@ -1144,8 +1239,6 @@ impl StrataApp {
                     if vi != self.cur {
                         self.cur = vi;
                     }
-                    // a selection made outside the sidebar moves its scope
-                    self.side_hold = self.side_hold.and_then(|h| h.after_select(vi, n));
                     if let Some(t) = self.vols[vi].tree.clone() {
                         let v = &mut self.vols[vi].view;
                         v.selected = Some(n);
@@ -1257,6 +1350,9 @@ impl StrataApp {
                         if v.expanded.insert(t.root) || v.expanded.len() != before {
                             v.expand_gen += 1;
                         }
+                        if let Some(r) = v.restore.as_mut() {
+                            r.forget_expanded();
+                        }
                         self.unhide_selection(vi);
                         // "Collapse all" keeps the selection in view, "within" the folder
                         let v = &mut self.vols[vi].view;
@@ -1272,7 +1368,7 @@ impl StrataApp {
                 }
                 Act::Rescan(i) => {
                     if self.demo {
-                        self.toast("Demo data: nothing to rescan".into(), false);
+                        self.rescan_demo(i);
                     } else {
                         self.vols[i].rescan_wsl = true;
                         self.start_scan(i);
@@ -1330,11 +1426,16 @@ impl StrataApp {
                         if let ScanState::Scanning { prog, .. } = &self.vols[i].scan {
                             prog.cancel.store(true, std::sync::atomic::Ordering::Relaxed);
                         }
+                        // ticks wait by path for the folder to be opened again
+                        if let Some(t) = self.vols[i].stale.take().map(|s| s.tree).or_else(|| self.vols[i].tree.clone()) {
+                            self.carry_items(i, Some(&t), None, false);
+                        }
                         let v = &mut self.vols[i];
                         v.hidden = true;
                         v.dupes_cancel.store(true, Ordering::Relaxed);
                         v.tree = None;
                         v.analysis = None;
+                        v.view.restore = None;
                         v.dupes = None;
                         v.gen += 1;
                         v.scan = ScanState::Idle;
@@ -1358,6 +1459,12 @@ impl StrataApp {
                     self.request_search();
                 }
             }
+        }
+        // a selection or location change made outside the sidebar moves its scope
+        // (checked once all acts ran: the sidebar's own select comes with its hold)
+        for v in self.vols.iter_mut() {
+            let target = v.view.selected.unwrap_or(v.view.location);
+            v.view.hold = v.view.hold.and_then(|h| h.kept_for(target));
         }
     }
 
@@ -2196,6 +2303,11 @@ impl StrataApp {
                 p.galley(pos2(pr.min.x + 9.0, pr.center().y - g.size().y / 2.0), g, pal.accent);
                 if resp.on_hover_text("Ctrl+B").on_hover_cursor(egui::CursorIcon::PointingHand).clicked() {
                     self.toggle_side();
+                    // the figure is the whole drive's, and so is the list it opens
+                    self.tab = SideTab::Insights;
+                    if let Some(t) = self.tree() {
+                        self.unscope(self.cur, t.root);
+                    }
                 }
                 left_end = pr.min.x - 12.0;
             }
@@ -2306,40 +2418,6 @@ impl StrataApp {
             platform::set_dark_titlebar(h, dark);
         }
     }
-}
-
-/// Moves the view onto a new tree: a node keeps its id when `same_ids` (the
-/// new tree is the old one changed in place) and the id still names it,
-/// otherwise it is found by path (the location falls back to the nearest
-/// folder that still exists). A rescan numbers everything anew, so there ids
-/// are never trusted.
-fn carry_view(old: &Tree, new: &Tree, v: &mut View, same_ids: bool) {
-    let same = |id: u32| {
-        same_ids && (id as usize) < old.nodes.len() && (id as usize) < new.nodes.len() && old.node(id).parent == new.node(id).parent && old.name_bytes(id) == new.name_bytes(id)
-    };
-    let map = |id: u32| -> Option<u32> {
-        if same(id) {
-            return (new.node(id).flags & flags::DELETED == 0).then_some(id);
-        }
-        if (id as usize) < old.nodes.len() {
-            new.resolve(&old.path(id))
-        } else {
-            None
-        }
-    };
-    let near = |id: u32| -> u32 { map(id).unwrap_or_else(|| if (id as usize) < old.nodes.len() { new.resolve_nearest(&old.path(id)) } else { new.root }) };
-    v.location = if v.location == old.root { new.root } else { near(v.location) };
-    // a selection that is gone stays empty: Del must never move on to its parent
-    v.selected = v.selected.and_then(map);
-    v.anchor = v.anchor.and_then(map);
-    v.multi = v.multi.iter().take(5000).filter_map(|&n| map(n)).collect();
-    let exp: Vec<u32> = v.expanded.iter().take(5000).filter_map(|&n| map(n)).collect();
-    v.expanded.clear();
-    v.expanded.insert(new.root);
-    v.expanded.extend(exp);
-    v.back = v.back.iter().filter_map(|&n| map(n)).collect();
-    v.fwd = v.fwd.iter().filter_map(|&n| map(n)).collect();
-    v.scroll_to = None;
 }
 
 /// Removes deleted nodes and moves their bytes to where they went: free
