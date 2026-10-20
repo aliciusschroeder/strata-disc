@@ -307,14 +307,45 @@ impl StrataApp {
             ui.label(egui::RichText::new(head).font(font(13.0)).color(pal.text2));
             ui.add_space(10.0);
             let list_h = (screen_h * 0.42).clamp(160.0, 460.0);
+            // ticked / total entries and ticked bytes, for the whole list and per insight
+            let mut groups: rustc_hash::FxHashMap<&str, (usize, usize, u64)> = rustc_hash::FxHashMap::default();
+            for e in &plan.entries {
+                let g = groups.entry(e.group.as_str()).or_default();
+                g.1 += 1;
+                if e.on {
+                    g.0 += 1;
+                    g.2 += e.bytes;
+                }
+            }
+            let all = groups.values().fold((0, 0, 0), |a, g| (a.0 + g.0, a.1 + g.1, a.2 + g.2));
+            let groups: rustc_hash::FxHashMap<String, (usize, usize, u64)> =
+                if groups.len() > 1 { groups.into_iter().map(|(k, v)| (k.to_string(), v)).collect() } else { Default::default() };
+            let mut tick: Option<(Option<String>, bool)> = None;
             egui::Frame::new().fill(pal.card).stroke(Stroke::new(1.0, pal.border_soft)).corner_radius(CornerRadius::same(8)).inner_margin(Margin::same(6)).show(ui, |ui| {
+                if plan.entries.len() > 1 {
+                    if tick_row(ui, &pal, "Select all", all, font(13.0), pal.text) {
+                        tick = Some((None, all.0 < all.1));
+                    }
+                    let r = ui.available_rect_before_wrap();
+                    ui.painter().hline(r.x_range(), r.min.y + 2.0, Stroke::new(1.0, pal.border_soft));
+                    ui.add_space(5.0);
+                }
                 egui::ScrollArea::vertical().max_height(list_h).auto_shrink([false, true]).show(ui, |ui| {
                     let mut last_group: Option<String> = None;
                     let running = plan.running;
                     for e in plan.entries.iter_mut() {
                         if !e.group.is_empty() && last_group.as_deref() != Some(e.group.as_str()) {
                             ui.add_space(4.0);
-                            ui.label(egui::RichText::new(e.group.to_uppercase()).font(font_semi(10.5)).color(pal.text3));
+                            match groups.get(&e.group) {
+                                Some(&g) => {
+                                    if tick_row(ui, &pal, &e.group.to_uppercase(), g, font_semi(10.5), pal.text3) {
+                                        tick = Some((Some(e.group.clone()), g.0 < g.1));
+                                    }
+                                }
+                                None => {
+                                    ui.label(egui::RichText::new(e.group.to_uppercase()).font(font_semi(10.5)).color(pal.text3));
+                                }
+                            }
                             last_group = Some(e.group.clone());
                         }
                         let (r, resp) = ui.allocate_exact_size(vec2(ui.available_width(), 36.0), Sense::click());
@@ -361,6 +392,11 @@ impl StrataApp {
                     }
                 });
             });
+            if let Some((g, on)) = tick.filter(|_| !plan.running) {
+                for e in plan.entries.iter_mut().filter(|e| g.as_ref().is_none_or(|g| &e.group == g)) {
+                    e.on = on;
+                }
+            }
             ui.add_space(12.0);
             // emptying a Recycle Bin is permanent by nature; no choice to offer
             let bin_only =
@@ -589,6 +625,27 @@ impl StrataApp {
 
 fn plural(n: usize, one: &str, many: &str) -> String {
     format!("{n} {}", if n == 1 { one } else { many })
+}
+
+/// A row that ticks or unticks a set of entries: a three-state checkbox, its
+/// label and "ticked of total · ticked bytes". True when clicked.
+fn tick_row(ui: &mut egui::Ui, pal: &crate::theme::Pal, label: &str, (on, total, bytes): (usize, usize, u64), f: egui::FontId, color: Color32) -> bool {
+    let (r, resp) = ui.allocate_exact_size(vec2(ui.available_width(), 26.0), Sense::click());
+    if resp.hovered() {
+        ui.painter().rect_filled(r, CornerRadius::same(5), pal.hover);
+    }
+    let cb = Rect::from_min_size(pos2(r.min.x + 4.0, r.center().y - 9.0), vec2(18.0, 18.0));
+    if on > 0 && on < total {
+        let b = Rect::from_center_size(cb.center(), vec2(16.0, 16.0));
+        ui.painter().rect_filled(b, CornerRadius::same(4), pal.accent);
+        ui.painter().hline(b.x_range().shrink(4.0), b.center().y, Stroke::new(1.8, pal.accent_text));
+    } else {
+        widgets::check(ui, pal, on > 0, cb, resp.hovered());
+    }
+    let stat = format!("{} of {} · {}", on, total, fmt::size(bytes));
+    let sr = ui.painter().text(pos2(r.max.x - 6.0, r.center().y), Align2::RIGHT_CENTER, stat, font(11.5), pal.text3);
+    widgets::text_trunc(ui, pos2(r.min.x + 30.0, r.center().y), Align2::LEFT_CENTER, label, f, color, sr.min.x - r.min.x - 42.0);
+    resp.on_hover_cursor(egui::CursorIcon::PointingHand).clicked()
 }
 
 fn modal_note(ui: &mut egui::Ui, pal: &crate::theme::Pal, icon: Icon, text: &str) {
