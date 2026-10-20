@@ -1410,6 +1410,22 @@ pub(crate) fn shown_row(t: &Tree, expanded: &rustc_hash::FxHashSet<u32>, n: u32)
     chain.into_iter().find(|a| !expanded.contains(a)).unwrap_or(n)
 }
 
+/// Collapses every folder within `n`; the top level stays open. From the root
+/// ("Collapse all") the way to the selection and to the treemap's location
+/// stays open too, so neither moves and the sidebar keeps its scope; within a
+/// folder, a selection inside goes to that folder (`unhide_selection`).
+/// Returns whether anything changed.
+pub(crate) fn collapse_within(t: &Tree, v: &mut View, n: u32) -> bool {
+    let keep: rustc_hash::FxHashSet<u32> = if n == t.root {
+        [v.selected, Some(v.location)].into_iter().flatten().filter(|&x| (x as usize) < t.nodes.len()).flat_map(|x| t.ancestors(x)).collect()
+    } else {
+        Default::default()
+    };
+    let before = v.expanded.len();
+    v.expanded.retain(|&x| x == t.root || (x as usize) >= t.nodes.len() || !t.is_ancestor(n, x) || keep.contains(&x));
+    v.expanded.insert(t.root) || v.expanded.len() != before
+}
+
 /// After a collapse, as in Explorer: a selection now hidden moves to the
 /// row that hides it, and extra picks now hidden are dropped. Returns the
 /// new selection when it moved.
@@ -1532,6 +1548,25 @@ mod tests {
         assert_eq!(unhide_selection(&t, &mut v), None);
         assert_eq!((v.selected, v.anchor), (Some(id("b")), Some(id("b"))));
         assert_eq!(v.multi, set(&[id("b"), id("a\\a1")]));
+    }
+
+    #[test]
+    fn collapse_all_keeps_the_way_to_the_selection_and_location() {
+        let t = tree();
+        let id = |p: &str| t.resolve(p).unwrap();
+        let set = |v: &[u32]| v.iter().copied().collect::<FxHashSet<u32>>();
+        let all = set(&[t.root, id("a"), id("a\\a1"), id("b"), id("b\\b1")]);
+        // from the root: only the way to the selection (and the treemap's location) stays open
+        let mut v = View { expanded: all.clone(), selected: Some(id("a\\a1\\a1x")), location: id("b"), ..Default::default() };
+        assert!(collapse_within(&t, &mut v, t.root));
+        assert_eq!(v.expanded, set(&[t.root, id("a"), id("a\\a1")]));
+        assert_eq!(unhide_selection(&t, &mut v), None);
+        assert!(!collapse_within(&t, &mut v, t.root));
+        // within a folder everything in it closes, and a selection inside goes to it
+        let mut v = View { expanded: all, selected: Some(id("a\\a1\\a1x")), location: t.root, ..Default::default() };
+        assert!(collapse_within(&t, &mut v, id("a")));
+        assert_eq!(v.expanded, set(&[t.root, id("b"), id("b\\b1")]));
+        assert_eq!(unhide_selection(&t, &mut v), Some(id("a")));
     }
 
     #[test]
