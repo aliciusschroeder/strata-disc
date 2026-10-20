@@ -181,6 +181,15 @@ impl Insight {
     pub fn selected_bytes(&self) -> u64 {
         self.items.iter().filter(|i| i.selected).map(|i| i.bytes).sum()
     }
+
+    /// The title without the " · WSL <distro>" a per-distro card ends with,
+    /// for views that show `distro` as a badge.
+    pub fn plain_title(&self) -> &str {
+        match &self.distro {
+            Some(d) => self.title.strip_suffix(format!(" · WSL {d}").as_str()).unwrap_or(&self.title),
+            None => &self.title,
+        }
+    }
 }
 
 #[derive(Clone, Debug, Default, Serialize, Deserialize)]
@@ -2817,6 +2826,7 @@ mod tests {
                 assert!(ins.id.ends_with(&format!("@wsl:{distro}")), "{}", ins.id);
                 assert!(ins.title.ends_with(&format!(" · WSL {distro}")), "{}", ins.title);
                 assert_eq!(ins.distro.as_deref(), Some(distro));
+                assert!(!ins.plain_title().contains("WSL") || ins.category == Category::Wsl, "{}", ins.title);
             } else {
                 assert!(!ins.id.contains("@wsl:"), "{}", ins.id);
             }
