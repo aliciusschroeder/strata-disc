@@ -284,7 +284,7 @@ impl StrataApp {
                     };
                     ui.painter().rect(r, CornerRadius::same(13), fill, Stroke::new(1.0, if on { with_alpha(col, 0.6) } else { pal.border }), StrokeKind::Inside);
                     ui.painter().galley(pos2(r.min.x + 8.0, r.center().y - g.size().y / 2.0), g, if on { col } else { pal.text2 });
-                    if resp.clicked() {
+                    if resp.on_hover_cursor(egui::CursorIcon::PointingHand).clicked() {
                         self.filter = if on { None } else { f };
                     }
                 }
@@ -460,7 +460,7 @@ impl StrataApp {
             let tw = hr.width() - 44.0 - sw - 24.0;
             widgets::text_trunc(ui, pos2(ic.max.x + 10.0, hr.min.y + 3.0), Align2::LEFT_TOP, &ins.title, font_semi(13.5), pal.text, tw);
             widgets::text_trunc(ui, pos2(ic.max.x + 10.0, hr.min.y + 22.0), Align2::LEFT_TOP, &ins.summary, font(12.0), pal.text3, hr.width() - 44.0);
-            if hresp.clicked() {
+            if hresp.on_hover_cursor(egui::CursorIcon::PointingHand).clicked() {
                 if open {
                     self.open_cards.remove(&ins.id);
                 } else {
@@ -526,12 +526,10 @@ impl StrataApp {
                 let node = it.node;
                 resp.context_menu(|ui| self.node_menu(ui, t, node));
             }
-            if n > limit && ui.add(egui::Label::new(egui::RichText::new(format!("Show all {n}")).font(font_semi(12.0)).color(pal.accent)).sense(Sense::click())).clicked() {
+            if n > limit && widgets::link(ui, &pal, None, &format!("Show all {n}"), 12.0).clicked() {
                 self.show_all_items.insert(ins.id.clone());
             }
-            if ins.category == Category::LargeFiles
-                && ui.add(egui::Label::new(egui::RichText::new("List every file over 500 MB").font(font_semi(12.0)).color(pal.accent)).sense(Sense::click())).clicked()
-            {
+            if ins.category == Category::LargeFiles && widgets::link(ui, &pal, None, "List every file over 500 MB", 12.0).clicked() {
                 self.search.text = ">500mb".into();
                 self.search.active = true;
                 self.request_search();
