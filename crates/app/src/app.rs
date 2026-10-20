@@ -773,6 +773,11 @@ impl StrataApp {
     }
 
     fn save_history(&mut self, i: usize) {
+        // the demo keeps no history; its growth is compared with its own snapshot again
+        if self.vols[i].kind == VolKind::Demo {
+            self.refresh_growth(i);
+            return;
+        }
         let Some(key) = self.history_key(i) else {
             return;
         };
@@ -1344,10 +1349,7 @@ impl StrataApp {
                 Act::CollapseWithin(vi, n) => {
                     if let Some(t) = self.vols[vi].tree.clone().filter(|t| (n as usize) < t.nodes.len()) {
                         let v = &mut self.vols[vi].view;
-                        let before = v.expanded.len();
-                        // the top level stays open
-                        v.expanded.retain(|&x| x == t.root || (x as usize) >= t.nodes.len() || !t.is_ancestor(n, x));
-                        if v.expanded.insert(t.root) || v.expanded.len() != before {
+                        if crate::view_center::collapse_within(&t, v, n) {
                             v.expand_gen += 1;
                         }
                         if let Some(r) = v.restore.as_mut() {

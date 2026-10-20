@@ -110,7 +110,7 @@ pub fn link(ui: &mut Ui, pal: &Pal, icon: Option<Icon>, text: &str, size: f32) -
     let g = ui.fonts_mut(|f| f.layout_no_wrap(text.to_string(), font_semi(size), Color32::PLACEHOLDER));
     let iw = if icon.is_some() { size + 4.0 } else { 0.0 };
     let (rect, resp) = ui.allocate_exact_size(vec2(g.size().x + iw, g.size().y + 4.0), Sense::click());
-    let hov = resp.hovered();
+    let hov = resp.hovered() && resp.enabled();
     let col = if hov { crate::theme::mix(pal.accent, if pal.dark { Color32::WHITE } else { Color32::BLACK }, 0.18) } else { pal.accent };
     let y = rect.center().y - g.size().y / 2.0;
     if let Some(ic) = icon {
@@ -121,7 +121,11 @@ pub fn link(ui: &mut Ui, pal: &Pal, icon: Option<Icon>, text: &str, size: f32) -
         ui.painter().hline(rect.min.x + iw..=rect.max.x, base, Stroke::new(1.0, with_alpha(col, 0.7)));
     }
     ui.painter().galley(pos2(rect.min.x + iw, y), g, col);
-    resp.on_hover_cursor(egui::CursorIcon::PointingHand)
+    if resp.enabled() {
+        resp.on_hover_cursor(egui::CursorIcon::PointingHand)
+    } else {
+        resp
+    }
 }
 
 /// Rounded pill with tinted background.

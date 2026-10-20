@@ -254,6 +254,9 @@ impl StrataApp {
         }
         if close {
             self.cleanlog.open = false;
+            if std::mem::take(&mut self.cleanlog.from_settings) {
+                self.show_settings = true;
+            }
         }
     }
 
@@ -279,7 +282,7 @@ impl StrataApp {
                 ("Del, Shift+Del", "move to Recycle Bin / delete permanently"),
                 ("Ctrl+C", "copy the path"),
                 ("Ctrl+B", "show or hide the insights panel"),
-                ("Esc", "clear search, type filter or selection"),
+                ("Esc", "clear the search, the type filter or the extra selected items"),
                 ("Click (treemap)", "select; click again to go one level deeper"),
                 ("Double-click (treemap)", "select the item under the pointer"),
                 ("Wheel (treemap)", "zoom in / out"),
@@ -375,8 +378,11 @@ impl StrataApp {
                 let wsl: u64 = done.wsl.iter().map(|x| x.1).sum();
                 let total = done.freed + done.recycled + wsl;
                 let removed = done.removed.iter().filter(|r| r.dest != Dest::Gone).count();
+                // items as the dialog listed them; the files and folders they came to are the detail
+                let ticked = plan.entries.iter().filter(|e| e.on).count();
                 let headline = if done.cancelled {
-                    let mut h = format!("Stopped after {} of {}", fmt::count(done.items_done as u64), fmt::count_of(done.items as u64, "item", "items"));
+                    let finished = ticked.saturating_sub(done.skipped.len());
+                    let mut h = format!("Stopped after {} of {}", fmt::count(finished as u64), fmt::count_of(ticked as u64, "item", "items"));
                     if total > 0 {
                         h.push_str(&format!(" · {} {}", if done.recycled > 0 { "cleaned" } else { "freed" }, fmt::size(total)));
                     }
@@ -401,7 +407,12 @@ impl StrataApp {
                     egui::Label::new(egui::RichText::new(headline).font(font_semi(if done.cancelled { 19.0 } else { 22.0 })).color(if ok { pal.safe } else { pal.text })).wrap(),
                 );
                 if done.items > 0 {
-                    let mut stat = vec![format!("took {}", fmt::duration_ms(done.ms)), fmt::count_of(done.items_removed as u64, "item", "items")];
+                    let files = if done.cancelled {
+                        format!("{} of {} files and folders", fmt::count(done.items_done as u64), fmt::count(done.items as u64))
+                    } else {
+                        fmt::count_of(done.items_removed as u64, "file or folder", "files and folders")
+                    };
+                    let mut stat = vec![format!("took {}", fmt::duration_ms(done.ms)), files];
                     if total > 0 {
                         stat.push(fmt::size(total));
                     }
@@ -460,6 +471,10 @@ impl StrataApp {
                         }
                     }
                     ui.add_space(4.0);
+                }
+                if done.commands > 0 && demo && total > 0 {
+                    let what = if done.commands == 1 { "the command was".to_string() } else { format!("the {} commands were", done.commands) };
+                    modal_note(ui, &pal, Icon::Terminal, &format!("Demo: {what} not run."));
                 }
                 if done.commands > 0 && !demo {
                     modal_note(
@@ -601,19 +616,23 @@ impl StrataApp {
             ui.add_space(10.0);
             let room = around_list.map_or(f32::INFINITY, |a| screen_h - 24.0 - a);
             let list_h = (screen_h * 0.42).clamp(160.0, 460.0).min(room.max(72.0));
-            // ticked / total entries and ticked bytes, for the whole list and per insight
-            let mut groups: rustc_hash::FxHashMap<&str, (usize, usize, u64)> = rustc_hash::FxHashMap::default();
+            // ticked / total entries, ticked bytes deleted and ticked bytes commands may free (a
+            // guess the delete button leaves out), for the whole list and per insight
+            let mut groups: rustc_hash::FxHashMap<&str, (usize, usize, u64, u64)> = rustc_hash::FxHashMap::default();
             for e in &plan.entries {
                 let g = groups.entry(e.group.as_str()).or_default();
                 g.1 += 1;
                 if e.on {
                     g.0 += 1;
-                    // what commands free is a guess; the delete button leaves it out too
-                    g.2 += if matches!(e.mode, Clean::Command) { 0 } else { e.bytes };
+                    if matches!(e.mode, Clean::Command) {
+                        g.3 += e.bytes;
+                    } else {
+                        g.2 += e.bytes;
+                    }
                 }
             }
-            let all = groups.values().fold((0, 0, 0), |a, g| (a.0 + g.0, a.1 + g.1, a.2 + g.2));
-            let groups: rustc_hash::FxHashMap<String, (usize, usize, u64)> =
+            let all = groups.values().fold((0, 0, 0, 0), |a, g| (a.0 + g.0, a.1 + g.1, a.2 + g.2, a.3 + g.3));
+            let groups: rustc_hash::FxHashMap<String, (usize, usize, u64, u64)> =
                 if groups.len() > 1 { groups.into_iter().map(|(k, v)| (k.to_string(), v)).collect() } else { Default::default() };
             let mut tick: Option<(Option<String>, bool)> = None;
             egui::Frame::new().fill(pal.card).stroke(Stroke::new(1.0, pal.border_soft)).corner_radius(CornerRadius::same(8)).inner_margin(Margin::same(6)).show(ui, |ui| {
@@ -694,22 +713,34 @@ impl StrataApp {
                 }
             }
             ui.add_space(12.0);
+            // the choices and notes below follow what the plan lists, not what is ticked, so the
+            // dialog keeps its height while ticking; they are disabled while they do not apply
+            let win_listed: Vec<bool> = plan
+                .entries
+                .iter()
+                .filter(|e| e.linux.is_none() && !matches!(e.mode, Clean::Command) && (e.on || win_deletes == 0))
+                .map(|e| e.path.to_ascii_lowercase().contains("\\$recycle.bin"))
+                .collect();
+            let wsl_listed: rustc_hash::FxHashSet<String> =
+                plan.entries.iter().filter(|e| !matches!(e.mode, Clean::Command)).filter_map(|e| e.linux.as_ref().map(|l| l.0.clone())).collect();
+            let cmd_listed = plan.entries.iter().any(|e| matches!(e.mode, Clean::Command));
             // emptying a Recycle Bin is permanent by nature; no choice to offer
-            let bin_only =
-                win_deletes > 0 && on.iter().filter(|e| e.linux.is_none() && !matches!(e.mode, Clean::Command)).all(|e| e.path.to_ascii_lowercase().contains("\\$recycle.bin"));
+            let bin_only = !win_listed.is_empty() && win_listed.iter().all(|&b| b);
             if bin_only {
                 plan.permanent = true;
                 ui.label(egui::RichText::new("Emptying the Recycle Bin is permanent.").font(font(11.5)).color(pal.text3));
                 ui.add_space(4.0);
-            } else if win_deletes > 0 {
-                ui.horizontal(|ui| {
-                    if widgets::radio(ui, &pal, !plan.permanent, "Move to Recycle Bin", 13.0).clicked() {
-                        plan.permanent = false;
-                    }
-                    ui.add_space(12.0);
-                    if widgets::radio(ui, &pal, plan.permanent, "Delete permanently", 13.0).clicked() {
-                        plan.permanent = true;
-                    }
+            } else if !win_listed.is_empty() {
+                ui.add_enabled_ui(win_deletes > 0, |ui| {
+                    ui.horizontal(|ui| {
+                        if widgets::radio(ui, &pal, !plan.permanent, "Move to Recycle Bin", 13.0).clicked() {
+                            plan.permanent = false;
+                        }
+                        ui.add_space(12.0);
+                        if widgets::radio(ui, &pal, plan.permanent, "Delete permanently", 13.0).clicked() {
+                            plan.permanent = true;
+                        }
+                    });
                 });
                 let hint = if plan.permanent {
                     "Space is freed right away; deleted files cannot be restored."
@@ -721,17 +752,18 @@ impl StrataApp {
             }
             // distros something is deleted inside of: only those can be compacted
             let wsl_on: rustc_hash::FxHashSet<String> = on.iter().filter(|e| !matches!(e.mode, Clean::Command)).filter_map(|e| e.linux.as_ref().map(|l| l.0.clone())).collect();
-            if wsl_bytes > 0 {
+            if !wsl_listed.is_empty() {
                 modal_note(ui, &pal, Icon::Penguin, "Files inside WSL are deleted permanently. Windows gets the space back after the virtual disk is compacted.");
-                for c in plan.compact.iter_mut().filter(|c| wsl_on.contains(&c.distro)) {
-                    widgets::check_row(ui, &pal, &mut c.on, &format!("Compact the {} disk afterwards (stops WSL and Docker Desktop, needs admin)", c.distro), 12.5);
+                for c in plan.compact.iter_mut().filter(|c| wsl_listed.contains(&c.distro)) {
+                    let text = format!("Compact the {} disk afterwards (stops WSL and Docker Desktop, needs admin)", c.distro);
+                    ui.add_enabled_ui(wsl_on.contains(&c.distro), |ui| widgets::check_row(ui, &pal, &mut c.on, &text, 12.5));
                 }
             }
             let url_n = on.iter().filter(|e| matches!(e.mode, Clean::Command) && e.cmd.as_ref().is_some_and(|c| c.shell == "url")).count();
-            if cmd_n > 0 {
+            if cmd_listed {
                 let compacting = plan.compact.iter().any(|c| c.on && wsl_on.contains(&c.distro));
                 let deletes = on.iter().any(|e| !matches!(e.mode, Clean::Command));
-                let text = if url_n == cmd_n {
+                let text = if cmd_n > 0 && url_n == cmd_n {
                     "Steam opens its uninstall dialog for each game and asks to confirm."
                 } else if compacting {
                     "Commands, then the compaction, run one after another in one administrator PowerShell window."
@@ -796,7 +828,9 @@ impl StrataApp {
                 if widgets::button(ui, &pal, None, "Cancel", 0, true).clicked() {
                     close = true;
                 }
-                let kind = if plan.permanent && win_deletes > 0 || !dangers.is_empty() || (plan.kind == PlanKind::Delete && wsl_bytes > 0) { 2 } else { 1 };
+                // red whenever something goes for good: inside WSL that is always the case
+                let wsl_deletes = on.iter().any(|e| e.linux.is_some() && !matches!(e.mode, Clean::Command));
+                let kind = if plan.permanent && win_deletes > 0 || !dangers.is_empty() || wsl_deletes { 2 } else { 1 };
                 let enabled = !on.is_empty() && !blocked;
                 if widgets::button(ui, &pal, Some(if plan.kind == PlanKind::Delete { Icon::Trash } else { Icon::Broom }), &label, kind, enabled).clicked() {
                     confirm = true;
@@ -901,7 +935,10 @@ impl StrataApp {
                 }
             }
             if widgets::button(ui, &pal, Some(Icon::History), "Cleanup history…", 0, true).clicked() {
+                // in place of Settings, which come back when it closes (a modal over a modal goes under)
+                close = true;
                 self.cleanlog.show(false);
+                self.cleanlog.from_settings = true;
             }
             section(ui, &pal, "About");
             ui.label(egui::RichText::new(format!("Strata {} · fonts: {} / {}", env!("CARGO_PKG_VERSION"), self.fonts.ui, self.fonts.mono)).font(font(12.0)).color(pal.text3));
@@ -974,7 +1011,7 @@ fn progress_view(ui: &mut egui::Ui, pal: &crate::theme::Pal, p: &crate::cleanup:
         ui.painter().text(r.left_center(), Align2::LEFT_CENTER, format!("{} of {}", fmt::size(bytes), fmt::size(bytes_total)), font_semi(12.5), pal.text2);
     }
     if items_total > 0 {
-        ui.painter().text(r.right_center(), Align2::RIGHT_CENTER, format!("{} of {}", fmt::count(items), fmt::count_of(items_total, "item", "items")), font(12.5), pal.text2);
+        ui.painter().text(r.right_center(), Align2::RIGHT_CENTER, format!("{} of {} files and folders", fmt::count(items), fmt::count(items_total)), font(12.5), pal.text2);
     }
     ui.add_space(8.0);
     let current = p.current.lock().clone();
@@ -1026,7 +1063,7 @@ fn clock(secs: f64) -> String {
 
 /// A row that ticks or unticks a set of entries: a three-state checkbox, its
 /// label and "ticked of total · bytes ticked for deletion". True when clicked.
-fn tick_row(ui: &mut egui::Ui, pal: &crate::theme::Pal, label: &str, (on, total, bytes): (usize, usize, u64), f: egui::FontId, color: Color32) -> bool {
+fn tick_row(ui: &mut egui::Ui, pal: &crate::theme::Pal, label: &str, (on, total, bytes, cmd): (usize, usize, u64, u64), f: egui::FontId, color: Color32) -> bool {
     let (r, resp) = ui.allocate_exact_size(vec2(ui.available_width(), 26.0), Sense::click());
     if resp.hovered() {
         ui.painter().rect_filled(r, CornerRadius::same(5), pal.hover);
@@ -1039,7 +1076,13 @@ fn tick_row(ui: &mut egui::Ui, pal: &crate::theme::Pal, label: &str, (on, total,
     } else {
         widgets::check(ui, pal, on > 0, cb, resp.hovered());
     }
-    let stat = if bytes > 0 { format!("{on} of {total} · {}", fmt::size(bytes)) } else { format!("{on} of {total}") };
+    let mut stat = format!("{on} of {total}");
+    match (bytes, cmd) {
+        (0, 0) => {}
+        (b, 0) => stat.push_str(&format!(" · {}", fmt::size(b))),
+        (0, c) => stat.push_str(&format!(" · up to {} via commands", fmt::size(c))),
+        (b, c) => stat.push_str(&format!(" · {} + up to {} via commands", fmt::size(b), fmt::size(c))),
+    }
     let sr = ui.painter().text(pos2(r.max.x - 6.0, r.center().y), Align2::RIGHT_CENTER, stat, font(11.5), pal.text3);
     widgets::text_trunc(ui, pos2(r.min.x + 30.0, r.center().y), Align2::LEFT_CENTER, label, f, color, sr.min.x - r.min.x - 42.0);
     resp.on_hover_cursor(egui::CursorIcon::PointingHand).clicked()
