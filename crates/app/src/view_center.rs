@@ -1004,7 +1004,12 @@ impl StrataApp {
         let sy = rect.height() / layout.h as f32;
         let to_screen = |r: &treemap::TmRect| Rect::from_min_max(pos2(rect.min.x + r.x0 * sx, rect.min.y + r.y0 * sy), pos2(rect.min.x + r.x1 * sx, rect.min.y + r.y1 * sy));
         // labels for big top-level folders
-        self.treemap_labels(ui, &p, &layout, t, &to_screen);
+        let labels = self.treemap_labels(ui, &p, &layout, t, &to_screen);
+        // mounted file systems: a dark edge under the selection outline, dashes and a tag over it
+        let mounts = mounts_in_view(t, &layout, loc, rect, &to_screen);
+        for (r, _, _) in &mounts {
+            p.rect_stroke(*r, CornerRadius::ZERO, Stroke::new(3.0, Color32::from_black_alpha(150)), StrokeKind::Inside);
+        }
         // selection outline
         if let Some(sel) = self.vols[vi].view.selected {
             let mut target = Some(sel);
@@ -1017,6 +1022,7 @@ impl StrataApp {
                 target = t.parent(s).filter(|&x| x != loc && t.is_ancestor(loc, x));
             }
         }
+        self.mount_marks(ui, &p, &mounts, &labels);
         // external hover (from tree/insights)
         if let Some((hv, hn)) = self.hover_node {
             if hv == vi && !resp.hovered() && hn != loc {
@@ -1101,10 +1107,12 @@ impl StrataApp {
         }
     }
 
-    fn treemap_labels(&self, ui: &Ui, p: &egui::Painter, layout: &treemap::Layout, t: &Tree, to_screen: &dyn Fn(&treemap::TmRect) -> Rect) {
+    /// Names of the big folders; returns where the labels went.
+    fn treemap_labels(&self, ui: &Ui, p: &egui::Painter, layout: &treemap::Layout, t: &Tree, to_screen: &dyn Fn(&treemap::TmRect) -> Rect) -> Vec<Rect> {
+        let mut drawn = Vec::new();
         let root = &layout.items[0];
         if root.count == 0 {
-            return;
+            return drawn;
         }
         for i in root.first..root.first + root.count {
             let it = &layout.items[i as usize];
@@ -1121,6 +1129,7 @@ impl StrataApp {
             p.rect_filled(lr, CornerRadius::same(4), Color32::from_black_alpha(130));
             p.galley(pos2(lr.min.x + 4.0, lr.min.y + 2.0), g.clone(), Color32::WHITE);
             p.galley(pos2(lr.min.x + 10.0 + g.size().x, lr.min.y + 2.0), sg, with_alpha(Color32::WHITE, 0.85));
+            drawn.push(lr);
             // second level labels in large areas
             if it.count > 0 && r.width() > 220.0 && r.height() > 120.0 {
                 for j in it.first..it.first + it.count {
@@ -1136,8 +1145,33 @@ impl StrataApp {
                     let lr2 = Rect::from_min_size(pos2(cr.min.x + 3.0, cr.min.y + 3.0), g2.size() + vec2(6.0, 2.0));
                     p.rect_filled(lr2, CornerRadius::same(3), Color32::from_black_alpha(90));
                     p.galley(pos2(lr2.min.x + 3.0, lr2.min.y + 1.0), g2, with_alpha(Color32::WHITE, 0.92));
+                    drawn.push(lr2);
                 }
             }
+        }
+        drawn
+    }
+
+    /// Dashes and distro tags over the mount frames (see `mounts_in_view`),
+    /// drawn after the selection outline so a selected disk shows both.
+    fn mount_marks(&self, ui: &Ui, p: &egui::Painter, mounts: &[(Rect, bool, String)], labels: &[Rect]) {
+        let pal = self.pal;
+        let col = mount_color(&pal);
+        for (r, inside, distro) in mounts {
+            let q = r.shrink(1.5);
+            p.extend(egui::Shape::dashed_line(&[q.left_top(), q.right_top(), q.right_bottom(), q.left_bottom(), q.left_top()], Stroke::new(2.0, col), 8.0, 5.0));
+            // the tag: top right, or bottom right when a folder label is there
+            let text = if *inside { format!("Inside WSL · {distro}") } else { format!("WSL · {distro}") };
+            let tg = widgets::galley_trunc(ui, &text, font_semi(11.5), pal.text, (r.width() - 46.0).max(0.0));
+            let size = vec2(tg.size().x + 32.0, 22.0);
+            if r.width() < size.x + 12.0 || r.height() < size.y + 12.0 || tg.size().x < 40.0 {
+                continue;
+            }
+            let top = Rect::from_min_size(pos2(r.max.x - 6.0 - size.x, r.min.y + 6.0), size);
+            let tr = if labels.iter().any(|l| l.intersects(top.expand(2.0))) { top.translate(vec2(0.0, r.height() - 12.0 - size.y)) } else { top };
+            p.rect(tr, CornerRadius::same(11), with_alpha(pal.raised, 0.94), Stroke::new(1.0, col), StrokeKind::Inside);
+            icons::paint(p, Rect::from_min_size(pos2(tr.min.x + 7.0, tr.center().y - 8.0), vec2(16.0, 16.0)), Icon::Penguin, pal.text);
+            p.galley(pos2(tr.min.x + 26.0, tr.center().y - tg.size().y / 2.0), tg, pal.text);
         }
     }
 
@@ -1276,6 +1310,39 @@ pub fn display_name(t: &Tree, n: u32) -> String {
     t.name(n).to_string()
 }
 
+/// Mounted file systems (WSL disks grafted under their .vhdx) to frame in a
+/// treemap of `loc`: (screen rect, zoomed inside it, distro). Inside one,
+/// the frame goes around the whole picture.
+fn mounts_in_view(t: &Tree, layout: &treemap::Layout, loc: u32, rect: Rect, to_screen: &dyn Fn(&treemap::TmRect) -> Rect) -> Vec<(Rect, bool, String)> {
+    let mut out = Vec::new();
+    for g in &t.grafts {
+        let c = g.container;
+        if c as usize >= t.nodes.len() || t.node(c).flags & flags::DELETED != 0 {
+            continue;
+        }
+        let (r, inside) = if t.is_ancestor(c, loc) {
+            (rect, true)
+        } else if let Some(i) = layout.find_node(c) {
+            (to_screen(&layout.items[i].r), false)
+        } else {
+            continue;
+        };
+        if r.width() >= 8.0 && r.height() >= 8.0 {
+            out.push((r, inside, g.distro.clone()));
+        }
+    }
+    out
+}
+
+/// Tux yellow for mounted file systems: their treemap frame and "WSL disk" badge.
+pub(crate) fn mount_color(pal: &crate::theme::Pal) -> Color32 {
+    if pal.dark {
+        Color32::from_rgb(0xFF, 0xC2, 0x3D)
+    } else {
+        Color32::from_rgb(0xE0, 0x96, 0x00)
+    }
+}
+
 /// Folders to open for "Expand all within" `n`: `n` and the folders below
 /// it, breadth-first so the nearest levels come first, skipping free space,
 /// virtual and deleted nodes. Stops before `max_dirs` folders or about
@@ -1309,7 +1376,8 @@ type BadgeColor = fn(&crate::theme::Pal) -> Color32;
 pub fn node_badge(t: &Tree, n: u32) -> Option<(&'static str, BadgeColor)> {
     let nd = t.node(n);
     if nd.flags & flags::CONTAINER != 0 {
-        return Some(("WSL disk", |p| p.accent));
+        // matches the treemap frame; darker on light backgrounds to stay legible
+        return Some(("WSL disk", |p| if p.dark { mount_color(p) } else { crate::theme::mix(mount_color(p), Color32::BLACK, 0.3) }));
     }
     if nd.flags & flags::SLACK != 0 {
         return Some(("reclaimable", |p| p.safe));
@@ -1401,5 +1469,33 @@ mod tests {
         exp.insert(id("a\\a1"));
         assert_eq!(shown_row(&t, &exp, id("a\\a1\\a1x")), id("a\\a1\\a1x"));
         assert_eq!(shown_row(&t, &FxHashSet::default(), id("b\\b1")), t.root);
+    }
+
+    #[test]
+    fn mounts_are_framed_where_they_show() {
+        let (t, _) = strata_core::demo::build(42);
+        let g = &t.grafts[0];
+        let rect = Rect::from_min_size(pos2(10.0, 20.0), vec2(800.0, 600.0));
+        // a layout of the root with just the disk in it, at (100, 50)–(300, 250)
+        let layout = |items: Vec<treemap::Item>| {
+            let index = items.iter().enumerate().skip(1).map(|(i, it)| (it.node, i)).collect();
+            treemap::Layout { items, w: 800, h: 600, root_node: t.root, surf: vec![], index, kinds: vec![], geo_key: (0, false) }
+        };
+        let item = |node, x0, y0, x1, y1| treemap::Item { r: treemap::TmRect { x0, y0, x1, y1 }, node, first: 0, count: 0, lumped: false, parent: 0 };
+        let to_screen = |r: &treemap::TmRect| Rect::from_min_max(pos2(rect.min.x + r.x0, rect.min.y + r.y0), pos2(rect.min.x + r.x1, rect.min.y + r.y1));
+        let full = item(t.root, 0.0, 0.0, 800.0, 600.0);
+        let shown = layout(vec![full, item(g.container, 100.0, 50.0, 300.0, 250.0)]);
+        let m = mounts_in_view(&t, &shown, t.root, rect, &to_screen);
+        assert_eq!(m, vec![(Rect::from_min_max(pos2(110.0, 70.0), pos2(310.0, 270.0)), false, "Ubuntu-24.04".to_string())]);
+        // too small to frame, or not drawn at all
+        assert!(mounts_in_view(&t, &layout(vec![full, item(g.container, 0.0, 0.0, 5.0, 300.0)]), t.root, rect, &to_screen).is_empty());
+        assert!(mounts_in_view(&t, &layout(vec![full]), t.root, rect, &to_screen).is_empty());
+        // zoomed onto the disk or inside it: the whole picture
+        for loc in [g.container, g.fs_root, t.children(g.fs_root)[0]] {
+            assert_eq!(mounts_in_view(&t, &layout(vec![full]), loc, rect, &to_screen), vec![(rect, true, "Ubuntu-24.04".to_string())]);
+        }
+        // its parent folder is outside
+        let parent = t.parent(g.container).unwrap();
+        assert!(mounts_in_view(&t, &layout(vec![full]), parent, rect, &to_screen).is_empty());
     }
 }
