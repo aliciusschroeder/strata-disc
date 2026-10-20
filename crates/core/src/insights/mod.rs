@@ -110,6 +110,10 @@ pub struct Item {
     /// Other ways to clean this item; see `mode`.
     #[serde(default)]
     pub alts: Vec<Alt>,
+    /// Nodes inside the item that cleaning always leaves in place (the
+    /// Visual Studio Installer's instance records in its cache folder).
+    #[serde(default)]
+    pub keep: Vec<u32>,
 }
 
 /// Another way to clean an item, which the user can pick instead of the
@@ -543,7 +547,22 @@ impl<'a> Ctx<'a> {
             Clean::Delete | Clean::Contents => nd.alloc.saturating_sub(bytes),
             _ => 0,
         };
-        Item { node, bytes, size: nd.alloc, label, note, mtime: nd.mtime, selected, clean, cmd: None, admin: false, shared, mode_label: String::new(), alts: Vec::new() }
+        Item {
+            node,
+            bytes,
+            size: nd.alloc,
+            label,
+            note,
+            mtime: nd.mtime,
+            selected,
+            clean,
+            cmd: None,
+            admin: false,
+            shared,
+            mode_label: String::new(),
+            alts: Vec::new(),
+            keep: Vec::new(),
+        }
     }
 
     fn location_rules(&mut self) {
@@ -622,6 +641,22 @@ impl<'a> Ctx<'a> {
                 .iter()
                 .map(|a| Alt { label: a.label.to_string(), note: a.note.to_string(), clean: a.clean.clone(), cmd: a.cmd.map(cmd), bytes: self.freed(node, &a.clean) })
                 .collect();
+        }
+        // children that always stay, whether excluded from insights or tiny:
+        // the cleanup goes around them and the item does not count them
+        it.keep = r.keep.iter().filter_map(|k| self.t.find_child_ci(node, k)).filter(|&c| self.live(c)).collect();
+        if !it.keep.is_empty() {
+            let kept: u64 = it.keep.iter().map(|&c| self.t.exclusive_alloc(c)).sum();
+            let sweeps = |c: &Clean| matches!(c, Clean::Delete | Clean::Contents);
+            if sweeps(&it.clean) {
+                it.bytes = it.bytes.saturating_sub(kept);
+            }
+            for a in it.alts.iter_mut().filter(|a| sweeps(&a.clean)) {
+                a.bytes = a.bytes.saturating_sub(kept);
+            }
+            let names: Vec<&str> = it.keep.iter().map(|&c| self.t.name(c)).collect();
+            let keeps = format!("keeps {}", names.join(", "));
+            it.note = if it.note.is_empty() { keeps } else { format!("{} · {keeps}", it.note) };
         }
         it
     }
@@ -2614,29 +2649,31 @@ mod tests {
     #[test]
     fn vs_installer_cache_is_suggested_and_keeps_instances() {
         let (mut b, r) = win_tree();
-        let pd = dir(&mut b, r, "ProgramData");
-        let ms = dir(&mut b, pd, "Microsoft");
-        let vs = dir(&mut b, ms, "VisualStudio");
-        let pk = dir(&mut b, vs, "Packages");
-        let inst = dir(&mut b, pk, "_Instances");
-        let i1 = dir(&mut b, inst, "8f3e5ef0");
-        file(&mut b, i1, "state.json", 3 * MB);
+        let pk = mkdirs(&mut b, r, "ProgramData/Microsoft/VisualStudio/Packages");
+        let inst = mkdirs(&mut b, pk, "_Instances/8f3e5ef0");
+        file(&mut b, inst, "state.json", 3 * MB);
         let p1 = dir(&mut b, pk, "Microsoft.VisualStudio.Component.Foo,version=17.14.1");
         file(&mut b, p1, "payload.vsix", 900 * MB);
         let t = b.finalize(TreeInfo { root_path: "C:\\".into(), ..Default::default() });
-        let a = analyze(&t, &env());
-        let ins = a.insights.iter().find(|i| i.id == "dev-installers").expect("dev-installers card");
-        assert_eq!(ins.safety, Safety::Safe);
         let pk = t.resolve("ProgramData\\Microsoft\\VisualStudio\\Packages").unwrap();
         let inst = t.resolve("ProgramData\\Microsoft\\VisualStudio\\Packages\\_Instances").unwrap();
-        let cache = ins.items.iter().find(|i| i.node == pk).unwrap();
-        assert!(cache.selected && cache.admin && cache.clean == Clean::Delete);
-        // the instance records are listed as kept and not counted as freed
-        let kept = ins.items.iter().find(|i| i.node == inst).expect("instance records item");
-        assert_eq!(kept.clean, Clean::None);
-        assert!(!kept.selected);
-        assert_eq!(cache.bytes, t.exclusive_alloc(pk) - t.exclusive_alloc(inst));
-        assert_eq!(explain(&t, pk, &a).and_then(|e| e.safety), Some(Safety::Safe));
+        let mut e = env();
+        // the keep holds whether or not the records are excluded from insights
+        for excluded in [vec![], vec![lower(&t.path(inst))]] {
+            e.excluded = excluded;
+            let a = analyze(&t, &e);
+            let ins = a.insights.iter().find(|i| i.id == "dev-installers").expect("dev-installers card");
+            assert_eq!(ins.safety, Safety::Safe);
+            assert_eq!(ins.items.len(), 1);
+            let cache = &ins.items[0];
+            assert!(cache.node == pk && cache.selected && cache.admin && cache.clean == Clean::Delete);
+            assert_eq!(cache.keep, vec![inst]);
+            assert_eq!(cache.note, "keeps _Instances");
+            // the records are not counted as freed
+            assert_eq!(cache.bytes, t.exclusive_alloc(pk) - t.exclusive_alloc(inst));
+            assert_eq!(explain(&t, pk, &a).and_then(|e| e.safety), Some(Safety::Safe));
+        }
+        assert_eq!(explain(&t, inst, &analyze(&t, &env())).map(|e| e.title), Some("Visual Studio instance records".into()));
     }
 
     #[test]

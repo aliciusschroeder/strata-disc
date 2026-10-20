@@ -169,6 +169,7 @@ pub fn insight(t: &Tree, groups: &[DupGroup], now: u32) -> Option<Insight> {
                     shared: 0,
                     mode_label: String::new(),
                     alts: Vec::new(),
+                    keep: Vec::new(),
                 };
                 if let Some(id) = u.hf.as_ref().filter(|id| crate::insights::plain_token(id)) {
                     it.clean = Clean::Command;
@@ -198,6 +199,7 @@ pub fn insight(t: &Tree, groups: &[DupGroup], now: u32) -> Option<Insight> {
                 shared: 0,
                 mode_label: String::new(),
                 alts: Vec::new(),
+                keep: Vec::new(),
             });
         }
     }

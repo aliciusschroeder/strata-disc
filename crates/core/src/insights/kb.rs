@@ -51,6 +51,8 @@ pub struct LocRule {
     pub mode: &'static str,
     /// Other ways to clean the location, offered next to the rule's own.
     pub alts: &'static [AltRule],
+    /// Children that cleaning always leaves in place, whatever else is excluded.
+    pub keep: &'static [&'static str],
 }
 
 /// Another way to clean a location, e.g. deleting a whole store where the
@@ -287,15 +289,15 @@ const W: Scope = Scope::Windows;
 const L: Scope = Scope::Linux;
 
 const fn loc(group: &'static str, path: &'static str, scope: Scope, label: &'static str, safety: Safety, clean: Clean) -> LocRule {
-    LocRule { group, path, scope, label, safety, clean, cmd: None, admin: false, what: "", how: "", mode: "", alts: &[] }
+    LocRule { group, path, scope, label, safety, clean, cmd: None, admin: false, what: "", how: "", mode: "", alts: &[], keep: &[] }
 }
 
 const fn locc(group: &'static str, path: &'static str, scope: Scope, label: &'static str, safety: Safety, clean: Clean, cmd: &'static str, admin: bool) -> LocRule {
-    LocRule { group, path, scope, label, safety, clean, cmd: Some(cmd), admin, what: "", how: "", mode: "", alts: &[] }
+    LocRule { group, path, scope, label, safety, clean, cmd: Some(cmd), admin, what: "", how: "", mode: "", alts: &[], keep: &[] }
 }
 
 const fn info(path: &'static str, scope: Scope, label: &'static str, what: &'static str, how: &'static str, safety: Safety) -> LocRule {
-    LocRule { group: "", path, scope, label, safety, clean: Clean::None, cmd: None, admin: false, what, how, mode: "", alts: &[] }
+    LocRule { group: "", path, scope, label, safety, clean: Clean::None, cmd: None, admin: false, what, how, mode: "", alts: &[], keep: &[] }
 }
 
 use Clean::{Command as Cmd, Contents, Delete, OlderThan};
@@ -403,7 +405,7 @@ pub static LOCATIONS: &[LocRule] = &[
     loc("browser-caches", "{local}\\Google\\Chrome\\User Data\\optimization_guide_model_store", W, "Chrome › On-device models", Safe, Delete),
     LocRule { group: "browser-caches", path: "{local}\\Google\\Chrome\\User Data\\OptGuideOnDeviceModel", scope: W, label: "Chrome › Gemini Nano model", safety: Review, clean: Delete, cmd: None, admin: false,
       what: "The on-device AI model Chrome downloads for its built-in AI features (about 4 GB).",
-      how: "Chrome downloads it again unless the GenAILocalFoundationalModelSettings policy is set to 1, or the on-device AI option is turned off in chrome://settings/system.", mode: "", alts: &[] },
+      how: "Chrome downloads it again unless the GenAILocalFoundationalModelSettings policy is set to 1, or the on-device AI option is turned off in chrome://settings/system.", mode: "", alts: &[], keep: &[] },
     loc("browser-caches", "{local}\\Microsoft\\Edge\\User Data\\*\\Cache", W, "Edge › {star} › HTTP cache", Safe, Delete),
     loc("browser-caches", "{local}\\Microsoft\\Edge\\User Data\\*\\Code Cache", W, "Edge › {star} › Code cache", Safe, Delete),
     loc("browser-caches", "{local}\\Microsoft\\Edge\\User Data\\*\\Service Worker\\CacheStorage", W, "Edge › {star} › Service worker cache", Safe, Delete),
@@ -498,14 +500,14 @@ pub static LOCATIONS: &[LocRule] = &[
     loc("media-caches", "{roaming}\\Blackmagic Design\\DaVinci Resolve\\Support\\CacheClip", W, "DaVinci Resolve cache", Safe, Contents),
     // Knowledge-only locations
     info("{windir}\\Installer", W, "Windows Installer cache", "Copies of .msi/.msp packages Windows needs to repair, update or uninstall programs.", "Never delete files here manually; uninstall programs instead.", Info),
+    // _Instances is the installer's list of installed instances: without it the
+    // installer and vswhere no longer know Visual Studio is installed
     LocRule { group: "dev-installers", path: "{pd}\\Microsoft\\VisualStudio\\Packages", scope: W, label: "Visual Studio installer cache", safety: Safe, clean: Delete, cmd: None, admin: true,
       what: "Packages the Visual Studio Installer keeps after installing, for repairs and updates.",
-      how: "Safe to delete; the installer downloads payloads again when a repair or update needs them. The _Instances folder (its record of installed instances) is kept. Run `vs_installer.exe --nocache` (or set the KeepDownloadedPayloads policy to 0) so it stops keeping them.", mode: "", alts: &[] },
-    // listed (never deleted) so a sweep of the cache above goes around it: without it the
-    // installer and vswhere no longer know Visual Studio is installed
-    LocRule { group: "dev-installers", path: "{pd}\\Microsoft\\VisualStudio\\Packages\\_Instances", scope: W, label: "Visual Studio instance records (kept)", safety: Info, clean: Clean::None, cmd: None, admin: false,
-      what: "The Visual Studio Installer's record of every installed Visual Studio instance (state.json per instance), read by the installer, vswhere and build tools.",
-      how: "Never delete it; Strata keeps it when cleaning the installer cache around it.", mode: "", alts: &[] },
+      how: "Safe to delete; the installer downloads payloads again when a repair or update needs them. The _Instances folder (its record of installed instances) is always kept. Run `vs_installer.exe --nocache` (or set the KeepDownloadedPayloads policy to 0) so it stops keeping them.", mode: "", alts: &[], keep: &["_Instances"] },
+    info("{pd}\\Microsoft\\VisualStudio\\Packages\\_Instances", W, "Visual Studio instance records",
+      "The Visual Studio Installer's record of every installed Visual Studio instance (state.json per instance), read by the installer, vswhere and build tools.",
+      "Never delete it; Strata keeps it when cleaning the installer cache around it.", Info),
     info("{pd}\\Package Cache", W, "Package Cache", "Installer payloads (Visual Studio, .NET, VC++ redistributables) kept for repair and uninstall.", "Deleting breaks repair/uninstall of those products. Remove products you don't need instead.", Info),
     info("{windir}\\System32\\DriverStore", W, "Driver Store", "Every driver package ever staged on this PC, including old GPU drivers.", "Remove old packages with `pnputil /delete-driver oemNN.inf` (admin) or a DriverStore Explorer tool.", Info),
     info("{pf}\\WindowsApps", W, "Microsoft Store apps", "Installed Store and MSIX apps.", "Uninstall apps via Settings › Apps.", Info),
