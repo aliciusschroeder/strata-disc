@@ -969,25 +969,6 @@ impl<'a> Ctx<'a> {
                 idx.entry(it.node).or_insert((1, ei, ii));
             }
         }
-        // (outer item, bytes, mtime of the outer's child the inner item sits in)
-        let mut deductions: Vec<((u8, usize, usize), u64, u32)> = Vec::new();
-        for (&node, &loc) in &idx {
-            // a kept item (nothing to clean) stays behind when the folder around it is swept
-            let bytes = self.item_at(&keys, loc).map(|i| if i.clean == Clean::None { t.exclusive_alloc(i.node) } else { i.bytes }).unwrap_or(0);
-            if bytes == 0 {
-                continue;
-            }
-            let mut prev = node;
-            let mut cur = t.parent(node);
-            while let Some(a) = cur {
-                if let Some(&outer) = idx.get(&a) {
-                    deductions.push((outer, bytes, t.node(prev).mtime));
-                    break;
-                }
-                prev = a;
-                cur = t.parent(a);
-            }
-        }
         // every clean mode of the outer item that sweeps the inner one counts it out
         let now = self.env.now;
         let sweeps = |c: &Clean, mtime: u32| match c {
@@ -995,6 +976,34 @@ impl<'a> Ctx<'a> {
             Clean::OlderThan(days) => mtime < now.saturating_sub(days * DAY),
             _ => false,
         };
+        // (outer item, bytes, mtime of the outer's child the inner item sits in)
+        let mut deductions: Vec<((u8, usize, usize), u64, u32)> = Vec::new();
+        for (&node, &loc) in &idx {
+            // the nearest item around this one first: most items have none
+            let mut prev = node;
+            let mut cur = t.parent(node);
+            let outer = loop {
+                let Some(a) = cur else { break None };
+                if let Some(&o) = idx.get(&a) {
+                    break Some(o);
+                }
+                prev = a;
+                cur = t.parent(a);
+            };
+            let Some(outer) = outer else { continue };
+            let mtime = t.node(prev).mtime;
+            let Some(oi) = self.item_at(&keys, outer) else { continue };
+            if !sweeps(&oi.clean, mtime) && !oi.alts.iter().any(|a| sweeps(&a.clean, mtime)) {
+                continue;
+            }
+            let Some(i) = self.item_at(&keys, loc) else { continue };
+            // a kept item (nothing to clean) stays behind when the folder around it is
+            // swept; its size takes a walk of the subtree when it has hard links
+            let bytes = if i.clean == Clean::None && i.bytes == 0 { t.exclusive_alloc(i.node) } else { i.bytes };
+            if bytes > 0 {
+                deductions.push((outer, bytes, mtime));
+            }
+        }
         for (loc, b, mtime) in deductions {
             let it = match loc.0 {
                 0 => self.groups.get_mut(keys[loc.1]).and_then(|v| v.get_mut(loc.2)),

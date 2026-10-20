@@ -7,6 +7,19 @@ fn main() {
         env.wsl_cards = insights::WslCards::Merged;
     }
     let t1 = t0.elapsed();
+    // `--bench`: time analyze() alone over 30 runs
+    if std::env::args().any(|a| a == "--bench") {
+        let mut us: Vec<u128> = (0..30)
+            .map(|_| {
+                let s = std::time::Instant::now();
+                insights::analyze(&tree, &env);
+                s.elapsed().as_micros()
+            })
+            .collect();
+        us.sort();
+        println!("analyze: min {} µs, median {} µs", us[0], us[15]);
+        return;
+    }
     let a = insights::analyze(&tree, &env);
     println!("demo nodes={} build={:?} analyze={}ms insights={}", tree.nodes.len(), t1, a.ms, a.insights.len());
     let r = tree.node(tree.root);
