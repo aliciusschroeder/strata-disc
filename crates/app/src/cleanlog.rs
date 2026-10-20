@@ -550,8 +550,15 @@ pub fn os_info() -> serde_json::Value {
 /// new file in the data folder; returns its path.
 pub fn export(runs: &[Run], mut info: serde_json::Value) -> Result<PathBuf, String> {
     info["runs"] = serde_json::to_value(runs).map_err(|e| e.to_string())?;
-    let p = crate::platform::data_dir().join(format!("strata-diagnostics-{}.json", when(fmt::now_secs(), utc_offset()).replace([' ', ':'], "-")));
-    std::fs::create_dir_all(p.parent().unwrap_or(Path::new("."))).map_err(|e| e.to_string())?;
+    let dir = crate::platform::data_dir();
+    std::fs::create_dir_all(&dir).map_err(|e| e.to_string())?;
+    // to the second, and numbered if that is taken: an export never replaces another
+    let secs = fmt::now_secs() + utc_offset() * 60;
+    let stamp = format!("{}-{:02}{:02}{:02}", fmt::date((secs / 60).max(0) as u32), secs / 3600 % 24, secs / 60 % 60, secs % 60);
+    let p = (1..)
+        .map(|n| dir.join(if n == 1 { format!("strata-diagnostics-{stamp}.json") } else { format!("strata-diagnostics-{stamp}-{n}.json") }))
+        .find(|p| !p.exists())
+        .unwrap_or_default();
     std::fs::write(&p, serde_json::to_string_pretty(&info).map_err(|e| e.to_string())?).map_err(|e| e.to_string())?;
     Ok(p)
 }

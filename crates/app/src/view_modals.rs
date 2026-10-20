@@ -227,7 +227,10 @@ impl StrataApp {
                     copy = true;
                 }
                 if widgets::button(ui, &pal, Some(Icon::Download), "Export diagnostics", 0, true)
-                    .on_hover_text("Saves every run in detail, with app and system info, as a JSON file")
+                    .on_hover_text(
+                        "Saves a JSON file for a bug report: every cleanup in detail (paths, sizes, errors), the app version, Windows version, \
+                         settings and WSL distro names. No passwords, tokens or environment variables.",
+                    )
                     .clicked()
                 {
                     export = true;
@@ -311,16 +314,21 @@ impl StrataApp {
         let screen_h = ctx.content_rect().height();
         let id = egui::Id::unique("clean-modal");
         // while reviewing, the dialog is placed for the tallest it has been, so
-        // unticking (all at once too) never moves the list away from the pointer
+        // unticking (all at once too) never moves the list away from the pointer;
+        // never taller than the window (the list gets shorter instead)
         let mut area = egui::Modal::default_area(id);
+        let last = ctx.memory(|m| m.area_rect(id));
         if let Some(p) = self.plan.as_ref().filter(|p| !p.running && p.done.is_none()) {
             let key = id.with((&p.title, p.entries.len(), p.entries.first().map(|e| &e.path)));
-            if let Some(r) = ctx.memory(|m| m.area_rect(id)) {
-                let h = ctx.data_mut(|d| *d.get_temp_mut_or_insert_with(key, || 0.0f32)).max(r.height());
+            if let Some(r) = last {
+                let h = ctx.data_mut(|d| *d.get_temp_mut_or_insert_with(key, || 0.0f32)).max(r.height()).min(screen_h - 24.0);
                 ctx.data_mut(|d| d.insert_temp(key, h));
                 area = area.anchor(Align2::CENTER_TOP, vec2(0.0, ((screen_h - h) / 2.0).max(12.0)));
             }
         }
+        // what the dialog needs besides its list, as last drawn
+        let list_key = id.with("list-h");
+        let around_list = last.zip(ctx.data(|d| d.get_temp::<f32>(list_key))).map(|(r, l)| r.height() - l);
         let modal = egui::Modal::new(id)
             .area(area)
             .backdrop_color(Color32::from_black_alpha(if pal.dark { 150 } else { 90 }))
@@ -524,7 +532,8 @@ impl StrataApp {
                 ui.add_space(14.0);
                 ui.horizontal(|ui| {
                     ui.add_space((ui.available_width() - 330.0).max(0.0));
-                    if widgets::button(ui, &pal, None, "Cancel", 0, true).clicked() {
+                    // a command being started cannot be called back
+                    if widgets::button(ui, &pal, None, "Cancel", 0, !plan.running).clicked() {
                         close = true;
                     }
                     if widgets::button(ui, &pal, Some(Icon::Copy), "Copy", 0, true).clicked() {
@@ -589,7 +598,8 @@ impl StrataApp {
             };
             ui.label(egui::RichText::new(head).font(font(13.0)).color(pal.text2));
             ui.add_space(10.0);
-            let list_h = (screen_h * 0.42).clamp(160.0, 460.0);
+            let room = around_list.map_or(f32::INFINITY, |a| screen_h - 24.0 - a);
+            let list_h = (screen_h * 0.42).clamp(160.0, 460.0).min(room.max(72.0));
             // ticked / total entries and ticked bytes, for the whole list and per insight
             let mut groups: rustc_hash::FxHashMap<&str, (usize, usize, u64)> = rustc_hash::FxHashMap::default();
             for e in &plan.entries {
@@ -614,7 +624,7 @@ impl StrataApp {
                     ui.painter().hline(r.x_range(), r.min.y + 2.0, Stroke::new(1.0, pal.border_soft));
                     ui.add_space(5.0);
                 }
-                egui::ScrollArea::vertical().max_height(list_h).auto_shrink([false, true]).show(ui, |ui| {
+                let shown = egui::ScrollArea::vertical().max_height(list_h).auto_shrink([false, true]).show(ui, |ui| {
                     let mut last_group: Option<String> = None;
                     let running = plan.running;
                     for e in plan.entries.iter_mut() {
@@ -675,6 +685,7 @@ impl StrataApp {
                         }
                     }
                 });
+                ui.ctx().data_mut(|d| d.insert_temp(list_key, shown.inner_rect.height()));
             });
             if let Some((g, on)) = tick.filter(|_| !plan.running) {
                 for e in plan.entries.iter_mut().filter(|e| g.as_ref().is_none_or(|g| &e.group == g)) {
@@ -742,6 +753,11 @@ impl StrataApp {
                         ui.set_width(ui.available_width());
                         for d in dangers.iter().take(4) {
                             ui.add(egui::Label::new(egui::RichText::new(format!("{d}.")).font(font_semi(12.5)).color(pal.danger)).wrap());
+                        }
+                        if dangers.len() > 4 {
+                            ui.label(
+                                egui::RichText::new(format!("And {} more marked \u{201c}system\u{201d} in the list.", dangers.len() - 4)).font(font_semi(12.5)).color(pal.danger),
+                            );
                         }
                         ui.label(egui::RichText::new("Type DELETE to confirm.").font(font(12.0)).color(pal.text2));
                         ui.add(egui::TextEdit::singleline(&mut plan.typed).desired_width(140.0).hint_text("DELETE"));
@@ -985,7 +1001,13 @@ fn progress_view(ui: &mut egui::Ui, pal: &crate::theme::Pal, p: &crate::cleanup:
             let (r, _) = ui.allocate_exact_size(vec2(18.0, 18.0), Sense::hover());
             icons::spinner(ui.painter(), r, pal.text3, ui.input(|i| i.time));
             ui.label(egui::RichText::new("Stopping…").font(font(13.0)).color(pal.text2));
-        } else if widgets::button(ui, pal, None, "Cancel", 0, true).on_hover_text("Stop after the files being deleted now; nothing else is started").clicked() {
+        } else if widgets::button(ui, pal, None, "Cancel", 0, true)
+            .on_hover_text(
+                "Starts nothing new: no more deletions, commands or compaction. What is being deleted right now still finishes: one subfolder of each folder \
+             being emptied, the batch moving to the Recycle Bin (a big folder goes alone), and inside WSL the current item and at most one more.",
+            )
+            .clicked()
+        {
             p.cancel.store(true, Relaxed);
         }
     });
