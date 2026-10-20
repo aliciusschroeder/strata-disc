@@ -953,7 +953,8 @@ fn progress_view(ui: &mut egui::Ui, pal: &crate::theme::Pal, p: &crate::cleanup:
     if secs > 1.5 && bytes > 0 && bytes < bytes_total && !stopping {
         let rate = bytes as f64 / secs;
         line.push(format!("{}/s", fmt::size(rate as u64)));
-        line.push(format!("about {} left", clock((bytes_total - bytes) as f64 / rate)));
+        let left = (bytes_total - bytes) as f64 / rate;
+        line.push(if left < 1.0 { "almost done".into() } else { format!("about {} left", clock(left)) });
     }
     ui.label(egui::RichText::new(line.join(" · ")).font(font(11.5)).color(pal.text3));
     ui.add_space(14.0);
