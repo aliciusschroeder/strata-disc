@@ -2564,19 +2564,31 @@ impl eframe::App for StrataApp {
 
     fn on_exit(&mut self, _gl: Option<&eframe::glow::Context>) {
         self.settings.save();
-        // a cleanup still running is stopped, and recorded if it ends in time;
-        // runs still being written get the same two seconds
-        let until = Instant::now() + std::time::Duration::from_secs(2);
-        if let Some(p) = self.plan.as_ref().filter(|p| p.running).and_then(|p| p.progress.clone()) {
+        // a cleanup still running is stopped and recorded: its report if it comes
+        // within two seconds, else what is known of it, marked as cut off
+        let running = self.plan.as_ref().filter(|p| p.running).and_then(|p| Some((p.progress.clone()?, self.run_log(p), p.permanent)));
+        if let Some((p, mut log, permanent)) = running {
             p.cancel.store(true, Ordering::Relaxed);
+            let until = Instant::now() + std::time::Duration::from_secs(2);
+            let mut reported = false;
             while let Ok(m) = self.rx.recv_deadline(until) {
                 if let Msg::Cleaned(mut rep) = m {
                     rep.run.closed = true;
                     self.cleanlog.add(rep.run);
+                    reported = true;
                     break;
                 }
             }
+            if !reported {
+                let ms = p.started.elapsed().as_millis() as u64;
+                (log.started, log.ended, log.ms) = (fmt::now_secs() - (ms / 1000) as i64, fmt::now_secs(), ms);
+                (log.closed, log.cancelled, log.permanent, log.elevated, log.demo) = (true, true, permanent, self.elevated, self.demo);
+                log.version = env!("CARGO_PKG_VERSION").into();
+                log.errors.push(crate::cleanlog::ErrRec::new("cleanup", "Strata was closed while this cleanup ran; what it removed is not known (rescan to see)"));
+                self.cleanlog.add(log);
+            }
         }
-        self.cleanlog.flush(until);
+        // runs still being written get two seconds of their own
+        self.cleanlog.flush(Instant::now() + std::time::Duration::from_secs(2));
     }
 }

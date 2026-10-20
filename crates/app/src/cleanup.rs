@@ -208,14 +208,23 @@ impl Out {
         self.rep.removed.push(Removed { vol: t.vol, node: t.node, path: t.path.clone(), dest });
     }
     /// The parts of `t` that went although it did not go as a whole.
-    fn partly(&mut self, t: &Target, tree: &Tree, gone: Vec<u32>) {
-        for c in gone {
-            let b = tree.exclusive_alloc(c);
-            self.rep.freed += b;
-            *self.freed.entry(t.vol).or_default() += b;
+    /// `freed` is what went, when known (inside WSL); else what the gone parts were worth.
+    fn partly(&mut self, t: &Target, tree: &Tree, gone: Vec<u32>, freed: Option<u64>) {
+        let dest = if t.linux.is_some() { Dest::InsideWsl } else { Dest::Freed };
+        let b = freed.unwrap_or_else(|| gone.iter().map(|&c| tree.exclusive_alloc(c)).sum());
+        match &t.linux {
+            Some((d, _)) => self.rep.add_wsl(d, b),
+            None => {
+                self.rep.freed += b;
+                *self.freed.entry(t.vol).or_default() += b;
+            }
+        }
+        if b > 0 || !gone.is_empty() {
             let l = &mut self.log[t.entry];
-            (l.bytes, l.dest) = (l.bytes + b, Some(Dest::Freed));
-            self.rep.removed.push(Removed { vol: t.vol, node: c, path: tree.path(c), dest: Dest::Freed });
+            (l.bytes, l.dest) = (l.bytes + b, Some(dest));
+        }
+        for c in gone {
+            self.rep.removed.push(Removed { vol: t.vol, node: c, path: tree.path(c), dest });
         }
     }
     /// Entry `e` was worked on from `from` until now.
@@ -616,6 +625,50 @@ fn gone_inside(t: &Tree, n: u32, mut cap: usize, out: &mut Vec<u32>) {
     }
 }
 
+/// What a folder deleted in part inside WSL lost, from what it kept: every
+/// file and folder below `n` except those on the way to something kept, and
+/// all in a folder not looked into. Where a kept name cannot be found in the
+/// tree (or was not kept exactly), all in the folder it is in counts as kept.
+fn gone_except(t: &Tree, n: u32, left: &platform::RmLeft) -> Vec<u32> {
+    let (mut on_way, mut whole) = (FxHashSet::default(), FxHashSet::default());
+    for (p, untouched) in left.kept.iter().map(|p| (p, false)).chain(left.untouched.iter().map(|p| (p, true))) {
+        let mut x = n;
+        let mut found = true;
+        for c in p.split('/').filter(|c| !c.is_empty()) {
+            on_way.insert(x);
+            match t.find_child_exact(x, c).filter(|_| !c.contains('\u{FFFD}')) {
+                Some(y) => x = y,
+                None => {
+                    found = false;
+                    break;
+                }
+            }
+        }
+        on_way.insert(x);
+        if untouched || !found {
+            whole.insert(x);
+        }
+    }
+    let mut gone = Vec::new();
+    let mut stack = vec![n];
+    while let Some(x) = stack.pop() {
+        if whole.contains(&x) {
+            continue;
+        }
+        for &c in t.children(x) {
+            if t.node(c).flags & (flags::DELETED | flags::VIRTUAL) != 0 {
+                continue;
+            }
+            if on_way.contains(&c) {
+                stack.push(c);
+            } else {
+                gone.push(c);
+            }
+        }
+    }
+    gone
+}
+
 /// Deletes the targets on Windows and inside WSL, marking each one dealt with.
 fn delete(job: &Job, targets: &[Target], done: &mut [bool], elevated: bool, out: &mut Out) {
     let prog = &*job.progress;
@@ -666,8 +719,17 @@ fn delete(job: &Job, targets: &[Target], done: &mut [bool], elevated: bool, out:
             let t = &targets[i];
             let lp = &t.linux.as_ref().unwrap().1;
             match res.iter().find(|(p, _)| p == lp).map(|x| &x.1) {
-                Some(Ok(freed)) => out.removed(t, Dest::InsideWsl, if *freed > 0 { *freed } else { t.bytes }),
-                Some(Err(e)) => out.err(Some(t.entry), &t.path, e.clone()),
+                // as the helper counted it: a tree of hard links (pnpm, Docker layers) frees nothing
+                Some(a) if a.error.is_none() => out.removed(t, Dest::InsideWsl, a.freed),
+                Some(a) => {
+                    out.err(Some(t.entry), &t.path, a.error.clone().unwrap_or_default());
+                    // a folder deleted in part: what went leaves the tree, what it freed counts
+                    if let Some(left) = &a.left {
+                        let tree = &job.snap[&t.vol].1;
+                        let gone = if left.more { Vec::new() } else { gone_except(tree, t.node, left) };
+                        out.partly(t, tree, gone, Some(a.freed));
+                    }
+                }
                 // never handed over: stopped before
                 None => continue,
             }
@@ -730,7 +792,7 @@ fn delete(job: &Job, targets: &[Target], done: &mut [bool], elevated: bool, out:
                     .collect();
                 platform::delete_permanent_ex(&paths, &prog.cancel, &|k, name| worth[k].get(name).copied().unwrap_or(0), &prog.partial)
             } else {
-                platform::recycle(&paths).into_iter().map(|r| r.map_or(Deleted::Done, Deleted::Failed)).collect()
+                platform::recycle(&paths)
             };
             for (&i, r) in go.iter().zip(res.into_iter().chain(std::iter::repeat(Deleted::Failed("no result from Windows".into())))) {
                 let t = &targets[i];
@@ -740,6 +802,14 @@ fn delete(job: &Job, targets: &[Target], done: &mut [bool], elevated: bool, out:
                     // went all the same (removed by someone else, or the error came after)
                     Deleted::Failed(_) if !platform::exists_exact(&t.path) => (None, true),
                     Deleted::Failed(e) => (Some(e), true),
+                    // the path leads elsewhere now: nothing there is looked at again
+                    Deleted::Moved(e) => {
+                        out.err(Some(t.entry), &t.path, e);
+                        out.span(t.entry, started);
+                        prog.tick(t.bytes);
+                        done[i] = true;
+                        continue;
+                    }
                     // stopped half-way: not done, and not an error unless a part failed
                     Deleted::Stopped(e) => (e, false),
                 };
@@ -754,7 +824,7 @@ fn delete(job: &Job, targets: &[Target], done: &mut [bool], elevated: bool, out:
                             let tree = &job.snap[&t.vol].1;
                             let mut gone = Vec::new();
                             gone_inside(tree, t.node, 20_000, &mut gone);
-                            out.partly(t, tree, gone);
+                            out.partly(t, tree, gone, None);
                         }
                     }
                 }
@@ -1226,6 +1296,37 @@ mod tests {
         assert!(r2.cancelled && r2.entries.iter().all(|e| e.status == Status::NotRun) && r2.commands.iter().all(|c| !c.started));
     }
 
+    #[test]
+    fn a_partial_wsl_delete_drops_what_went() {
+        let mut b = TreeBuilder::new(true);
+        let root = b.push(NONE, "/", flags::DIR | flags::FS_ROOT, 0, 0, 0);
+        b.root = root;
+        let nm = b.push(root, "node_modules", flags::DIR, 0, 0, 0);
+        for p in ["a", "b", "c"] {
+            let d = b.push(nm, p, flags::DIR, 0, 0, 0);
+            b.push(d, "index.js", 0, 100, 4096, NOW);
+            b.push(d, "lib.js", 0, 100, 4096, NOW);
+        }
+        let mnt = b.push(nm, "mnt", flags::DIR, 0, 0, 0);
+        b.push(mnt, "x", 0, 100, 4096, NOW);
+        let t = b.finalize(TreeInfo { root_path: "/".into(), ..Default::default() });
+        let nm = t.resolve_from(t.root, &["node_modules"]).unwrap();
+        let name = |v: Vec<u32>| {
+            let mut v: Vec<String> = v.iter().map(|&n| t.path(n).replace('\\', "/").trim_start_matches('/').to_string()).collect();
+            v.sort();
+            v
+        };
+        // b/lib.js could not go (so neither could b and the folder itself); mnt was not looked into
+        let left = platform::RmLeft { kept: vec!["".into(), "b".into(), "b/lib.js".into()], untouched: vec!["mnt".into()], more: false };
+        assert_eq!(name(gone_except(&t, nm, &left)), vec!["node_modules/a", "node_modules/b/index.js", "node_modules/c"]);
+        // a kept name the tree does not know (made since the scan): its folder stays whole
+        let left = platform::RmLeft { kept: vec!["".into(), "b/new.js".into()], untouched: vec![], more: false };
+        assert_eq!(name(gone_except(&t, nm, &left)), vec!["node_modules/a", "node_modules/c", "node_modules/mnt"]);
+        // nothing looked into: nothing gone
+        let left = platform::RmLeft { kept: vec![], untouched: vec!["".into()], more: false };
+        assert!(gone_except(&t, nm, &left).is_empty());
+    }
+
     fn temp_tree(n: usize) -> Arc<Tree> {
         let mut b = TreeBuilder::new(true);
         let root = b.push(NONE, "C:", flags::DIR | flags::FS_ROOT, 0, 0, 0);
@@ -1340,6 +1441,74 @@ mod tests {
         }
         writable(&outside.join("other-name.txt"));
         writable(&t.join("ro2.txt"));
+        let _ = std::fs::remove_dir_all(&base);
+    }
+
+    /// A folder on the way swapped for a link after the scan: the path leads
+    /// elsewhere now, and nothing there is deleted, neither a folder emptied
+    /// nor a file.
+    #[cfg(windows)]
+    #[test]
+    fn a_path_redirected_since_the_scan_is_refused() {
+        let base = std::env::temp_dir().join(format!("strata-redirect-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&base);
+        for d in ["cache\\Program Files", "elsewhere\\Program Files"] {
+            std::fs::create_dir_all(base.join(d)).unwrap();
+        }
+        std::fs::write(base.join("cache\\Program Files\\junk.bin"), b"junk").unwrap();
+        std::fs::write(base.join("cache\\notes.txt"), b"junk").unwrap();
+        std::fs::write(base.join("elsewhere\\Program Files\\precious.exe"), b"keep").unwrap();
+        std::fs::write(base.join("elsewhere\\notes.txt"), b"keep").unwrap();
+        // as scanned
+        let folder = base.join("cache\\Program Files").to_string_lossy().into_owned();
+        let file = base.join("cache\\notes.txt").to_string_lossy().into_owned();
+        // then: the cache folder moved away, a link to elsewhere in its place
+        std::fs::rename(base.join("cache"), base.join("cache-away")).unwrap();
+        // (a relative target: wine turns it into a working link)
+        if std::os::windows::fs::symlink_dir("elsewhere", base.join("cache")).is_err() || !base.join("cache\\notes.txt").exists() {
+            eprintln!("no folder links here; skipped");
+            let _ = std::fs::remove_dir_all(&base);
+            return;
+        }
+        let res = platform::delete_permanent_ex(&[folder, file], &AtomicBool::new(false), &|_, _| 0, &AtomicU64::new(0));
+        assert!(matches!(res[0], Deleted::Moved(_)) && matches!(res[1], Deleted::Moved(_)), "{res:?}");
+        assert!(base.join("elsewhere\\Program Files\\precious.exe").exists() && base.join("elsewhere\\notes.txt").exists());
+        // the real thing, where it really is now, still goes
+        let moved = base.join("cache-away\\Program Files").to_string_lossy().into_owned();
+        assert_eq!(platform::delete_permanent_ex(&[moved], &AtomicBool::new(false), &|_, _| 0, &AtomicU64::new(0)), vec![Deleted::Done]);
+        let _ = std::fs::remove_dir(base.join("cache"));
+        let _ = std::fs::remove_dir_all(&base);
+    }
+
+    /// A folder above the one being emptied renamed meanwhile (NTFS refuses
+    /// that, wine allows it): nothing more goes at the place it moved to.
+    #[cfg(windows)]
+    #[test]
+    fn emptying_stops_when_the_folder_moves() {
+        let base = std::env::temp_dir().join(format!("strata-moving-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&base);
+        let t = base.join("up").join("t");
+        std::fs::create_dir_all(&t).unwrap();
+        for i in 0..64 {
+            std::fs::write(t.join(format!("f{i:02}")), b"x").unwrap();
+        }
+        let renamed = AtomicBool::new(false);
+        let (up, away) = (base.join("up"), base.join("away"));
+        let once = |_: usize, _: &str| {
+            if !renamed.swap(true, Ordering::SeqCst) && std::fs::rename(&up, &away).is_err() {
+                renamed.store(false, Ordering::SeqCst);
+            }
+            0
+        };
+        let res = platform::delete_permanent_ex(&[t.to_string_lossy().into_owned()], &AtomicBool::new(false), &once, &AtomicU64::new(0));
+        if renamed.load(Ordering::SeqCst) {
+            // wine reports the old path for the open folder, and the old paths lead nowhere
+            assert!(matches!(res[0], Deleted::Moved(_) | Deleted::Failed(_)), "{res:?}");
+            let left = std::fs::read_dir(away.join("t")).unwrap().count();
+            assert!(left > 32, "{left} left");
+        } else {
+            assert_eq!(res, vec![Deleted::Done]);
+        }
         let _ = std::fs::remove_dir_all(&base);
     }
 
