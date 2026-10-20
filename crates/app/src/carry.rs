@@ -195,7 +195,7 @@ impl Restore {
     /// Puts back what tree `t` (generation `gen`) has now.
     fn apply(&mut self, t: &Tree, v: &mut View, gen: u64) {
         let find = |p: &str| t.resolve(p);
-        if let Some(n) = self.location.as_deref().and_then(find) {
+        if let Some(n) = self.location.as_deref().and_then(find).filter(|&n| t.is_dir(n) || t.node(n).child_count > 0) {
             v.location = n;
             self.location = None;
         }
@@ -273,8 +273,9 @@ fn carry_view(old: &Tree, new: &Tree, v: &mut View, gen: u64, same_ids: bool, fa
     let target = v.selected.unwrap_or(v.location);
     let loc = v.location;
     v.location = match r.get(loc) {
-        Some(n) => n,
-        None => {
+        // a WSL disk shown from inside is a plain file until its interior is grafted again
+        Some(n) if new.is_dir(n) || new.node(n).child_count > 0 || old.node(loc).child_count == 0 => n,
+        _ => {
             rest.location = path(loc);
             r.folder(loc)
         }
@@ -513,6 +514,10 @@ mod tests {
         assert!(v.restore.is_some());
         let mut v2 = View { restore: None, ..view_at(&old, &format!("{LAPI}\\target")) };
         carry(&old, &fresh, &mut v2, 1, false, true);
+        // zoomed into the disk: its folder until the disk has an inside again
+        let mut v3 = View { location: old.resolve("wsl\\ext4.vhdx").unwrap(), ..Default::default() };
+        carry(&old, &fresh, &mut v3, 1, false, true);
+        assert_eq!(v3.location, fresh.resolve("wsl").unwrap());
         // meanwhile the user picks something else on one copy of the view
         v2.selected = fresh.resolve("Users");
         v2.anchor = v2.selected;
@@ -529,6 +534,8 @@ mod tests {
         assert_eq!(v.hold, Some(ScopeHold { gen: 3, target: sel, scope: at(LAPI) }));
         assert_eq!(v.keep_top, Some((at("\\\\wsl.localhost\\Ubuntu\\home"), 3.0)));
         assert!(v.restore.is_none());
+        carry(&fresh, &full, &mut v3, 2, true, true);
+        assert_eq!(v3.location, at("wsl\\ext4.vhdx"));
         // what the user changed in between stays; the rest comes back
         assert_eq!(v2.selected, full.resolve("Users"));
         assert_eq!(v2.location, at(LAPI));
