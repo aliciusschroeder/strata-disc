@@ -600,9 +600,12 @@ mod tests {
         let a_old = insights::analyze(&old, &env);
         // everything unticked (the defaults are ticked)
         let mut ticks: FxHashMap<SelKey, bool> = FxHashMap::default();
+        // and another clean mode picked for each (same keys, another value type)
+        let mut modes: FxHashMap<SelKey, usize> = FxHashMap::default();
         for ins in &a_old.insights {
             for i in 0..ins.items.len() {
                 ticks.insert(sel_key(0, ins, i), false);
+                modes.insert(sel_key(0, ins, i), 1);
             }
         }
         let had: FxHashSet<String> = a_old.insights.iter().flat_map(|i| i.items.iter()).map(|it| old.path(it.node)).collect();
@@ -626,13 +629,17 @@ mod tests {
         let node_of = |a: &Analysis| a.insights.iter().find(|i| i.id == "rust-target").unwrap().items[0].node;
         assert_ne!(node_of(&a_old), node_of(&a_fresh));
         carry_keys(&mut ticks, 0, Some(&old), Some((&fresh, &a_fresh)), false);
+        carry_keys(&mut modes, 0, Some(&old), Some((&fresh, &a_fresh)), false);
         assert!(unticked(&ticks, &fresh, &a_fresh) > 0);
         // then the inside of the distro: its items get their ticks back
         let full = grafted(fresh.clone(), &inner);
         let a_full = insights::analyze(&full, &env);
         assert!(wsl_items(&full, &a_full) > 0);
         carry_keys(&mut ticks, 0, None, Some((&full, &a_full)), true);
+        carry_keys(&mut modes, 0, None, Some((&full, &a_full)), true);
         assert_eq!(unticked(&ticks, &full, &a_full), all);
+        assert_eq!(modes.len(), all);
+        assert!(a_full.insights.iter().all(|ins| (0..ins.items.len()).all(|i| !had.contains(&full.path(ins.items[i].node)) || modes.get(&sel_key(0, ins, i)) == Some(&1))));
         assert!(ticks.keys().all(|k| k.0 == 0), "nothing left parked");
         // WSL items in their own cards or merged with Windows: the same ticks
         let merged = insights::analyze(&full, &Env { wsl_cards: WslCards::Merged, ..env.clone() });
@@ -643,7 +650,7 @@ mod tests {
     #[test]
     fn carrying_a_big_view_is_quick() {
         let (t, _) = strata_core::demo::build(42);
-        let (dirs, _) = crate::view_center::expand_within(&t, t.root, 5_000, 100_000);
+        let (dirs, _, _) = crate::view_center::expand_within(&t, t.root, 5_000, 100_000);
         let mut v = View { location: t.root, ..Default::default() };
         v.expanded = dirs.into_iter().chain(std::iter::once(t.root)).collect();
         let e = v.expanded.len();

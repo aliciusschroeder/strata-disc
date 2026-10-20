@@ -69,7 +69,7 @@ impl StrataApp {
             ui.painter().rect(cr, CornerRadius::same(11), with_alpha(kind_color(k), 0.22), Stroke::new(1.0, with_alpha(kind_color(k), 0.7)), StrokeKind::Inside);
             ui.painter().galley(pos2(cr.min.x + 10.0, cy - g.size().y / 2.0), g, pal.text);
             icons::paint(ui.painter(), Rect::from_min_size(pos2(cr.max.x - 22.0, cy - 6.0), vec2(12.0, 12.0)), Icon::Close, pal.text2);
-            if resp.on_hover_text("Show all file types (Esc)").clicked() {
+            if resp.on_hover_text("Show all file types (Esc)").on_hover_cursor(egui::CursorIcon::PointingHand).clicked() {
                 self.tm.kind_filter = None;
             }
             x = cr.max.x + 12.0;
@@ -122,7 +122,7 @@ impl StrataApp {
             ui.painter().rect_filled(Rect::from_min_size(pos2(x, cy - 5.0), vec2(10.0, 10.0)), CornerRadius::same(3), c);
             ui.painter().galley(pos2(x + 16.0, cy - g.size().y / 2.0), g, pal.text2);
             if let Some(k) = k {
-                if resp.on_hover_text("Click to highlight only this type").clicked() {
+                if resp.on_hover_text("Click to highlight only this type").on_hover_cursor(egui::CursorIcon::PointingHand).clicked() {
                     self.tm.kind_filter = if self.tm.kind_filter == Some(k) { None } else { Some(k) };
                 }
             }
@@ -208,6 +208,7 @@ impl StrataApp {
             let resp = ui.interact(r, ui.scope_id().with(("nav", act)), if enabled { Sense::click() } else { Sense::hover() });
             if resp.hovered() && enabled {
                 ui.painter().rect_filled(r, CornerRadius::same(6), pal.hover);
+                ui.ctx().set_cursor_icon(egui::CursorIcon::PointingHand);
             }
             icons::paint(ui.painter(), r.shrink(8.0), icon, if enabled { pal.text2 } else { with_alpha(pal.text3, 0.5) });
             if resp.on_hover_text(tip).clicked() {
@@ -267,7 +268,7 @@ impl StrataApp {
             if k > 0 && k <= skip {
                 if !drawn_ellipsis {
                     let er = Rect::from_min_size(pos2(cx, cy - 12.0), vec2(22.0, 24.0));
-                    let eresp = ui.interact(er, ui.scope_id().with("crumb-more"), Sense::click());
+                    let eresp = ui.interact(er, ui.scope_id().with("crumb-more"), Sense::click()).on_hover_cursor(egui::CursorIcon::PointingHand);
                     if eresp.hovered() {
                         ui.painter().rect_filled(er, CornerRadius::same(5), pal.hover);
                     }
@@ -295,7 +296,7 @@ impl StrataApp {
             let col = if k == last { pal.text } else { pal.text2 };
             let f = if k == last { font_semi(13.0) } else { font(13.0) };
             ui.painter().text(pos2(cx + 6.0, cy), Align2::LEFT_CENTER, &name, f, col);
-            if resp.clicked() && n != loc {
+            if n != loc && resp.on_hover_cursor(egui::CursorIcon::PointingHand).clicked() {
                 self.acts.push(Act::Zoom(vi, n, None));
             }
             cx += w;
@@ -377,6 +378,7 @@ impl StrataApp {
         let cresp = ui.interact(cr, ui.scope_id().with("collapse-all"), if can { Sense::click() } else { Sense::hover() });
         if cresp.hovered() && can {
             ui.painter().rect_filled(cr, CornerRadius::same(5), pal.hover);
+            ui.ctx().set_cursor_icon(egui::CursorIcon::PointingHand);
         }
         let ccol = if !can {
             with_alpha(pal.text3, 0.5)
@@ -401,7 +403,7 @@ impl StrataApp {
                 return;
             }
             let r = Rect::from_min_max(pos2(x0, rect.min.y), pos2(x1, rect.max.y));
-            let resp = ui.interact(r, ui.scope_id().with(("hdr", label)), Sense::click());
+            let resp = ui.interact(r, ui.scope_id().with(("hdr", label)), Sense::click()).on_hover_cursor(egui::CursorIcon::PointingHand);
             let on = sort == s;
             let col = if on {
                 pal.text
@@ -587,7 +589,7 @@ impl StrataApp {
         if resp.hovered() {
             self.hover_node = Some((vi, n));
         }
-        resp.context_menu(|ui| self.node_menu(ui, t, n));
+        resp.context_menu(|ui| self.node_menu(ui, vi, t, n));
     }
 
     pub(crate) fn node_icon(&self, p: &egui::Painter, r: Rect, t: &Tree, n: u32) {
@@ -612,8 +614,8 @@ impl StrataApp {
         }
     }
 
-    pub(crate) fn node_menu(&mut self, ui: &mut Ui, t: &Arc<Tree>, n: u32) {
-        let vi = self.cur;
+    /// Right-click menu for node `n` of volume `vi`, whose tree is `t`.
+    pub(crate) fn node_menu(&mut self, ui: &mut Ui, vi: usize, t: &Arc<Tree>, n: u32) {
         let nd = *t.node(n);
         let path = t.path(n);
         let virt = nd.flags & flags::VIRTUAL != 0;
@@ -711,15 +713,21 @@ impl StrataApp {
                 i.key_pressed(egui::Key::Home),
                 i.key_pressed(egui::Key::End),
                 copy_pressed(i),
-                // numpad * as in Explorer (egui has no key for it, only the text)
+                // * as in Explorer (egui has no key for it, only the typed text)
                 i.events.iter().any(|e| matches!(e, egui::Event::Text(t) if t == "*")),
             )
         });
-        if !(up || down || left || right || enter || del || pgup || pgdn || home || end || copy || star) || self.search.active || self.plan.is_some() || self.show_settings {
+        if !(up || down || left || right || enter || del || pgup || pgdn || home || end || copy || star)
+            || self.search.active
+            || self.plan.is_some()
+            || self.show_settings
+            || self.show_keys
+            || egui::Popup::is_any_open(ctx)
+        {
             return;
         }
         let v = &self.vols[vi].view;
-        if let Some(s) = v.selected.filter(|&s| star && t.node(s).child_count > 0) {
+        if let Some(s) = v.selected.filter(|&s| star && (s as usize) < t.nodes.len() && t.node(s).child_count > 0) {
             self.acts.push(Act::ExpandWithin(vi, s));
             return;
         }
@@ -727,7 +735,8 @@ impl StrataApp {
         if rows.is_empty() {
             return;
         }
-        let cur_idx = v.selected.and_then(|s| rows.iter().position(|r| r.0 == s)).unwrap_or(0);
+        // a selection inside a collapsed folder moves from the row that hides it
+        let cur_idx = v.selected.filter(|&s| (s as usize) < t.nodes.len()).map(|s| shown_row(&t, &v.expanded, s)).and_then(|s| rows.iter().position(|r| r.0 == s)).unwrap_or(0);
         let page = (v.tree_view_h / ROW_H).max(1.0) as usize;
         let sel = rows[cur_idx].0;
         let mut target = None;
@@ -805,7 +814,9 @@ impl StrataApp {
         widgets::text_trunc(ui, pos2(hrect.min.x + 14.0, hrect.center().y), Align2::LEFT_CENTER, &head, font_semi(12.5), head_col, hrect.width() - 220.0);
         // nested matches toggle
         let cb = Rect::from_min_size(pos2(hrect.max.x - 190.0, hrect.center().y - 9.0), vec2(18.0, 18.0));
-        let cresp = ui.interact(Rect::from_min_max(cb.min, pos2(hrect.max.x - 10.0, cb.max.y)), ui.scope_id().with("nested"), Sense::click());
+        let cresp = ui
+            .interact(Rect::from_min_max(cb.min, pos2(hrect.max.x - 10.0, cb.max.y)), ui.scope_id().with("nested"), Sense::click())
+            .on_hover_cursor(egui::CursorIcon::PointingHand);
         widgets::check(ui, &pal, self.search.nested, cb, cresp.hovered());
         ui.painter().text(pos2(cb.max.x + 6.0, hrect.center().y), Align2::LEFT_CENTER, "Include nested matches", font(12.0), pal.text3);
         if cresp.clicked() {
@@ -903,7 +914,8 @@ impl StrataApp {
                 if resp.hovered() {
                     self.hover_node = Some((vi, node));
                 }
-                resp.context_menu(|ui| self.node_menu(ui, &t, node));
+                // the result's own volume, which need not be the one on screen
+                resp.context_menu(|ui| self.node_menu(ui, vi, &t, node));
             }
         });
     }
@@ -1018,24 +1030,28 @@ impl StrataApp {
         let to_screen = |r: &treemap::TmRect| Rect::from_min_max(pos2(rect.min.x + r.x0 * sx, rect.min.y + r.y0 * sy), pos2(rect.min.x + r.x1 * sx, rect.min.y + r.y1 * sy));
         // labels for big top-level folders
         let labels = self.treemap_labels(ui, &p, &layout, t, &to_screen);
-        // mounted file systems: a dark edge under the selection outline, dashes and a tag over it
-        let mounts = mounts_in_view(t, &layout, loc, rect, &to_screen);
-        for (r, _, _) in &mounts {
-            p.rect_stroke(*r, CornerRadius::ZERO, Stroke::new(3.0, Color32::from_black_alpha(150)), StrokeKind::Inside);
-        }
-        // selection outline
-        if let Some(sel) = self.vols[vi].view.selected {
+        // selection outline: the selected item or its closest ancestor drawn
+        let sel_r = self.vols[vi].view.selected.and_then(|sel| {
             let mut target = Some(sel);
             while let Some(s) = target {
                 if let Some(idx) = layout.find_node(s) {
-                    let r = to_screen(&layout.items[idx].r);
-                    p.rect_stroke(r, CornerRadius::ZERO, Stroke::new(2.0, pal.accent), StrokeKind::Inside);
-                    break;
+                    return Some(to_screen(&layout.items[idx].r));
                 }
                 target = t.parent(s).filter(|&x| x != loc && t.is_ancestor(loc, x));
             }
+            None
+        });
+        let on_sel = |r: &Rect| sel_r.is_some_and(|s| (s.min - r.min).length() + (s.max - r.max).length() < 1.0);
+        // mounted file systems: a dark edge under the selection outline, dashes and a tag over it;
+        // on a selected disk the frame moves inward so the outline stays whole
+        let mounts = mounts_in_view(t, &layout, loc, rect, &to_screen);
+        for (r, _, _) in &mounts {
+            p.rect_stroke(*r, CornerRadius::ZERO, Stroke::new(if on_sel(r) { 5.0 } else { 3.0 }, Color32::from_black_alpha(150)), StrokeKind::Inside);
         }
-        self.mount_marks(ui, &p, &mounts, &labels);
+        if let Some(r) = sel_r {
+            p.rect_stroke(r, CornerRadius::ZERO, Stroke::new(2.0, pal.accent), StrokeKind::Inside);
+        }
+        self.mount_marks(ui, &p, &mounts, &labels, &on_sel);
         // external hover (from tree/insights)
         if let Some((hv, hn)) = self.hover_node {
             if hv == vi && !resp.hovered() && hn != loc {
@@ -1115,7 +1131,7 @@ impl StrataApp {
         // the menu stays open while the pointer is on it, off the treemap
         if let Some((mv, mg, node)) = self.tm.menu_node {
             if mv == vi && mg == self.vols[vi].gen {
-                resp.context_menu(|ui| self.node_menu(ui, t, node));
+                resp.context_menu(|ui| self.node_menu(ui, vi, t, node));
             }
         }
     }
@@ -1166,12 +1182,13 @@ impl StrataApp {
     }
 
     /// Dashes and distro tags over the mount frames (see `mounts_in_view`),
-    /// drawn after the selection outline so a selected disk shows both.
-    fn mount_marks(&self, ui: &Ui, p: &egui::Painter, mounts: &[(Rect, bool, String)], labels: &[Rect]) {
+    /// drawn after the selection outline; on the selected rect (`on_sel`)
+    /// the dashes sit inside the outline, so both stay whole.
+    fn mount_marks(&self, ui: &Ui, p: &egui::Painter, mounts: &[(Rect, bool, String)], labels: &[Rect], on_sel: &dyn Fn(&Rect) -> bool) {
         let pal = self.pal;
         let col = mount_color(&pal);
         for (r, inside, distro) in mounts {
-            let q = r.shrink(1.5);
+            let q = r.shrink(if on_sel(r) { 3.5 } else { 1.5 });
             p.extend(egui::Shape::dashed_line(&[q.left_top(), q.right_top(), q.right_bottom(), q.left_bottom(), q.left_top()], Stroke::new(2.0, col), 8.0, 5.0));
             // the tag: top right, or bottom right when a folder label is there
             let text = if *inside { format!("Inside WSL · {distro}") } else { format!("WSL · {distro}") };
@@ -1358,22 +1375,31 @@ pub(crate) fn mount_color(pal: &crate::theme::Pal) -> Color32 {
 
 /// Folders to open for "Expand all within" `n`: `n` and the folders below
 /// it, breadth-first so the nearest levels come first, skipping free space,
-/// virtual and deleted nodes. Stops before `max_dirs` folders or about
-/// `max_rows` rows (true when it stopped early); `n` itself is always in.
-pub(crate) fn expand_within(t: &Tree, n: u32, max_dirs: usize, max_rows: usize) -> (Vec<u32>, bool) {
+/// virtual and deleted nodes; `n` itself always opens. A folder whose items
+/// would take the list past about `max_rows` rows stays closed (counted in
+/// the second value) and the rest go on; at `max_dirs` folders it stops
+/// (the third value).
+pub(crate) fn expand_within(t: &Tree, n: u32, max_dirs: usize, max_rows: usize) -> (Vec<u32>, usize, bool) {
     let mut out = Vec::new();
+    let mut skipped = 0;
     let mut rows = 0usize;
     let mut queue = std::collections::VecDeque::from([n]);
     while let Some(d) = queue.pop_front() {
         let kids = t.children(d);
-        if !out.is_empty() && (out.len() >= max_dirs || rows + kids.len() > max_rows) {
-            return (out, true);
+        if !out.is_empty() {
+            if out.len() >= max_dirs {
+                return (out, skipped, true);
+            }
+            if rows + kids.len() > max_rows {
+                skipped += 1;
+                continue;
+            }
         }
         out.push(d);
         rows += kids.len();
         queue.extend(kids.iter().copied().filter(|&c| t.node(c).child_count > 0 && t.node(c).flags & (flags::VIRTUAL | flags::FREE | flags::DELETED) == 0));
     }
-    (out, false)
+    (out, skipped, false)
 }
 
 /// The row showing `n` with the folders in `expanded` open: `n`, or its
@@ -1382,6 +1408,26 @@ pub(crate) fn shown_row(t: &Tree, expanded: &rustc_hash::FxHashSet<u32>, n: u32)
     let mut chain: Vec<u32> = t.ancestors(n).collect();
     chain.reverse();
     chain.into_iter().find(|a| !expanded.contains(a)).unwrap_or(n)
+}
+
+/// After a collapse, as in Explorer: a selection now hidden moves to the
+/// row that hides it, and extra picks now hidden are dropped. Returns the
+/// new selection when it moved.
+pub(crate) fn unhide_selection(t: &Tree, v: &mut View) -> Option<u32> {
+    let View { expanded, selected, multi, anchor, .. } = v;
+    let shown = |x: u32| (x as usize) < t.nodes.len() && shown_row(t, expanded, x) == x;
+    multi.retain(|&x| shown(x));
+    let Some(s) = selected.filter(|&s| (s as usize) < t.nodes.len() && !shown(s)) else {
+        if anchor.is_some_and(|a| !shown(a)) {
+            *anchor = *selected;
+        }
+        return None;
+    };
+    let row = shown_row(t, expanded, s);
+    *selected = Some(row);
+    *anchor = Some(row);
+    multi.clear();
+    Some(row)
 }
 
 type BadgeColor = fn(&crate::theme::Pal) -> Color32;
@@ -1458,16 +1504,34 @@ mod tests {
     fn expand_within_goes_level_by_level_and_stops_at_the_caps() {
         let t = tree();
         let id = |p: &str| t.resolve(p).unwrap();
-        let (all, capped) = expand_within(&t, t.root, 100, 100);
         // nearest levels first; files and virtual nodes are not folders to open
-        assert_eq!(all, vec![t.root, id("a"), id("b"), id("a\\a1"), id("b\\b1"), id("a\\a1\\a1x")]);
-        assert!(!capped);
-        assert_eq!(expand_within(&t, t.root, 3, 100), (vec![t.root, id("a"), id("b")], true));
-        // root (4 children) + a (2) fit in 6 rows, b would not
-        assert_eq!(expand_within(&t, t.root, 100, 6), (vec![t.root, id("a")], true));
+        let all = vec![t.root, id("a"), id("b"), id("a\\a1"), id("b\\b1"), id("a\\a1\\a1x")];
+        assert_eq!(expand_within(&t, t.root, 100, 100), (all, 0, false));
+        assert_eq!(expand_within(&t, t.root, 3, 100), (vec![t.root, id("a"), id("b")], 0, true));
+        // root (4 rows) + a (2) would pass 5 rows: a stays closed, the smaller b still opens
+        assert_eq!(expand_within(&t, t.root, 100, 5), (vec![t.root, id("b")], 2, false));
         // the folder itself always opens
-        assert_eq!(expand_within(&t, id("a"), 100, 0), (vec![id("a")], true));
-        assert_eq!(expand_within(&t, id("b"), 100, 100), (vec![id("b"), id("b\\b1")], false));
+        assert_eq!(expand_within(&t, id("a"), 100, 0), (vec![id("a")], 1, false));
+        assert_eq!(expand_within(&t, id("b"), 100, 100), (vec![id("b"), id("b\\b1")], 0, false));
+    }
+
+    #[test]
+    fn a_collapse_moves_a_hidden_selection_onto_its_row() {
+        let t = tree();
+        let id = |p: &str| t.resolve(p).unwrap();
+        let set = |v: &[u32]| v.iter().copied().collect::<FxHashSet<u32>>();
+        let mut v = View { expanded: set(&[t.root]), selected: Some(id("a\\a1\\a1x")), anchor: Some(id("b")), multi: set(&[id("a\\a1\\a1x"), id("b")]), ..Default::default() };
+        assert_eq!(unhide_selection(&t, &mut v), Some(id("a")));
+        assert_eq!((v.selected, v.anchor), (Some(id("a")), Some(id("a"))));
+        assert!(v.multi.is_empty());
+        // a visible selection stays; hidden extra picks and a hidden anchor go
+        v.expanded.insert(id("a"));
+        v.selected = Some(id("b"));
+        v.anchor = Some(id("a\\a1\\a1x"));
+        v.multi = set(&[id("b"), id("a\\a1"), id("a\\a1\\a1x")]);
+        assert_eq!(unhide_selection(&t, &mut v), None);
+        assert_eq!((v.selected, v.anchor), (Some(id("b")), Some(id("b"))));
+        assert_eq!(v.multi, set(&[id("b"), id("a\\a1")]));
     }
 
     #[test]

@@ -9,11 +9,11 @@ One portable `strata.exe`, no installer. The Linux helper that scans WSL distros
 - MFT scan: when elevated, NTFS volumes are read raw, with several concurrent readers and a pool of record parsers. Without elevation, or on ReFS, exFAT and network shares, a parallel directory walker using `GetFileInformationByHandleEx` takes over.
 - WSL: each WSL 2 distro is scanned from inside by a static Linux helper streamed in through `wsl.exe`. The result is grafted into the Windows tree under the distro's `ext4.vhdx`, together with the virtual disk's trapped free space.
 - Treemap: squarified cushion treemap, rendered on worker threads. Color by file type or by age. A grafted WSL file system gets a dashed frame and a tag with its distro, also around the whole picture when zoomed inside it.
-- Tree table: sortable by size, name, file count and modification time. "Collapse all" in its header; a folder's right-click menu expands or collapses everything within it (expanding stops at the nearest 5,000 folders).
-- Insights: ranked, explained, hard-link-aware suggestions in 13 categories: dev artifacts, package caches, AI models, app caches, system, WSL, downloads, duplicates, cold data, growth, large files, virtual machines, games. Each suggestion states what the location is and how to clean it.
+- Tree table: sortable by size, name, file count and modification time. "Collapse all" in its header; a folder's right-click menu expands or collapses everything within it (nearest levels first, up to 5,000 folders and a list of 100,000 rows).
+- Insights: ranked, explained, hard-link-aware suggestions in 13 categories: dev artifacts, package caches, AI models, app caches, system, WSL, downloads, duplicates, cold data, growth, large files, virtual machines, games. Each suggestion states what the location is and how to clean it. Where a tool offers more than one way (prune the pnpm store or uv cache, or delete it whole), the chip under the item picks how; sizes, totals and the cleanup plan follow it.
 - Duplicates: size groups, then a hash of three 64 KiB samples, then a full BLAKE3 hash within a read budget. Matching works across the WSL boundary, so model weights downloaded both on Windows and inside Linux are found.
 - History: scan snapshots are kept under `%LOCALAPPDATA%\Strata\history` (40 by default) and compared to show what grew.
-- Cleanup: a confirmed plan moves items to the Recycle Bin or deletes them permanently, deletes inside WSL through the helper, runs the cleaning commands some locations require (one terminal per shell), and optionally compacts the affected WSL disks with `diskpart` afterwards.
+- Cleanup: a confirmed plan moves items to the Recycle Bin or deletes them permanently, deletes inside WSL through the helper, runs the cleaning commands some locations require (one terminal per shell), and optionally compacts the affected WSL disks with `diskpart` afterwards. The dialog ticks entries all at once or per insight, shows progress while it runs and can be stopped part-way; every run is kept in a cleanup history (`%LOCALAPPDATA%\Strata\cleanups.jsonl`, the last 300) with what went where and how long it took, and can be exported as a diagnostics file.
 
 ## Search
 
@@ -41,7 +41,7 @@ Space-separated terms; all must match.
 | Ctrl+F | search; Enter jumps to the first match |
 | ↑ ↓ PgUp PgDn Home End | move in the tree or search results |
 | → ← | expand / collapse, go to parent |
-| Numpad * | expand all folders within the selected one |
+| \* | expand all folders within the selected one |
 | Enter, double-click (tree) | zoom the treemap into the folder |
 | Backspace | zoom out one level |
 | Alt+← Alt+→, mouse back/forward | back / forward |

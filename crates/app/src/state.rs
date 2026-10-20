@@ -397,11 +397,25 @@ pub struct CleanPlan {
     /// Nodes other insight items stand for; folders cleaned by age or contents
     /// go around them unless they are ticked themselves.
     pub keep: FxHashMap<usize, Arc<FxHashSet<u32>>>,
+    /// Progress of the run, and its Cancel switch.
+    pub progress: Option<Arc<crate::cleanup::CleanProgress>>,
 }
 
 impl CleanPlan {
     pub fn new(title: String, kind: PlanKind, entries: Vec<CleanEntry>, permanent: bool) -> Self {
-        CleanPlan { title, kind, entries, permanent, running: false, done: None, compact: Vec::new(), typed: String::new(), snap: FxHashMap::default(), keep: FxHashMap::default() }
+        CleanPlan {
+            title,
+            kind,
+            entries,
+            permanent,
+            running: false,
+            done: None,
+            compact: Vec::new(),
+            typed: String::new(),
+            snap: FxHashMap::default(),
+            keep: FxHashMap::default(),
+            progress: None,
+        }
     }
 }
 
@@ -415,7 +429,7 @@ pub struct Removed {
 }
 
 /// Where the bytes of a removed node went.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub enum Dest {
     /// Space is free on the Windows volume now.
     Freed,
@@ -442,6 +456,18 @@ pub struct CleanReport {
     pub commands: usize,
     /// Distros whose disks are being compacted.
     pub compacting: Vec<String>,
+    /// Stopped by the user before everything was done.
+    pub cancelled: bool,
+    /// Labels of the ticked entries a stop left untouched or half done.
+    pub skipped: Vec<String>,
+    /// Files and folders to delete, how many were dealt with and how many removed.
+    pub items: usize,
+    pub items_done: usize,
+    pub items_removed: usize,
+    /// How long the run took.
+    pub ms: u64,
+    /// The full record for the cleanup history.
+    pub run: crate::cleanlog::Run,
 }
 
 impl CleanReport {
