@@ -28,6 +28,8 @@ pub struct Run {
     /// Windows files deleted outright instead of recycled.
     pub permanent: bool,
     pub cancelled: bool,
+    /// Stopped because Strata was closed while it ran.
+    pub closed: bool,
     pub elevated: bool,
     /// Simulated on the demo data (kept in memory only).
     pub demo: bool,
@@ -207,27 +209,44 @@ pub fn path() -> PathBuf {
     crate::platform::data_dir().join("cleanups.jsonl")
 }
 
+/// The lines of a history file: none when there is no file yet, an error
+/// when it is there but cannot be read (it is then left alone). A damaged
+/// byte costs its line, not the file.
+fn read_lines(p: &Path) -> std::io::Result<Vec<String>> {
+    match std::fs::read(p) {
+        Ok(b) => Ok(String::from_utf8_lossy(&b).lines().filter(|l| !l.trim().is_empty()).map(String::from).collect()),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(Vec::new()),
+        Err(e) => Err(e),
+    }
+}
+
 /// The runs in a history file, oldest first; unreadable lines are skipped.
-pub fn load(p: &Path) -> Vec<Run> {
-    std::fs::read_to_string(p).map(|s| s.lines().filter_map(|l| serde_json::from_str(l).ok()).collect()).unwrap_or_default()
+pub fn load(p: &Path) -> std::io::Result<Vec<Run>> {
+    Ok(read_lines(p)?.iter().filter_map(|l| serde_json::from_str(l).ok()).collect())
 }
 
 /// Adds a run to the history file, dropping the oldest beyond what is kept.
+/// A file that is there but cannot be read is not written over.
 pub fn append(p: &Path, run: &Run) -> std::io::Result<()> {
     // one writer at a time, so two runs saved together both stay
     static WRITING: parking_lot::Mutex<()> = parking_lot::Mutex::new(());
+    static SEQ: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
     let _w = WRITING.lock();
     let line = serde_json::to_string(run).map_err(std::io::Error::other)?;
-    let mut lines: Vec<String> = std::fs::read_to_string(p).map(|s| s.lines().filter(|l| !l.trim().is_empty()).map(String::from).collect()).unwrap_or_default();
+    let mut lines = read_lines(p)?;
     lines.push(line);
     trim(&mut lines, KEEP_RUNS, KEEP_BYTES);
     if let Some(d) = p.parent() {
         std::fs::create_dir_all(d)?;
     }
-    // a whole new file, so a crash never leaves half a history
-    let tmp = p.with_extension("jsonl.tmp");
-    std::fs::write(&tmp, lines.join("\n") + "\n")?;
-    std::fs::rename(&tmp, p)
+    // a whole new file, so a crash never leaves half a history; named per
+    // process and write, so two Strata windows never share one
+    let tmp = p.with_extension(format!("jsonl.{}-{}.tmp", std::process::id(), SEQ.fetch_add(1, std::sync::atomic::Ordering::Relaxed)));
+    let r = std::fs::write(&tmp, lines.join("\n") + "\n").and_then(|_| std::fs::rename(&tmp, p));
+    if r.is_err() {
+        let _ = std::fs::remove_file(&tmp);
+    }
+    r
 }
 
 /// Drops the oldest lines until at most `runs` remain within `bytes`; the newest always stays.
@@ -252,6 +271,10 @@ pub struct History {
     pub expanded: FxHashSet<(i64, u64)>,
     /// Demo mode: runs stay in memory, the file is never read or written.
     pub demo: bool,
+    /// Why the history file could not be read or written, if it could not.
+    pub error: std::sync::Arc<parking_lot::Mutex<Option<String>>>,
+    /// Runs being written to the file.
+    writing: std::sync::Arc<std::sync::atomic::AtomicUsize>,
 }
 
 impl History {
@@ -260,8 +283,14 @@ impl History {
     }
 
     pub fn runs(&mut self) -> &[Run] {
-        let demo = self.demo;
-        self.runs.get_or_insert_with(|| if demo { Vec::new() } else { load(&path()) })
+        if self.runs.is_none() {
+            let runs = if self.demo { Ok(Vec::new()) } else { load(&path()) };
+            self.runs = Some(runs.unwrap_or_else(|e| {
+                *self.error.lock() = Some(format!("The history file could not be read ({e}); it is left as it is."));
+                Vec::new()
+            }));
+        }
+        self.runs.as_deref().unwrap_or_default()
     }
 
     /// The runs and the set of runs opened up, for the dialog.
@@ -282,15 +311,28 @@ impl History {
         let demo = self.demo || run.demo;
         self.runs();
         if !demo {
-            let r = run.clone();
+            let (r, error, writing) = (run.clone(), self.error.clone(), self.writing.clone());
+            writing.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
             std::thread::spawn(move || {
-                let _ = append(&path(), &r);
+                if let Err(e) = append(&path(), &r) {
+                    *error.lock() = Some(format!("The last cleanup could not be added to the history file ({e}); the file was left as it is."));
+                }
+                writing.fetch_sub(1, std::sync::atomic::Ordering::SeqCst);
             });
         }
         if let Some(v) = self.runs.as_mut() {
             v.push(run);
             let extra = v.len().saturating_sub(KEEP_RUNS);
             v.drain(..extra);
+        }
+    }
+}
+
+impl History {
+    /// Waits until the runs being written are in the file, at most until `until`.
+    pub fn flush(&self, until: std::time::Instant) {
+        while self.writing.load(std::sync::atomic::Ordering::SeqCst) > 0 && std::time::Instant::now() < until {
+            std::thread::sleep(std::time::Duration::from_millis(10));
         }
     }
 }
@@ -382,6 +424,7 @@ impl crate::app::StrataApp {
             "demo": self.demo,
             "data_dir": crate::platform::data_dir(),
             "history_file": path(),
+            "history_error": *self.cleanlog.error.lock(),
             "settings": &self.settings,
             "wsl_distros": &self.distros,
             "volumes": volumes,
@@ -507,8 +550,15 @@ pub fn os_info() -> serde_json::Value {
 /// new file in the data folder; returns its path.
 pub fn export(runs: &[Run], mut info: serde_json::Value) -> Result<PathBuf, String> {
     info["runs"] = serde_json::to_value(runs).map_err(|e| e.to_string())?;
-    let p = crate::platform::data_dir().join(format!("strata-diagnostics-{}.json", when(fmt::now_secs(), utc_offset()).replace([' ', ':'], "-")));
-    std::fs::create_dir_all(p.parent().unwrap_or(Path::new("."))).map_err(|e| e.to_string())?;
+    let dir = crate::platform::data_dir();
+    std::fs::create_dir_all(&dir).map_err(|e| e.to_string())?;
+    // to the second, and numbered if that is taken: an export never replaces another
+    let secs = fmt::now_secs() + utc_offset() * 60;
+    let stamp = format!("{}-{:02}{:02}{:02}", fmt::date((secs / 60).max(0) as u32), secs / 3600 % 24, secs / 60 % 60, secs % 60);
+    let p = (1..)
+        .map(|n| dir.join(if n == 1 { format!("strata-diagnostics-{stamp}.json") } else { format!("strata-diagnostics-{stamp}-{n}.json") }))
+        .find(|p| !p.exists())
+        .unwrap_or_default();
     std::fs::write(&p, serde_json::to_string_pretty(&info).map_err(|e| e.to_string())?).map_err(|e| e.to_string())?;
     Ok(p)
 }
@@ -543,7 +593,7 @@ mod tests {
         let b = run(1_760_000_100, 5, 0);
         append(&p, &a).unwrap();
         append(&p, &b).unwrap();
-        let back = load(&p);
+        let back = load(&p).unwrap();
         // what is not stored comes back as default
         a.volumes[0].vol = 0;
         a.volumes[0].live = false;
@@ -551,7 +601,35 @@ mod tests {
         assert_eq!(back[0].entries[0].errors[0].code, Some(5));
         // a damaged line costs that line only
         std::fs::write(&p, std::fs::read_to_string(&p).unwrap().replacen('{', "{oops", 1)).unwrap();
-        assert_eq!(load(&p).len(), 1);
+        assert_eq!(load(&p).unwrap().len(), 1);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn a_damaged_file_is_never_wiped() {
+        let dir = std::env::temp_dir().join(format!("strata-cleanlog-bad-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let p = dir.join("cleanups.jsonl");
+        append(&p, &run(1, 10, 0)).unwrap();
+        append(&p, &run(2, 20, 0)).unwrap();
+        // a damaged byte (not UTF-8) in the first run: that line is lost, not the file
+        let mut b = std::fs::read(&p).unwrap();
+        b[0] = 0xFF;
+        std::fs::write(&p, &b).unwrap();
+        append(&p, &run(3, 30, 0)).unwrap();
+        let back = load(&p).unwrap();
+        assert_eq!(back.iter().map(|r| r.started).collect::<Vec<_>>(), vec![2, 3]);
+        // a "file" that cannot be read is left as it is, and nothing is written
+        let blocked = dir.join("blocked.jsonl");
+        std::fs::create_dir_all(&blocked).unwrap();
+        assert!(load(&blocked).is_err() && append(&blocked, &run(4, 40, 0)).is_err());
+        assert!(blocked.is_dir());
+        // no history yet: empty, and the first run starts it
+        let fresh = dir.join("fresh.jsonl");
+        assert!(load(&fresh).unwrap().is_empty());
+        append(&fresh, &run(5, 50, 0)).unwrap();
+        assert_eq!(load(&fresh).unwrap().len(), 1);
+        assert!(std::fs::read_dir(&dir).unwrap().flatten().all(|e| !e.file_name().to_string_lossy().ends_with(".tmp")));
         let _ = std::fs::remove_dir_all(&dir);
     }
 

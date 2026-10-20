@@ -2564,5 +2564,19 @@ impl eframe::App for StrataApp {
 
     fn on_exit(&mut self, _gl: Option<&eframe::glow::Context>) {
         self.settings.save();
+        // a cleanup still running is stopped, and recorded if it ends in time;
+        // runs still being written get the same two seconds
+        let until = Instant::now() + std::time::Duration::from_secs(2);
+        if let Some(p) = self.plan.as_ref().filter(|p| p.running).and_then(|p| p.progress.clone()) {
+            p.cancel.store(true, Ordering::Relaxed);
+            while let Ok(m) = self.rx.recv_deadline(until) {
+                if let Msg::Cleaned(mut rep) = m {
+                    rep.run.closed = true;
+                    self.cleanlog.add(rep.run);
+                    break;
+                }
+            }
+        }
+        self.cleanlog.flush(until);
     }
 }

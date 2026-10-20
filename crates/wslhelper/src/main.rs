@@ -5,9 +5,10 @@
 //!                 progress lines ("P files dirs bytes") to stderr
 //!   info          print environment info as JSON
 //!   hash          read "p|f<TAB>path\0" requests from stdin, answer "path\thex\n"
-//!   rm            read NUL-separated absolute paths, delete them, answer JSON lines
+//!   rm-stream     say hello (one JSON line), then read NUL-terminated absolute
+//!                 paths as they come, delete each, answer one JSON line each
 
-use std::ffi::CString;
+use std::ffi::{CStr, CString};
 use std::io::{self, BufRead, Write};
 use std::path::Path;
 use std::sync::atomic::Ordering;
@@ -32,7 +33,9 @@ fn main() {
             0
         }
         "hash" => hash(),
-        "rm" => rm(),
+        // named apart from the old "rm" (which read all input before answering):
+        // an app and a helper that disagree fail at once instead of waiting
+        "rm-stream" => rm(),
         "version" => {
             println!("{}", env!("CARGO_PKG_VERSION"));
             0
@@ -215,9 +218,17 @@ fn rm() -> i32 {
     0
 }
 
+/// The first line of `rm-stream`: the app hands over no path before it.
+fn rm_hello() -> serde_json::Value {
+    serde_json::json!({"hello": "rm-stream", "version": env!("CARGO_PKG_VERSION")})
+}
+
 /// Deletes the paths as they come in (the app hands over a few at a time and
-/// stops handing them over when the user cancels), one answer line each.
+/// stops handing them over when the user cancels), one answer line each,
+/// for every request. Only a complete request (ending in NUL) is acted on:
+/// one cut short could name a folder above the one meant.
 fn rm_from(input: &mut impl BufRead, out: &mut impl Write, root_dev: u64) {
+    let _ = writeln!(out, "{}", rm_hello());
     let mut raw = Vec::new();
     loop {
         // every answer is out before waiting for the next path
@@ -226,13 +237,16 @@ fn rm_from(input: &mut impl BufRead, out: &mut impl Write, root_dev: u64) {
         if input.read_until(0, &mut raw).unwrap_or(0) == 0 {
             break;
         }
-        if raw.last() == Some(&0) {
+        let complete = raw.last() == Some(&0);
+        if complete {
             raw.pop();
         }
-        if raw.is_empty() {
+        let entry = String::from_utf8_lossy(&raw).into_owned();
+        if !complete || raw.is_empty() {
+            let why = if complete { "refused: empty request" } else { "refused: incomplete request" };
+            let _ = writeln!(out, "{}", serde_json::json!({"path": entry, "error": why}));
             continue;
         }
-        let entry = String::from_utf8_lossy(&raw).into_owned();
         let Some((unchanged_since, path)) = parse_entry(&entry) else {
             let _ = writeln!(out, "{}", serde_json::json!({"path": entry, "error": "refused: malformed request"}));
             continue;
@@ -295,25 +309,26 @@ fn parse_entry(entry: &str) -> Option<(Option<i64>, String)> {
 
 /// Whether anything at or below `path` (on this disk) was modified after
 /// `t`. Err when that cannot be told for sure: more entries than `budget`,
-/// or a folder that cannot be listed.
+/// or a folder that cannot be listed. Walked with a stack, not recursion.
 fn changed_after(path: &Path, dev: u64, t: i64, budget: &mut usize) -> Result<bool, &'static str> {
     use std::os::unix::fs::MetadataExt;
-    let Ok(m) = std::fs::symlink_metadata(path) else { return Ok(false) };
-    if m.dev() != dev {
-        return Ok(false);
-    }
-    if m.mtime() > t {
-        return Ok(true);
-    }
-    if *budget == 0 {
-        return Err("too many files to check their age again");
-    }
-    *budget -= 1;
-    if m.is_dir() {
-        let unreadable = "a folder inside cannot be read to check its age again";
-        for e in std::fs::read_dir(path).map_err(|_| unreadable)? {
-            if changed_after(&e.map_err(|_| unreadable)?.path(), dev, t, budget)? {
-                return Ok(true);
+    let unreadable = "a folder inside cannot be read to check its age again";
+    let mut stack = vec![path.to_path_buf()];
+    while let Some(p) = stack.pop() {
+        let Ok(m) = std::fs::symlink_metadata(&p) else { continue };
+        if m.dev() != dev {
+            continue;
+        }
+        if m.mtime() > t {
+            return Ok(true);
+        }
+        if *budget == 0 {
+            return Err("too many files to check their age again");
+        }
+        *budget -= 1;
+        if m.is_dir() {
+            for e in std::fs::read_dir(&p).map_err(|_| unreadable)? {
+                stack.push(e.map_err(|_| unreadable)?.path());
             }
         }
     }
@@ -321,30 +336,174 @@ fn changed_after(path: &Path, dev: u64, t: i64, budget: &mut usize) -> Result<bo
 }
 
 /// Removes `path` and everything below it on this disk; names are passed as
-/// raw bytes, so names that are not valid UTF-8 are removed too.
+/// raw bytes, so names that are not valid UTF-8 are removed too. Folders are
+/// opened relative to their parent without following links (a folder swapped
+/// for a link while it is emptied is refused, never followed) and walked with
+/// a stack of open folders, not recursion, however deep the tree.
 fn remove_tree(path: &Path, dev: u64, freed: &mut u64) -> io::Result<()> {
+    use std::os::unix::ffi::OsStrExt;
     use std::os::unix::fs::MetadataExt;
     let m = std::fs::symlink_metadata(path)?;
     if m.dev() != dev {
         return Ok(()); // never cross into other filesystems
     }
-    if m.is_dir() {
-        let mut first_err = None;
-        for e in std::fs::read_dir(path)? {
-            let e = e?;
-            if let Err(err) = remove_tree(&e.path(), dev, freed) {
-                first_err.get_or_insert(err);
-            }
-        }
-        std::fs::remove_dir(path)?;
-        if let Some(e) = first_err {
-            return Err(e);
-        }
-    } else {
+    if !m.is_dir() {
         std::fs::remove_file(path)?;
         if m.nlink() <= 1 {
             *freed += m.blocks() * 512;
         }
+        return Ok(());
+    }
+    let (Some(parent), Some(name)) = (path.parent(), path.file_name()) else { return Err(io::ErrorKind::InvalidInput.into()) };
+    let cstr = |b: &[u8]| CString::new(b).map_err(|_| io::Error::from(io::ErrorKind::InvalidInput));
+    let top = Fd::open(&cstr(parent.as_os_str().as_bytes())?)?;
+    let name = cstr(name.as_bytes())?;
+    let dir = match Dir::open_at(top.0, &name)? {
+        // the very folder that was looked at
+        (d, st) if st.st_ino == m.ino() && st.st_dev == m.dev() => d,
+        _ => return Err(io::Error::other("the folder changed while it was being deleted")),
+    };
+    struct Frame {
+        dir: Dir,
+        names: Vec<CString>,
+        next: usize,
+        name: CString,
+    }
+    let mut first_err: Option<io::Error> = None;
+    let mut keep = |e: io::Error| {
+        if e.kind() != io::ErrorKind::NotFound && first_err.is_none() {
+            first_err = Some(e);
+        }
+    };
+    let names = dir.names();
+    let mut stack = vec![Frame { dir, names, next: 0, name }];
+    while let Some(i) = stack.len().checked_sub(1) {
+        if stack[i].next == stack[i].names.len() {
+            // emptied: closed, then removed from its parent
+            let f = stack.pop().unwrap();
+            let at = stack.last().map_or(top.0, |p| p.dir.fd());
+            drop(f.dir);
+            if let Err(e) = unlink_at(at, &f.name, true) {
+                keep(e);
+            }
+            continue;
+        }
+        let name = stack[i].names[stack[i].next].clone();
+        stack[i].next += 1;
+        let at = stack[i].dir.fd();
+        let st = match stat_at(at, &name) {
+            Ok(st) => st,
+            Err(e) => {
+                keep(e);
+                continue;
+            }
+        };
+        if st.st_dev != dev {
+            continue;
+        }
+        if st.st_mode & libc::S_IFMT == libc::S_IFDIR {
+            match Dir::open_at(at, &name) {
+                Ok((d, s2)) if s2.st_ino == st.st_ino && s2.st_dev == st.st_dev => {
+                    let names = d.names();
+                    stack.push(Frame { dir: d, names, next: 0, name });
+                }
+                Ok(_) => keep(io::Error::other("a folder changed while it was being deleted")),
+                Err(e) => keep(e),
+            }
+        } else {
+            match unlink_at(at, &name, false) {
+                Ok(()) if st.st_nlink <= 1 => *freed += st.st_blocks as u64 * 512,
+                Ok(()) => {}
+                Err(e) => keep(e),
+            }
+        }
+    }
+    match first_err {
+        Some(e) => Err(e),
+        None => Ok(()),
+    }
+}
+
+/// An open file descriptor, closed on drop.
+struct Fd(i32);
+
+impl Fd {
+    /// Opens a folder by path (its own name may be a link: it is a parent).
+    fn open(p: &CStr) -> io::Result<Fd> {
+        let fd = unsafe { libc::open(p.as_ptr(), libc::O_RDONLY | libc::O_DIRECTORY | libc::O_CLOEXEC) };
+        if fd < 0 {
+            return Err(io::Error::last_os_error());
+        }
+        Ok(Fd(fd))
+    }
+}
+
+impl Drop for Fd {
+    fn drop(&mut self) {
+        unsafe { libc::close(self.0) };
+    }
+}
+
+/// An open folder being read, closed on drop.
+struct Dir(*mut libc::DIR);
+
+impl Dir {
+    /// Opens the folder `name` inside the folder `at`, never through a link.
+    fn open_at(at: i32, name: &CStr) -> io::Result<(Dir, libc::stat)> {
+        let fd = unsafe { libc::openat(at, name.as_ptr(), libc::O_RDONLY | libc::O_DIRECTORY | libc::O_NOFOLLOW | libc::O_CLOEXEC) };
+        if fd < 0 {
+            return Err(io::Error::last_os_error());
+        }
+        let mut st: libc::stat = unsafe { std::mem::zeroed() };
+        if unsafe { libc::fstat(fd, &mut st) } != 0 {
+            let e = io::Error::last_os_error();
+            unsafe { libc::close(fd) };
+            return Err(e);
+        }
+        let d = unsafe { libc::fdopendir(fd) };
+        if d.is_null() {
+            let e = io::Error::last_os_error();
+            unsafe { libc::close(fd) };
+            return Err(e);
+        }
+        Ok((Dir(d), st))
+    }
+    fn fd(&self) -> i32 {
+        unsafe { libc::dirfd(self.0) }
+    }
+    /// The names in the folder, read before anything in it is deleted.
+    fn names(&self) -> Vec<CString> {
+        let mut out = Vec::new();
+        loop {
+            let e = unsafe { libc::readdir(self.0) };
+            if e.is_null() {
+                return out;
+            }
+            let n = unsafe { CStr::from_ptr((*e).d_name.as_ptr()) };
+            if n.to_bytes() != b"." && n.to_bytes() != b".." {
+                out.push(n.to_owned());
+            }
+        }
+    }
+}
+
+impl Drop for Dir {
+    fn drop(&mut self) {
+        unsafe { libc::closedir(self.0) };
+    }
+}
+
+fn stat_at(at: i32, name: &CStr) -> io::Result<libc::stat> {
+    let mut st: libc::stat = unsafe { std::mem::zeroed() };
+    if unsafe { libc::fstatat(at, name.as_ptr(), &mut st, libc::AT_SYMLINK_NOFOLLOW) } != 0 {
+        return Err(io::Error::last_os_error());
+    }
+    Ok(st)
+}
+
+fn unlink_at(at: i32, name: &CStr, dir: bool) -> io::Result<()> {
+    if unsafe { libc::unlinkat(at, name.as_ptr(), if dir { libc::AT_REMOVEDIR } else { 0 }) } != 0 {
+        return Err(io::Error::last_os_error());
     }
     Ok(())
 }
@@ -363,24 +522,55 @@ mod tests {
     }
 
     #[test]
-    fn rm_answers_each_path_as_it_comes() {
+    fn rm_answers_each_request_and_acts_only_on_complete_ones() {
         let base = std::env::temp_dir().join(format!("strata-helper-rm-{}", std::process::id()));
         std::fs::create_dir_all(base.join("dir/sub")).unwrap();
         std::fs::write(base.join("dir/sub/a.bin"), vec![1u8; 8192]).unwrap();
         std::fs::write(base.join("b.bin"), vec![2u8; 4096]).unwrap();
         let dev = std::fs::symlink_metadata(&base).unwrap().dev();
         let p = |n: &str| base.join(n).to_string_lossy().into_owned();
-        // the last path comes without a trailing NUL (input closed after it)
+        // the last request is cut short (no NUL): it names b.bin but must not delete it
         let input = format!("{}\0relative\0\0{}", p("dir"), p("b.bin"));
         let mut out = Vec::new();
         rm_from(&mut io::Cursor::new(input.into_bytes()), &mut out, dev);
         let lines: Vec<serde_json::Value> = String::from_utf8(out).unwrap().lines().map(|l| serde_json::from_str(l).unwrap()).collect();
-        assert_eq!(lines.len(), 3);
-        assert_eq!(lines[0]["path"], p("dir"));
-        assert!(lines[0]["freed"].as_u64().unwrap() >= 8192);
-        assert!(lines[1]["error"].as_str().unwrap().starts_with("refused"));
-        assert_eq!(lines[2]["path"], p("b.bin"));
-        assert!(!base.join("dir").exists() && !base.join("b.bin").exists());
+        assert_eq!(lines.len(), 5, "{lines:?}");
+        assert_eq!(lines[0], rm_hello());
+        assert_eq!(lines[1]["path"], p("dir"));
+        assert!(lines[1]["freed"].as_u64().unwrap() >= 8192);
+        assert!(lines[2]["error"].as_str().unwrap().starts_with("refused"));
+        // an empty request is answered too, so the app's count of answers stays right
+        assert_eq!((lines[3]["path"].as_str(), lines[3]["error"].as_str()), (Some(""), Some("refused: empty request")));
+        assert_eq!((lines[4]["path"].as_str().unwrap(), lines[4]["error"].as_str()), (p("b.bin").as_str(), Some("refused: incomplete request")));
+        assert!(!base.join("dir").exists() && base.join("b.bin").exists());
+        let _ = std::fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn rm_removes_links_never_what_they_point_to() {
+        let base = std::env::temp_dir().join(format!("strata-helper-links-{}", std::process::id()));
+        let (t, outside) = (base.join("t"), base.join("outside"));
+        // deep enough to show it is not one path per level, shallow enough for the open-folder limit
+        let mut deep = t.join("deep");
+        for _ in 0..400 {
+            deep.push("a");
+        }
+        std::fs::create_dir_all(&deep).unwrap();
+        std::fs::write(deep.join("f.bin"), vec![1u8; 4096]).unwrap();
+        std::fs::create_dir_all(&outside).unwrap();
+        std::fs::write(outside.join("precious.txt"), b"keep").unwrap();
+        std::os::unix::fs::symlink(&outside, t.join("link")).unwrap();
+        std::os::unix::fs::symlink(outside.join("precious.txt"), t.join("file-link")).unwrap();
+        let dev = std::fs::symlink_metadata(&base).unwrap().dev();
+        let mut freed = 0;
+        remove_tree(&t, dev, &mut freed).unwrap();
+        assert!(!t.exists());
+        assert!(outside.join("precious.txt").exists());
+        assert!(freed >= 4096);
+        // a link given as the path itself goes as a link
+        std::os::unix::fs::symlink(&outside, base.join("top-link")).unwrap();
+        remove_tree(&base.join("top-link"), dev, &mut freed).unwrap();
+        assert!(outside.join("precious.txt").exists() && std::fs::symlink_metadata(base.join("top-link")).is_err());
         let _ = std::fs::remove_dir_all(&base);
     }
 

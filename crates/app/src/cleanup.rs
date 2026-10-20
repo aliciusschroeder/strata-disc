@@ -1,7 +1,7 @@
 //! Executes a confirmed cleanup plan.
 
 use crate::cleanlog::{CmdRec, EntryRec, ErrRec, Run, Status};
-use crate::platform;
+use crate::platform::{self, Deleted};
 use crate::state::{CleanEntry, CleanReport, CompactOpt, Dest, Removed};
 use rustc_hash::{FxHashMap, FxHashSet};
 use std::sync::atomic::{AtomicBool, AtomicU64, AtomicU8, Ordering};
@@ -109,6 +109,9 @@ impl CleanProgress {
         self.bytes.fetch_add(bytes, Ordering::Relaxed);
     }
 }
+
+/// Files in one Recycle Bin batch: more go one folder at a time.
+const BATCH_FILES: u64 = 2_000;
 
 /// Everything a confirmed plan needs, taken from the app when it starts.
 pub struct Job {
@@ -409,6 +412,10 @@ pub fn execute(job: &Job) -> CleanReport {
         out.log[t.entry].targets += 1;
         out.log[t.entry].files += t.files;
     }
+    for &(ei, f) in &bins {
+        out.log[ei].targets += 1;
+        out.log[ei].files += job.snap[&job.entries[ei].vol].1.node(f).files as u64;
+    }
     // compaction only for disks something was deleted inside of
     let wsl_deleted: FxHashSet<&str> = job.entries.iter().filter(|e| e.on && e.mode != Clean::Command).filter_map(|e| e.linux.as_ref().map(|l| l.0.as_str())).collect();
     let disks: Vec<(String, String)> = job.compact.iter().filter(|c| c.on && wsl_deleted.contains(c.distro.as_str())).map(|c| (c.distro.clone(), c.vhdx.clone())).collect();
@@ -429,8 +436,6 @@ pub fn execute(job: &Job) -> CleanReport {
         let started = Instant::now();
         prog.set_current(&e.path);
         prog.begin(bytes);
-        out.log[b.0].targets += 1;
-        out.log[b.0].files += t.node(f).files as u64;
         // the bin may have grown since the scan (files just recycled)
         let size = if job.demo { None } else { platform::recycle_bin_size(&root) };
         let ok = if job.demo { Ok(()) } else { platform::empty_recycle_bin(&root) };
@@ -517,7 +522,7 @@ pub fn execute(job: &Job) -> CleanReport {
             Status::NotRun
         } else if pending[ei] > 0 {
             Status::Partial
-        } else if cmd_missed || (l.removed == 0 && l.error_count() > 0) {
+        } else if cmd_missed || (none_went && l.error_count() > 0) {
             Status::Failed
         } else if l.error_count() > 0 || l.gone > 0 {
             Status::Partial
@@ -581,26 +586,32 @@ pub fn execute(job: &Job) -> CleanReport {
 }
 
 /// Files and folders under `n` that are not on disk any more, listing at
-/// most `cap` folders (one listing per folder, not a look per file).
-fn gone_inside(t: &Tree, n: u32, cap: &mut usize, out: &mut Vec<u32>) {
-    if *cap == 0 {
-        return;
-    }
-    *cap -= 1;
-    let Ok(rd) = std::fs::read_dir(platform::exact_path(&t.path(n))) else { return };
-    let names: FxHashSet<std::ffi::OsString> = rd.flatten().map(|e| e.file_name()).collect();
-    for &c in t.children(n) {
-        let node = t.node(c);
-        if node.flags & (flags::DELETED | flags::VIRTUAL) != 0 {
-            continue;
+/// most `cap` folders (one listing per folder, not a look per file; no
+/// recursion, however deep the tree). Only what is surely gone counts: a
+/// name the scan could not keep exactly (stored with U+FFFD) is taken as
+/// still there.
+fn gone_inside(t: &Tree, n: u32, mut cap: usize, out: &mut Vec<u32>) {
+    let mut stack = vec![n];
+    while let Some(d) = stack.pop() {
+        if cap == 0 {
+            return;
         }
-        if !names.contains(std::ffi::OsStr::new(t.name(c))) {
-            // a name the scan could not keep exactly is looked up on its own
-            if !platform::exists_exact(&t.path(c)) {
+        cap -= 1;
+        let Ok(rd) = std::fs::read_dir(platform::exact_path(&t.path(d))) else { continue };
+        let names: FxHashSet<String> = rd.flatten().map(|e| e.file_name().to_string_lossy().into_owned()).collect();
+        for &c in t.children(d) {
+            let node = t.node(c);
+            if node.flags & (flags::DELETED | flags::VIRTUAL) != 0 {
+                continue;
+            }
+            let name = t.name(c);
+            if names.contains(name) {
+                if node.is_dir() && node.child_count > 0 {
+                    stack.push(c);
+                }
+            } else if !name.contains('\u{FFFD}') && !platform::exists_exact(&t.path(c)) {
                 out.push(c);
             }
-        } else if node.is_dir() && node.child_count > 0 {
-            gone_inside(t, c, cap, out);
         }
     }
 }
@@ -614,6 +625,11 @@ fn delete(job: &Job, targets: &[Target], done: &mut [bool], elevated: bool, out:
     let mut win_bin: Vec<usize> = Vec::new();
     for (i, t) in targets.iter().enumerate() {
         match &t.linux {
+            Some((_, lp)) if lp.is_empty() => {
+                out.err(Some(t.entry), &t.path, "its path inside WSL is not known; kept".into());
+                prog.tick(t.bytes);
+                done[i] = true;
+            }
             Some((d, _)) => by_distro.entry(d.clone()).or_default().push(i),
             None if t.admin && !elevated => {
                 out.err(Some(t.entry), &t.path, "needs administrator rights (restart Strata as admin)".into());
@@ -660,19 +676,28 @@ fn delete(job: &Job, targets: &[Target], done: &mut [bool], elevated: bool, out:
         }
     }
     for (list, permanent) in [(win_perm, true), (win_bin, false)] {
-        // in batches of about half a second or more: quick to stop, few calls
+        // batches of about half a second: few calls, yet quick to stop; a stop waits for the
+        // batch being recycled, so a folder with many files goes alone
         let (mut at, mut batch) = (0, 4);
         while at < list.len() && !prog.stopped() {
-            let chunk = &list[at..(at + batch).min(list.len())];
-            at += chunk.len();
+            let (mut end, mut files) = (at, 0);
+            while end < list.len() && end - at < batch && (end == at || files + targets[list[end]].files.max(1) <= BATCH_FILES) {
+                files += targets[list[end]].files.max(1);
+                end += 1;
+            }
+            let chunk = &list[at..end];
+            at = end;
             let started = Instant::now();
             prog.set_current(&targets[chunk[0]].path);
             prog.begin(chunk.iter().map(|&i| targets[i].bytes).sum());
             let mut go = Vec::with_capacity(chunk.len());
             for &i in chunk {
                 let t = &targets[i];
-                // a path that is not there is reported, never counted as cleaned
-                if !platform::exists_exact(&t.path) {
+                if t.path.contains('\u{FFFD}') {
+                    // a name the scan could not keep exactly: it cannot be reached by this path
+                    out.err(Some(t.entry), &t.path, "its name has characters that cannot be passed on; delete it in Explorer".into());
+                } else if !platform::exists_exact(&t.path) {
+                    // a path that is not there is reported, never counted as cleaned
                     out.err(Some(t.entry), &t.path, "not found; it was moved or deleted in the meantime".into());
                     out.removed(t, Dest::Gone, 0);
                 } else {
@@ -690,38 +715,51 @@ fn delete(job: &Job, targets: &[Target], done: &mut [bool], elevated: bool, out:
                 prog.tick(t.bytes);
                 done[i] = true;
             }
-            if !go.is_empty() {
-                let paths: Vec<String> = go.iter().map(|&i| targets[i].path.clone()).collect();
-                let mut res =
-                    if permanent { platform::delete_permanent_ex(&paths, &prog.cancel, &prog.partial) } else { platform::recycle(&paths).into_iter().map(Some).collect() };
-                res.resize(go.len(), Some(Some("no result from Windows".into())));
-                for (&i, r) in go.iter().zip(res) {
-                    // None: stopped before it was started
-                    let Some(r) = r else { continue };
-                    let t = &targets[i];
-                    if r.is_none() || !platform::exists_exact(&t.path) {
-                        out.removed(t, if permanent { Dest::Freed } else { Dest::Recycled }, t.bytes);
-                    } else if let Some(e) = r {
-                        // stopped half-way it is not done; what did go leaves the tree all the same
-                        let stopped = e == platform::STOPPED_PART_WAY;
-                        if stopped {
-                            // listed as not done, not as an error
-                            out.log[t.entry].add_error(ErrRec::new(&t.path, &e));
-                        } else {
+            if go.is_empty() {
+                continue;
+            }
+            let paths: Vec<String> = go.iter().map(|&i| targets[i].path.clone()).collect();
+            let res = if permanent {
+                // what each direct child is worth, for the progress while a folder is emptied
+                let worth: Vec<FxHashMap<&str, u64>> = go
+                    .iter()
+                    .map(|&i| {
+                        let (t, tree) = (&targets[i], &job.snap[&targets[i].vol].1);
+                        tree.children(t.node).iter().map(|&c| (tree.name(c), tree.exclusive_alloc(c))).collect()
+                    })
+                    .collect();
+                platform::delete_permanent_ex(&paths, &prog.cancel, &|k, name| worth[k].get(name).copied().unwrap_or(0), &prog.partial)
+            } else {
+                platform::recycle(&paths).into_iter().map(|r| r.map_or(Deleted::Done, Deleted::Failed)).collect()
+            };
+            for (&i, r) in go.iter().zip(res.into_iter().chain(std::iter::repeat(Deleted::Failed("no result from Windows".into())))) {
+                let t = &targets[i];
+                let (err, finished) = match r {
+                    Deleted::NotStarted => continue,
+                    Deleted::Done => (None, true),
+                    // went all the same (removed by someone else, or the error came after)
+                    Deleted::Failed(_) if !platform::exists_exact(&t.path) => (None, true),
+                    Deleted::Failed(e) => (Some(e), true),
+                    // stopped half-way: not done, and not an error unless a part failed
+                    Deleted::Stopped(e) => (e, false),
+                };
+                match err {
+                    None if finished => out.removed(t, if permanent { Dest::Freed } else { Dest::Recycled }, t.bytes),
+                    e => {
+                        if let Some(e) = e {
                             out.err(Some(t.entry), &t.path, e);
                         }
+                        // what did go of a folder leaves the tree all the same
                         if permanent {
                             let tree = &job.snap[&t.vol].1;
                             let mut gone = Vec::new();
-                            gone_inside(tree, t.node, &mut 20_000, &mut gone);
+                            gone_inside(tree, t.node, 20_000, &mut gone);
                             out.partly(t, tree, gone);
                         }
-                        if stopped {
-                            out.span(t.entry, started);
-                            continue;
-                        }
                     }
-                    out.span(t.entry, started);
+                }
+                out.span(t.entry, started);
+                if finished {
                     prog.tick(t.bytes);
                     done[i] = true;
                 }
@@ -1236,7 +1274,7 @@ mod tests {
     }
 
     /// Stopped before it starts, a permanent delete leaves the folder alone;
-    /// otherwise it counts the bytes it removes as it goes.
+    /// otherwise it counts what each child is worth as it goes.
     #[cfg(windows)]
     #[test]
     fn permanent_deletes_stop_and_count() {
@@ -1246,11 +1284,107 @@ mod tests {
         std::fs::write(base.join("a\\y.bin"), vec![1u8; 3000]).unwrap();
         let p = base.join("a").to_string_lossy().into_owned();
         let removed = AtomicU64::new(0);
-        assert_eq!(platform::delete_permanent_ex(std::slice::from_ref(&p), &AtomicBool::new(true), &removed), vec![None]);
+        let worth = |_: usize, name: &str| if name == "b" { 5000 } else { 3000 };
+        assert_eq!(platform::delete_permanent_ex(std::slice::from_ref(&p), &AtomicBool::new(true), &worth, &removed), vec![Deleted::NotStarted]);
         assert!(base.join("a\\b\\x.bin").exists());
-        assert_eq!(platform::delete_permanent_ex(std::slice::from_ref(&p), &AtomicBool::new(false), &removed), vec![Some(None)]);
+        assert_eq!(platform::delete_permanent_ex(std::slice::from_ref(&p), &AtomicBool::new(false), &worth, &removed), vec![Deleted::Done]);
         assert!(!base.join("a").exists());
         assert_eq!(removed.load(Ordering::Relaxed), 8000);
+        let _ = std::fs::remove_dir_all(&base);
+    }
+
+    /// A link inside a folder being deleted goes as a link: what it points
+    /// to stays. A read-only file goes; one with another hard link goes only
+    /// where Windows can delete it without touching attributes, and the other
+    /// name stays read-only either way. (Read-only files deeper inside go only
+    /// where Windows deletes them that way: NTFS on 10 1809+, not wine.)
+    #[cfg(windows)]
+    #[test]
+    fn deletes_never_follow_links_or_change_survivors() {
+        let base = std::env::temp_dir().join(format!("strata-links2-{}", std::process::id()));
+        let writable = |p: &std::path::Path| {
+            if let Ok(m) = std::fs::metadata(p) {
+                let mut perm = m.permissions();
+                #[allow(clippy::permissions_set_readonly_false)]
+                perm.set_readonly(false);
+                let _ = std::fs::set_permissions(p, perm);
+            }
+        };
+        let (t, outside) = (base.join("t"), base.join("outside"));
+        writable(&outside.join("other-name.txt"));
+        let _ = std::fs::remove_dir_all(&base);
+        std::fs::create_dir_all(t.join("sub")).unwrap();
+        std::fs::create_dir_all(&outside).unwrap();
+        std::fs::write(outside.join("precious.txt"), b"keep").unwrap();
+        std::fs::write(t.join("sub\\f.txt"), b"f").unwrap();
+        let ro = |p: &std::path::Path| {
+            std::fs::write(p, b"ro").unwrap();
+            let mut perm = std::fs::metadata(p).unwrap().permissions();
+            perm.set_readonly(true);
+            std::fs::set_permissions(p, perm).unwrap();
+        };
+        ro(&t.join("ro1.txt"));
+        ro(&t.join("ro2.txt"));
+        let linked = std::fs::hard_link(t.join("ro2.txt"), outside.join("other-name.txt")).is_ok();
+        // links need rights or developer mode (and wine fakes them); without one the rest is still checked
+        let _ = std::os::windows::fs::symlink_dir(&outside, t.join("link"));
+        let res = platform::delete_permanent_ex(&[t.to_string_lossy().into_owned()], &AtomicBool::new(false), &|_, _| 0, &AtomicU64::new(0));
+        assert!(outside.join("precious.txt").exists(), "a link was followed");
+        assert!(!t.join("ro1.txt").exists() && !t.join("sub").exists());
+        if linked {
+            assert!(std::fs::metadata(outside.join("other-name.txt")).unwrap().permissions().readonly());
+            // kept where it could not go without touching the shared file
+            assert!(res == vec![Deleted::Done] || t.join("ro2.txt").exists(), "{res:?}");
+        } else {
+            assert_eq!(res, vec![Deleted::Done]);
+        }
+        writable(&outside.join("other-name.txt"));
+        writable(&t.join("ro2.txt"));
+        let _ = std::fs::remove_dir_all(&base);
+    }
+
+    /// A folder with one file that cannot go: most of it is freed, so it is
+    /// partly done, not failed; the tree loses what went.
+    #[cfg(windows)]
+    #[test]
+    fn a_locked_file_makes_a_folder_partial() {
+        use std::os::windows::fs::OpenOptionsExt;
+        let base = std::env::temp_dir().join(format!("strata-lock-{}", std::process::id()));
+        let nm = base.join("nm");
+        for d in ["a", "b", "c"] {
+            std::fs::create_dir_all(nm.join(d)).unwrap();
+            std::fs::write(nm.join(d).join("f.js"), vec![1u8; 50_000]).unwrap();
+        }
+        let prog = strata_core::walk::Progress::default();
+        let t = Arc::new(platform::scan_folder(&base.to_string_lossy(), &prog).unwrap());
+        let n = t.resolve_from(t.root, &["nm"]).unwrap();
+        // open without delete sharing: it cannot be deleted while this is held
+        let lock = std::fs::OpenOptions::new().read(true).share_mode(0x1).open(nm.join("b\\f.js")).unwrap();
+        let e = CleanEntry {
+            vol: 0,
+            node: n,
+            path: t.path(n),
+            linux: None,
+            bytes: t.exclusive_alloc(n),
+            label: "nm".into(),
+            mode: Clean::Delete,
+            cmd: None,
+            admin: false,
+            group: String::new(),
+            on: true,
+            danger: None,
+            keep: Vec::new(),
+        };
+        let mut j = job(&t, vec![e], &[], true, None);
+        j.demo = false;
+        let rep = execute(&j);
+        drop(lock);
+        let r = &rep.run.entries[0];
+        assert_eq!(r.status, Status::Partial, "{:?}", rep.errors);
+        assert!(r.bytes >= 100_000 && r.error_count() == 1, "{r:?}");
+        assert!(!nm.join("a").exists() && nm.join("b\\f.js").exists());
+        // the two folders that went leave the tree, the rest stays
+        assert_eq!(rep.removed.len(), 2, "{:?}", rep.removed);
         let _ = std::fs::remove_dir_all(&base);
     }
 
@@ -1271,7 +1405,7 @@ mod tests {
         std::fs::remove_dir_all(base.join("nm\\b")).unwrap();
         std::fs::remove_file(base.join("nm\\a\\2.js")).unwrap();
         let mut gone = Vec::new();
-        gone_inside(&t, nm, &mut 100, &mut gone);
+        gone_inside(&t, nm, 100, &mut gone);
         let mut names: Vec<String> = gone.iter().map(|&n| t.name(n).to_string()).collect();
         names.sort();
         assert_eq!(names, vec!["2.js".to_string(), "b".to_string()]);

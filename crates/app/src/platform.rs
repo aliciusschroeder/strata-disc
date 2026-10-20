@@ -630,17 +630,20 @@ pub fn wsl_scan(distro: &str, prog: &Progress) -> Result<(TreeBuilder, HelperInf
 
 /// Deletes paths inside a distro through the helper; a path given with a
 /// time (Unix seconds) is kept if anything in it changed after that time.
-/// `answered` hears of each path as it is done. Once `stop` is set no more
-/// paths are handed over (the few in flight still finish), and the paths
-/// never handed over are left out of the answer. Returns (path, freed or error).
+/// `answered` hears of each path as it is done. Nothing is handed over before
+/// the helper has said it speaks `rm-stream`; then at most two paths are ahead
+/// of its answers, so once `stop` is set the path being deleted and at most
+/// one more still go, and the paths never handed over are left out of the
+/// answer. Returns (path, freed or error).
 pub fn wsl_rm(distro: &str, paths: &[(String, Option<i64>)], stop: &AtomicBool, answered: &mut dyn FnMut(&str)) -> Vec<(String, Result<u64, String>)> {
     #[cfg(windows)]
     {
         use std::io::Write;
         use std::sync::mpsc::RecvTimeoutError;
-        /// Paths handed to the helper ahead of its answers.
-        const IN_FLIGHT: usize = 8;
-        let script = "f=$(mktemp /tmp/.strata.XXXXXX 2>/dev/null || echo /tmp/.strata.$$); head -c HELPERLEN > \"$f\" && chmod 700 \"$f\" && exec \"$f\" rm --self-delete"
+        /// Paths handed to the helper ahead of its answers: the next one is
+        /// ready when one is done, and a stop finds little queued.
+        const IN_FLIGHT: usize = 2;
+        let script = "f=$(mktemp /tmp/.strata.XXXXXX 2>/dev/null || echo /tmp/.strata.$$); head -c HELPERLEN > \"$f\" && chmod 700 \"$f\" && exec \"$f\" rm-stream --self-delete"
             .replace("HELPERLEN", &HELPER.len().to_string());
         let child = win::command("wsl.exe")
             .args(["-d", distro, "-u", "root", "--exec", "/bin/sh", "-c", &script])
@@ -668,7 +671,8 @@ pub fn wsl_rm(distro: &str, paths: &[(String, Option<i64>)], stop: &AtomicBool, 
             }
         });
         let sent = std::sync::atomic::AtomicUsize::new(0);
-        let mut out = String::new();
+        let mut lines: Vec<String> = Vec::new();
+        let mut hello = false;
         std::thread::scope(|sc| {
             let (ack, acks) = std::sync::mpsc::channel::<()>();
             // the helper and the paths go in from another thread: a blocked write
@@ -679,9 +683,11 @@ pub fn wsl_rm(distro: &str, paths: &[(String, Option<i64>)], stop: &AtomicBool, 
                     if si.write_all(HELPER).is_err() {
                         return;
                     }
+                    // waits for the hello (the first acknowledgement, so `acked - 1` paths
+                    // are answered), then keeps at most IN_FLIGHT paths unanswered
                     let mut acked = 0usize;
                     for (i, (p, t)) in paths.iter().enumerate() {
-                        while i - acked >= IN_FLIGHT {
+                        while acked == 0 || i + 1 >= acked + IN_FLIGHT {
                             match acks.recv_timeout(std::time::Duration::from_millis(200)) {
                                 Ok(()) => acked += 1,
                                 Err(RecvTimeoutError::Timeout) if !stop.load(Ordering::Relaxed) => {}
@@ -691,8 +697,10 @@ pub fn wsl_rm(distro: &str, paths: &[(String, Option<i64>)], stop: &AtomicBool, 
                         if stop.load(Ordering::Relaxed) {
                             break;
                         }
-                        let line = t.map(|t| format!("@{t}@{p}")).unwrap_or_else(|| p.clone());
-                        if si.write_all(line.as_bytes()).and_then(|_| si.write_all(&[0])).and_then(|_| si.flush()).is_err() {
+                        // one write: a request is never cut between the path and its end
+                        let mut req = t.map(|t| format!("@{t}@{p}")).unwrap_or_else(|| p.clone()).into_bytes();
+                        req.push(0);
+                        if si.write_all(&req).and_then(|_| si.flush()).is_err() {
                             break;
                         }
                         sent.store(i + 1, Ordering::Relaxed);
@@ -704,42 +712,71 @@ pub fn wsl_rm(distro: &str, paths: &[(String, Option<i64>)], stop: &AtomicBool, 
                 use std::io::BufRead;
                 for line in std::io::BufReader::new(so).lines().map_while(Result::ok) {
                     last.store(t0.elapsed().as_secs(), Ordering::Relaxed);
-                    if let Ok(v) = serde_json::from_str::<serde_json::Value>(&line) {
-                        answered(v["path"].as_str().unwrap_or(""));
+                    if !hello {
+                        hello = rm_hello(&line);
+                        if !hello {
+                            // not the helper this app was built with: nothing is handed over
+                            break;
+                        }
+                    } else {
+                        if let Ok(v) = serde_json::from_str::<serde_json::Value>(&line) {
+                            answered(v["path"].as_str().unwrap_or(""));
+                        }
+                        lines.push(line);
                     }
                     let _ = ack.send(());
-                    out.push_str(&line);
-                    out.push('\n');
                 }
             }
             drop(ack);
+            if !hello {
+                let _ = child.kill();
+            }
             let _ = child.wait();
         });
         done.store(true, Ordering::Relaxed);
         let _ = dog.join();
-        let mut res = Vec::new();
-        for line in out.lines() {
-            if let Ok(v) = serde_json::from_str::<serde_json::Value>(line) {
-                let p = v["path"].as_str().unwrap_or("").to_string();
-                let r = match v.get("error").and_then(|e| e.as_str()) {
-                    Some(e) => Err(e.to_string()),
-                    None => Ok(v["freed"].as_u64().unwrap_or(0)),
-                };
-                res.push((p, r));
-            }
-        }
-        for (p, _) in &paths[..sent.load(Ordering::Relaxed)] {
-            if !res.iter().any(|(q, _)| q == p) {
-                res.push((p.clone(), Err("no answer from WSL".into())));
-            }
-        }
-        res
+        rm_results(hello, &lines, paths, sent.load(Ordering::Relaxed), stop.load(Ordering::Relaxed))
     }
     #[cfg(not(windows))]
     {
         let _ = (distro, stop, answered);
         paths.iter().map(|p| (p.0.clone(), Err("WSL is only available on Windows".into()))).collect()
     }
+}
+
+/// Whether a line is the helper's `rm-stream` hello.
+#[cfg_attr(not(windows), allow(dead_code))]
+fn rm_hello(line: &str) -> bool {
+    serde_json::from_str::<serde_json::Value>(line).is_ok_and(|v| v["hello"] == "rm-stream")
+}
+
+/// The answer of `wsl_rm` from what the helper said: every path gets one,
+/// except those a stop kept from being handed over.
+#[cfg_attr(not(windows), allow(dead_code))]
+fn rm_results(hello: bool, lines: &[String], paths: &[(String, Option<i64>)], sent: usize, stopped: bool) -> Vec<(String, Result<u64, String>)> {
+    if !hello {
+        let why = "the Strata helper did not start inside WSL (a missing or old helper, or /tmp not usable there); nothing was deleted there";
+        return paths.iter().map(|p| (p.0.clone(), Err(why.to_string()))).collect();
+    }
+    let mut res = Vec::new();
+    for line in lines {
+        if let Ok(v) = serde_json::from_str::<serde_json::Value>(line) {
+            let p = v["path"].as_str().unwrap_or("").to_string();
+            let r = match v.get("error").and_then(|e| e.as_str()) {
+                Some(e) => Err(e.to_string()),
+                None => Ok(v["freed"].as_u64().unwrap_or(0)),
+            };
+            res.push((p, r));
+        }
+    }
+    for (i, (p, _)) in paths.iter().enumerate() {
+        if res.iter().any(|(q, _)| q == p) || (i >= sent && stopped) {
+            continue;
+        }
+        let why = if i < sent { "no answer from WSL" } else { "not handed to WSL: the helper stopped answering" };
+        res.push((p.clone(), Err(why.into())));
+    }
+    res
 }
 
 /// Hashes local files in parallel (sampled or full). None for unreadable files.
@@ -1294,114 +1331,184 @@ fn is_dir_link(_: &std::fs::Metadata) -> bool {
 /// Deletes paths permanently, folders in parallel.
 #[cfg(any(test, not(windows)))]
 pub fn delete_permanent(paths: &[String]) -> Vec<Option<String>> {
-    delete_permanent_ex(paths, &AtomicBool::new(false), &AtomicU64::new(0)).into_iter().map(|r| r.unwrap_or_default()).collect()
-}
-
-/// Like `delete_permanent`, but stops between files once `stop` is set: a
-/// path not started yet answers None, one stopped part-way an error. The
-/// size of every file removed is added to `removed` as it goes.
-pub fn delete_permanent_ex(paths: &[String], stop: &AtomicBool, removed: &AtomicU64) -> Vec<Option<Option<String>>> {
-    use rayon::prelude::*;
-    paths
-        .par_iter()
-        .map(|p| {
-            if stop.load(Ordering::Relaxed) {
-                return None;
-            }
-            let exact = exact_path(p);
-            let path = exact.as_path();
-            let meta = match std::fs::symlink_metadata(path) {
-                Ok(m) => m,
-                Err(e) => return Some(Some(e.to_string())),
-            };
-            let r = if meta.is_dir() {
-                // parallel over top-level entries, then the folder itself
-                let entries: Vec<_> = std::fs::read_dir(path).map(|r| r.flatten().collect()).unwrap_or_default();
-                let errs: Vec<std::io::Error> = entries.par_iter().filter_map(|e| remove_entry(e, stop, removed).err()).collect();
-                match errs.into_iter().next() {
-                    Some(e) => Err(e),
-                    None => remove_dir_force(path),
-                }
-            } else {
-                let r = remove_file_force(path);
-                if r.is_ok() {
-                    removed.fetch_add(meta.len(), Ordering::Relaxed);
-                }
-                r
-            };
-            Some(r.err().map(|e| if e.kind() == std::io::ErrorKind::Interrupted { STOPPED_PART_WAY.to_string() } else { e.to_string() }))
+    delete_permanent_ex(paths, &AtomicBool::new(false), &|_, _| 0, &AtomicU64::new(0))
+        .into_iter()
+        .map(|r| match r {
+            Deleted::Done => None,
+            Deleted::Failed(e) | Deleted::Stopped(Some(e)) => Some(e),
+            Deleted::NotStarted | Deleted::Stopped(None) => Some("stopped".into()),
         })
         .collect()
 }
 
-/// Error of a folder whose deletion was stopped half-way.
-pub const STOPPED_PART_WAY: &str = "stopped part-way";
+/// What became of one path given to `delete_permanent_ex`.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum Deleted {
+    /// Not started: the stop came first.
+    NotStarted,
+    Done,
+    Failed(String),
+    /// A folder stopped part-way (some of what was in it is gone), with the
+    /// error of a part that could not be deleted, if any.
+    Stopped(Option<String>),
+}
 
-/// Removes one folder entry (a whole subfolder, without following links).
-fn remove_entry(e: &std::fs::DirEntry, stop: &AtomicBool, removed: &AtomicU64) -> std::io::Result<()> {
-    if stop.load(Ordering::Relaxed) {
-        return Err(std::io::ErrorKind::Interrupted.into());
-    }
-    let p = e.path();
-    let r = (|| {
-        // the entry's own metadata (no extra call on Windows, links not followed)
-        let m = e.metadata()?;
-        if m.is_dir() {
-            for c in std::fs::read_dir(&p)? {
-                remove_entry(&c?, stop, removed)?;
+/// Deletes paths permanently, several at once. A folder is emptied one
+/// direct child at a time (several in parallel): a subfolder goes with
+/// `std::fs::remove_dir_all`, which works through handles and never follows
+/// links, so nothing is ever deleted by walking paths that a junction could
+/// redirect. `stop` is looked at before each child: a stop waits only for
+/// the children being deleted (one subfolder cannot be interrupted).
+/// Before each child the folder is checked to still be a real folder, not a
+/// link put in its place; on Windows it is also held open without delete
+/// sharing while it is emptied, so it cannot be renamed or replaced.
+/// `child_bytes(i, name)` is what the child `name` of `paths[i]` is worth (from
+/// the scan); it is added to `removed` once that child is gone.
+pub fn delete_permanent_ex(paths: &[String], stop: &AtomicBool, child_bytes: &(dyn Fn(usize, &str) -> u64 + Sync), removed: &AtomicU64) -> Vec<Deleted> {
+    use rayon::prelude::*;
+    paths
+        .par_iter()
+        .enumerate()
+        .map(|(i, p)| {
+            if stop.load(Ordering::Relaxed) {
+                return Deleted::NotStarted;
             }
-            remove_dir_force(&p)
-        } else if is_dir_link(&m) {
-            // links to folders are removed as links, never followed
-            std::fs::remove_dir(&p)
-        } else {
-            remove_file_force(&p)?;
-            removed.fetch_add(m.len(), Ordering::Relaxed);
-            Ok(())
-        }
-    })();
-    // gone in the meantime: nothing left to do
+            let path = exact_path(p);
+            let meta = match std::fs::symlink_metadata(&path) {
+                Ok(m) => m,
+                Err(e) => return Deleted::Failed(e.to_string()),
+            };
+            if !meta.is_dir() {
+                // a file, or a link: the link itself goes, never what it points to
+                let r = if is_dir_link(&meta) { std::fs::remove_dir(&path) } else { remove_exact(&path, false) };
+                return r.map_or_else(|e| Deleted::Failed(e.to_string()), |_| Deleted::Done);
+            }
+            let hold = hold_dir(&path);
+            if let Err(e) = &hold {
+                return Deleted::Failed(e.to_string());
+            }
+            let children: Vec<std::fs::DirEntry> = match std::fs::read_dir(&path) {
+                Ok(rd) => rd.flatten().collect(),
+                Err(e) => return Deleted::Failed(e.to_string()),
+            };
+            let stopped = AtomicBool::new(false);
+            let errs: Vec<String> = children
+                .par_iter()
+                .filter_map(|c| {
+                    if stop.load(Ordering::Relaxed) {
+                        stopped.store(true, Ordering::Relaxed);
+                        return None;
+                    }
+                    // the folder must still be the real folder that was checked
+                    if !std::fs::symlink_metadata(&path).is_ok_and(|m| m.is_dir()) {
+                        return Some("the folder was replaced while it was being emptied; nothing more was deleted".to_string());
+                    }
+                    match remove_child(&c.path()) {
+                        Ok(()) => {
+                            removed.fetch_add(child_bytes(i, &c.file_name().to_string_lossy()), Ordering::Relaxed);
+                            None
+                        }
+                        // gone in the meantime: nothing left to do
+                        Err(e) if e.kind() == std::io::ErrorKind::NotFound => None,
+                        Err(e) => Some(e.to_string()),
+                    }
+                })
+                .collect();
+            drop(hold);
+            if stopped.load(Ordering::Relaxed) {
+                return Deleted::Stopped(errs.into_iter().next());
+            }
+            if let Some(e) = errs.into_iter().next() {
+                return Deleted::Failed(e);
+            }
+            remove_exact(&path, true).map_or_else(|e| Deleted::Failed(e.to_string()), |_| Deleted::Done)
+        })
+        .collect()
+}
+
+/// Removes one entry of a folder being emptied, without following links.
+fn remove_child(p: &std::path::Path) -> std::io::Result<()> {
+    let m = std::fs::symlink_metadata(p)?;
+    if m.is_dir() {
+        std::fs::remove_dir_all(p)
+    } else if is_dir_link(&m) {
+        std::fs::remove_dir(p)
+    } else {
+        remove_exact(p, false)
+    }
+}
+
+/// Keeps a folder from being renamed or replaced while it is emptied (Windows:
+/// open without delete sharing; a folder that is a link is refused).
+#[cfg(windows)]
+fn hold_dir(p: &std::path::Path) -> std::io::Result<Option<std::fs::File>> {
+    use std::os::windows::fs::OpenOptionsExt;
+    // FILE_LIST_DIRECTORY: an access that takes part in sharing; FILE_SHARE_READ | WRITE
+    // (no DELETE); FILE_FLAG_BACKUP_SEMANTICS | FILE_FLAG_OPEN_REPARSE_POINT
+    match std::fs::OpenOptions::new().access_mode(0x0001 | 0x0080).share_mode(0x1 | 0x2).custom_flags(0x0200_0000 | 0x0020_0000).open(p) {
+        Ok(f) if f.metadata()?.is_dir() => Ok(Some(f)),
+        Ok(_) => Err(std::io::Error::other("it is a link, not a folder")),
+        // opened elsewhere for deleting: emptied without the hold, still checked before each part
+        Err(e) if e.raw_os_error() == Some(32) => Ok(None),
+        Err(e) => Err(e),
+    }
+}
+
+#[cfg(not(windows))]
+fn hold_dir(_: &std::path::Path) -> std::io::Result<Option<std::fs::File>> {
+    Ok(None)
+}
+
+/// Deletes one file or empty folder. A read-only one goes without its
+/// attributes being touched where Windows allows it (NTFS, 10 1809+);
+/// otherwise read-only is cleared on that entry alone and put back when
+/// deleting fails. A read-only file with other hard links is then kept, as
+/// clearing it would change the file those links still show.
+fn remove_exact(p: &std::path::Path, dir: bool) -> std::io::Result<()> {
+    let r = if dir { std::fs::remove_dir(p) } else { std::fs::remove_file(p) };
     match r {
-        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(()),
+        #[cfg(windows)]
+        Err(e) if e.kind() == std::io::ErrorKind::PermissionDenied => delete_read_only(p).map_err(|x| if x.kind() == std::io::ErrorKind::Other { x } else { e }),
         r => r,
     }
 }
 
-/// Removes an empty folder; a read-only one, or one whose files Windows is
-/// still finishing to delete, gets a few more tries.
-fn remove_dir_force(p: &std::path::Path) -> std::io::Result<()> {
-    let mut tries = 0u64;
-    loop {
-        match std::fs::remove_dir(p) {
-            Err(e) if tries < 5 && e.kind() == std::io::ErrorKind::PermissionDenied => {
-                let Ok(m) = std::fs::symlink_metadata(p) else { return Err(e) };
-                let mut perm = m.permissions();
-                #[allow(clippy::permissions_set_readonly_false)]
-                perm.set_readonly(false);
-                std::fs::set_permissions(p, perm).map_err(|_| e)?;
-            }
-            Err(e) if tries < 5 && e.kind() == std::io::ErrorKind::DirectoryNotEmpty => std::thread::sleep(std::time::Duration::from_millis(10 << tries)),
-            r => return r,
-        }
-        tries += 1;
+#[cfg(windows)]
+fn delete_read_only(p: &std::path::Path) -> std::io::Result<()> {
+    use std::os::windows::fs::OpenOptionsExt;
+    use std::os::windows::io::AsRawHandle;
+    use windows::Win32::Foundation::HANDLE;
+    use windows::Win32::Storage::FileSystem::*;
+    // DELETE | FILE_READ_ATTRIBUTES | FILE_WRITE_ATTRIBUTES, all sharing, the entry itself (no link following)
+    let f = std::fs::OpenOptions::new().access_mode(0x0001_0000 | 0x0080 | 0x0100).share_mode(0x7).custom_flags(0x0200_0000 | 0x0020_0000).open(p)?;
+    let h = HANDLE(f.as_raw_handle());
+    let set = |class, info: *const std::ffi::c_void, size: usize| unsafe { SetFileInformationByHandle(h, class, info, size as u32) };
+    let ex = FILE_DISPOSITION_INFO_EX {
+        Flags: FILE_DISPOSITION_INFO_EX_FLAGS(FILE_DISPOSITION_FLAG_DELETE.0 | FILE_DISPOSITION_FLAG_POSIX_SEMANTICS.0 | FILE_DISPOSITION_FLAG_IGNORE_READONLY_ATTRIBUTE.0),
+    };
+    if set(FileDispositionInfoEx, &ex as *const _ as _, std::mem::size_of_val(&ex)).is_ok() {
+        return Ok(());
     }
-}
-
-fn remove_file_force(p: &std::path::Path) -> std::io::Result<()> {
-    match std::fs::remove_file(p) {
-        Ok(()) => Ok(()),
-        Err(e) => {
-            if let Ok(m) = std::fs::symlink_metadata(p) {
-                let mut perm = m.permissions();
-                #[allow(clippy::permissions_set_readonly_false)]
-                perm.set_readonly(false);
-                let _ = std::fs::set_permissions(p, perm);
-                std::fs::remove_file(p)
-            } else {
-                Err(e)
-            }
-        }
+    let mut basic = FILE_BASIC_INFO::default();
+    unsafe { GetFileInformationByHandleEx(h, FileBasicInfo, &mut basic as *mut _ as _, std::mem::size_of_val(&basic) as u32) }.map_err(|e| std::io::Error::other(e.message()))?;
+    if basic.FileAttributes & FILE_ATTRIBUTE_READONLY.0 == 0 {
+        return Err(std::io::ErrorKind::PermissionDenied.into());
     }
+    let mut info = BY_HANDLE_FILE_INFORMATION::default();
+    if unsafe { GetFileInformationByHandle(h, &mut info) }.is_err() || info.nNumberOfLinks > 1 {
+        return Err(std::io::Error::other("read-only, with other hard links that would lose it; kept"));
+    }
+    // times 0: left as they are
+    let attrs = |a: u32| FILE_BASIC_INFO { FileAttributes: if a == 0 { FILE_ATTRIBUTE_NORMAL.0 } else { a }, ..Default::default() };
+    let cleared = attrs(basic.FileAttributes & !FILE_ATTRIBUTE_READONLY.0);
+    set(FileBasicInfo, &cleared as *const _ as _, std::mem::size_of_val(&cleared)).map_err(|e| std::io::Error::other(e.message()))?;
+    let del = FILE_DISPOSITION_INFO { DeleteFile: true };
+    let r = set(FileDispositionInfo, &del as *const _ as _, std::mem::size_of_val(&del));
+    if r.is_err() {
+        let back = attrs(basic.FileAttributes);
+        let _ = set(FileBasicInfo, &back as *const _ as _, std::mem::size_of_val(&back));
+    }
+    r.map_err(|e| std::io::Error::other(e.message()))
 }
 
 /// Bytes in the current account's Recycle Bin on a drive (None if unknown).
@@ -1465,6 +1572,25 @@ mod tests {
         assert_eq!(p[0], ("appid".to_string(), "1086940".to_string()));
         assert_eq!(p[2], ("installdir".to_string(), "Baldurs Gate 3".to_string()));
         assert_eq!(p[3].1, "1720000000");
+    }
+
+    #[test]
+    fn wsl_answers_cover_every_path() {
+        let paths: Vec<(String, Option<i64>)> = ["/a", "/b", "/c", "/d"].iter().map(|p| (p.to_string(), None)).collect();
+        let lines = vec![r#"{"path":"/a","freed":4096}"#.to_string(), r#"{"path":"/b","error":"refused: protected path"}"#.to_string()];
+        assert!(super::rm_hello(r#"{"hello":"rm-stream","version":"1.0.0"}"#) && !super::rm_hello("unknown command"));
+        // three handed over, then the helper went quiet: the third has no answer, the fourth was never sent
+        let r = super::rm_results(true, &lines, &paths, 3, false);
+        assert_eq!(r[0], ("/a".to_string(), Ok(4096)));
+        assert_eq!(r[1].1, Err("refused: protected path".to_string()));
+        assert_eq!(r[2].1, Err("no answer from WSL".to_string()));
+        assert!(r[3].1.as_ref().is_err_and(|e| e.starts_with("not handed to WSL")));
+        // stopped by the user: what was never handed over is left out (not done, no error)
+        let r = super::rm_results(true, &lines, &paths, 3, true);
+        assert_eq!(r.len(), 3);
+        // no hello (an old helper, or none started): every path fails, nothing counts as deleted
+        let r = super::rm_results(false, &lines, &paths, 0, false);
+        assert!(r.len() == 4 && r.iter().all(|x| x.1.as_ref().is_err_and(|e| e.contains("did not start"))));
     }
 
     #[test]
