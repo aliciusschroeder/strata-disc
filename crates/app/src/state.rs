@@ -361,6 +361,8 @@ pub struct CleanEntry {
     pub on: bool,
     /// Why deleting this is dangerous (system folder, WSL disk…).
     pub danger: Option<String>,
+    /// Nodes inside the entry that always stay (see `insights::Item::keep`).
+    pub keep: Vec<u32>,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]

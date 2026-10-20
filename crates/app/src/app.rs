@@ -1690,7 +1690,7 @@ impl StrataApp {
     pub(crate) fn entry_for(&self, vi: usize, t: &Tree, n: u32, bytes: u64, label: String, mode: Clean, cmd: Option<Cmd>, admin: bool) -> CleanEntry {
         let (linux, path) =
             if (n as usize) < t.nodes.len() { (t.graft_of(n).map(|g| (g.distro.clone(), t.linux_path(n).unwrap_or_default())), t.path(n)) } else { (None, String::new()) };
-        CleanEntry { vol: vi, node: n, path, linux, bytes, label, mode, cmd, admin, group: String::new(), on: true, danger: None }
+        CleanEntry { vol: vi, node: n, path, linux, bytes, label, mode, cmd, admin, group: String::new(), on: true, danger: None, keep: Vec::new() }
     }
 
     /// The account whose Recycle Bin is "yours" on volume `vi` (the demo has its own).
@@ -1728,6 +1728,12 @@ impl StrataApp {
                         .flat_map(|i| i.items.iter().map(|it| it.node))
                         .collect();
                     plan.keep.insert(vi, Arc::new(nodes));
+                    // what an item always leaves in place goes with its entry
+                    for e in plan.entries.iter_mut().filter(|e| e.vol == vi && e.mode != Clean::Command) {
+                        if let Some(it) = a.insights.iter().flat_map(|i| i.items.iter()).find(|it| it.node == e.node && !it.keep.is_empty()) {
+                            e.keep = it.keep.clone();
+                        }
+                    }
                 }
             }
         }
@@ -1758,6 +1764,7 @@ impl StrataApp {
             compact: plan.compact.clone(),
             snap: plan.snap.clone(),
             keep: plan.keep.clone(),
+            excluded: self.settings.excluded.clone(),
             disks,
             user_sid,
             now: if self.demo { strata_core::demo::NOW } else { now_min() },

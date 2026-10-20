@@ -28,10 +28,19 @@ pub struct Group {
     pub what: &'static str,
     pub how: &'static str,
     pub cmd: Option<&'static str>,
+    /// Where `cmd` runs: "powershell" (Windows only), "wsl" (inside a distro)
+    /// or "any" (the same text works in both shells).
     pub shell: &'static str,
     pub admin: bool,
     pub link: Option<(&'static str, &'static str)>,
     pub project_based: bool,
+}
+
+impl Group {
+    /// The group with its command running in `shell` (see `shell`).
+    const fn runs_in(self, shell: &'static str) -> Group {
+        Group { shell, ..self }
+    }
 }
 
 pub struct LocRule {
@@ -42,7 +51,9 @@ pub struct LocRule {
     pub label: &'static str,
     pub safety: Safety,
     pub clean: Clean,
-    /// `{name}` is the folder's name, `{path}` its full path quoted for the shell.
+    /// Only offered for `Clean::Command`; on other rules it names the tool's own
+    /// equivalent. `{name}` is the folder's name and `{path}` its full path, as
+    /// arguments; `{envpath}` is the path as a variable's value (see `fill_cmd`).
     pub cmd: Option<&'static str>,
     pub admin: bool,
     pub what: &'static str,
@@ -51,6 +62,8 @@ pub struct LocRule {
     pub mode: &'static str,
     /// Other ways to clean the location, offered next to the rule's own.
     pub alts: &'static [AltRule],
+    /// Children that cleaning always leaves in place, whatever else is excluded.
+    pub keep: &'static [&'static str],
 }
 
 /// Another way to clean a location, e.g. deleting a whole store where the
@@ -171,11 +184,11 @@ pub static GROUPS: &[Group] = &[
     g("dotnet-caches", "NuGet caches", Category::PackageCaches, Safety::Safe,
       "Global packages folder and HTTP caches.",
       "`dotnet nuget locals all --clear`.",
-      Some("dotnet nuget locals all --clear"), false),
+      Some("dotnet nuget locals all --clear"), false).runs_in("any"),
     g("go-caches", "Go build & module caches", Category::PackageCaches, Safety::Safe,
       "Compiler build cache and downloaded modules.",
       "`go clean -cache` and `go clean -modcache`.",
-      Some("go clean -cache; go clean -modcache"), false),
+      Some("go clean -cache; go clean -modcache"), false).runs_in("any"),
     g("android", "Android emulators & SDK images", Category::VirtualMachines, Safety::Review,
       "Emulator disk images (AVDs) and downloaded system images, several GB each.",
       "Delete AVDs you no longer use from Android Studio's Device Manager; unused system images from the SDK Manager.",
@@ -280,22 +293,22 @@ pub static GROUPS: &[Group] = &[
     g("docker-linux", "Docker Engine data", Category::Wsl, Safety::Review,
       "Images, containers, volumes and build cache of a Docker engine installed inside the distro (not Docker Desktop).",
       "`docker system df` shows what is reclaimable; `docker system prune -f` removes stopped containers, dangling images and unused networks.",
-      Some("docker system df"), false),
+      Some("docker system df"), false).runs_in("wsl"),
 ];
 
 const W: Scope = Scope::Windows;
 const L: Scope = Scope::Linux;
 
 const fn loc(group: &'static str, path: &'static str, scope: Scope, label: &'static str, safety: Safety, clean: Clean) -> LocRule {
-    LocRule { group, path, scope, label, safety, clean, cmd: None, admin: false, what: "", how: "", mode: "", alts: &[] }
+    LocRule { group, path, scope, label, safety, clean, cmd: None, admin: false, what: "", how: "", mode: "", alts: &[], keep: &[] }
 }
 
 const fn locc(group: &'static str, path: &'static str, scope: Scope, label: &'static str, safety: Safety, clean: Clean, cmd: &'static str, admin: bool) -> LocRule {
-    LocRule { group, path, scope, label, safety, clean, cmd: Some(cmd), admin, what: "", how: "", mode: "", alts: &[] }
+    LocRule { group, path, scope, label, safety, clean, cmd: Some(cmd), admin, what: "", how: "", mode: "", alts: &[], keep: &[] }
 }
 
 const fn info(path: &'static str, scope: Scope, label: &'static str, what: &'static str, how: &'static str, safety: Safety) -> LocRule {
-    LocRule { group: "", path, scope, label, safety, clean: Clean::None, cmd: None, admin: false, what, how, mode: "", alts: &[] }
+    LocRule { group: "", path, scope, label, safety, clean: Clean::None, cmd: None, admin: false, what, how, mode: "", alts: &[], keep: &[] }
 }
 
 use Clean::{Command as Cmd, Contents, Delete, OlderThan};
@@ -304,10 +317,24 @@ use Safety::{Info, Rebuild, Review, Safe};
 /// pnpm: deleting the whole store instead of pruning what no project references.
 const PNPM_ALL: &[AltRule] = &[AltRule { label: "delete entire store", note: "projects download their packages again on the next install", clean: Delete, cmd: None }];
 /// uv: pruning only what uv no longer uses instead of deleting the whole cache.
-const UV_PRUNE: &[AltRule] = &[AltRule { label: "prune unused", note: "removes only entries uv no longer uses; the rest stays cached", clean: Cmd, cmd: Some("uv cache prune") }];
+const UV_PRUNE: &[AltRule] =
+    &[AltRule { label: "prune unused", note: "removes only entries uv no longer uses; the rest stays cached", clean: Cmd, cmd: Some("uv cache prune --cache-dir {path}") }];
 /// pre-commit: removing environments of configs that no longer exist.
-const PRE_COMMIT_GC: &[AltRule] =
-    &[AltRule { label: "remove unused environments", note: "keeps the hook environments of configs that still exist", clean: Cmd, cmd: Some("pre-commit gc") }];
+const PRE_COMMIT_GC_W: &[AltRule] = &[AltRule {
+    label: "remove unused environments",
+    note: "keeps the hook environments of configs that still exist",
+    clean: Cmd,
+    cmd: Some("$env:PRE_COMMIT_HOME = {envpath}; pre-commit gc; Remove-Item Env:PRE_COMMIT_HOME"),
+}];
+const PRE_COMMIT_GC_L: &[AltRule] = &[AltRule {
+    label: "remove unused environments",
+    note: "keeps the hook environments of configs that still exist",
+    clean: Cmd,
+    cmd: Some("PRE_COMMIT_HOME={envpath} pre-commit gc"),
+}];
+/// conda: cleaning this package folder, not whichever one the conda on PATH uses.
+const CONDA_CLEAN_W: &str = "$env:CONDA_PKGS_DIRS = {envpath}; conda clean --all -y; Remove-Item Env:CONDA_PKGS_DIRS";
+const CONDA_CLEAN_L: &str = "CONDA_PKGS_DIRS={envpath} conda clean --all -y";
 /// apt: removing only package files that can no longer be downloaded.
 const APT_AUTOCLEAN: &[AltRule] =
     &[AltRule { label: "only obsolete packages", note: "removes only package files that can no longer be downloaded", clean: Cmd, cmd: Some("apt-get autoclean") }];
@@ -327,6 +354,9 @@ pub static LOCATIONS: &[LocRule] = &[
     locc("js-caches", "{local}\\deno", W, "deno cache", Safe, Delete, "deno clean", false),
     loc("js-caches", "{local}\\node-gyp\\Cache", W, "node-gyp headers", Safe, Delete),
     locc("js-caches", "{local}\\ms-playwright", W, "Playwright browsers", Review, Delete, "npx playwright uninstall --all", false),
+    LocRule { group: "js-caches", path: "{local}\\ms-playwright-go", scope: W, label: "Playwright-Go driver", safety: Safe, clean: Delete, cmd: None, admin: false,
+      what: "The Node.js runtime and Playwright package that playwright-go downloads to drive browsers; the browsers themselves are in ms-playwright.",
+      how: "Programs that call playwright.Install() download it again; otherwise run `go run github.com/playwright-community/playwright-go/cmd/playwright@latest install`.", mode: "", alts: &[], keep: &[] },
     loc("js-caches", "{home}\\.cache\\puppeteer", W, "Puppeteer browsers", Review, Delete),
     loc("js-caches", "{local}\\Cypress\\Cache", W, "Cypress binaries", Safe, Delete),
     loc("js-caches", "{local}\\electron\\Cache", W, "Electron downloads", Safe, Delete),
@@ -342,15 +372,15 @@ pub static LOCATIONS: &[LocRule] = &[
     loc("python-venv", "{local}\\pypoetry\\Cache\\virtualenvs\\*", W, "", Rebuild, Delete),
     loc("python-venv", "{home}\\.virtualenvs\\*", W, "", Rebuild, Delete),
     loc("python-venv", "{home}\\Envs\\*", W, "", Rebuild, Delete),
-    locc("conda-envs", "{home}\\miniconda3\\envs\\*", W, "", Review, Delete, "conda env remove -n {name} -y", false),
-    locc("conda-envs", "{home}\\anaconda3\\envs\\*", W, "", Review, Delete, "conda env remove -n {name} -y", false),
-    locc("conda-envs", "{home}\\miniforge3\\envs\\*", W, "", Review, Delete, "conda env remove -n {name} -y", false),
-    locc("conda-envs", "{home}\\.conda\\envs\\*", W, "", Review, Delete, "conda env remove -n {name} -y", false),
-    locc("conda-envs", "{local}\\miniconda3\\envs\\*", W, "", Review, Delete, "conda env remove -n {name} -y", false),
-    locc("py-caches", "{home}\\miniconda3\\pkgs", W, "conda packages", Safe, Cmd, "conda clean --all -y", false),
-    locc("py-caches", "{home}\\anaconda3\\pkgs", W, "conda packages", Safe, Cmd, "conda clean --all -y", false),
-    locc("py-caches", "{home}\\miniforge3\\pkgs", W, "conda packages", Safe, Cmd, "conda clean --all -y", false),
-    locc("py-caches", "{home}\\.conda\\pkgs", W, "conda packages", Safe, Cmd, "conda clean --all -y", false),
+    locc("conda-envs", "{home}\\miniconda3\\envs\\*", W, "", Review, Delete, "conda env remove -p {path} -y", false),
+    locc("conda-envs", "{home}\\anaconda3\\envs\\*", W, "", Review, Delete, "conda env remove -p {path} -y", false),
+    locc("conda-envs", "{home}\\miniforge3\\envs\\*", W, "", Review, Delete, "conda env remove -p {path} -y", false),
+    locc("conda-envs", "{home}\\.conda\\envs\\*", W, "", Review, Delete, "conda env remove -p {path} -y", false),
+    locc("conda-envs", "{local}\\miniconda3\\envs\\*", W, "", Review, Delete, "conda env remove -p {path} -y", false),
+    locc("py-caches", "{home}\\miniconda3\\pkgs", W, "conda packages", Safe, Cmd, CONDA_CLEAN_W, false),
+    locc("py-caches", "{home}\\anaconda3\\pkgs", W, "conda packages", Safe, Cmd, CONDA_CLEAN_W, false),
+    locc("py-caches", "{home}\\miniforge3\\pkgs", W, "conda packages", Safe, Cmd, CONDA_CLEAN_W, false),
+    locc("py-caches", "{home}\\.conda\\pkgs", W, "conda packages", Safe, Cmd, CONDA_CLEAN_W, false),
     locc("py-caches", "{local}\\rattler\\cache", W, "pixi / rattler cache", Safe, Delete, "pixi clean cache", false),
     loc("py-caches", "{local}\\pipx\\pipx\\Cache", W, "pipx cache", Safe, Delete),
     loc("py-caches", "{home}\\local-pypi", W, "local PyPI mirror", Review, Delete),
@@ -373,7 +403,7 @@ pub static LOCATIONS: &[LocRule] = &[
     loc("dotnet-caches", "{local}\\NuGet\\Cache", W, "NuGet cache", Safe, Delete),
     loc("dotnet-caches", "{local}\\NuGet\\plugins-cache", W, "NuGet plugin cache", Safe, Delete),
     locc("go-caches", "{local}\\go-build", W, "Go build cache", Safe, Delete, "go clean -cache", false),
-    locc("go-caches", "{home}\\go\\pkg\\mod", W, "Go module cache", Rebuild, Cmd, "go clean -modcache", false),
+    locc("go-caches", "{home}\\go\\pkg\\mod", W, "Go module cache", Rebuild, Cmd, "$env:GOMODCACHE = {envpath}; go clean -modcache; Remove-Item Env:GOMODCACHE", false),
     // Android
     loc("android", "{home}\\.android\\avd\\*.avd", W, "", Review, Delete),
     loc("android", "{local}\\Android\\Sdk\\system-images", W, "SDK system images", Review, Delete),
@@ -403,7 +433,7 @@ pub static LOCATIONS: &[LocRule] = &[
     loc("browser-caches", "{local}\\Google\\Chrome\\User Data\\optimization_guide_model_store", W, "Chrome › On-device models", Safe, Delete),
     LocRule { group: "browser-caches", path: "{local}\\Google\\Chrome\\User Data\\OptGuideOnDeviceModel", scope: W, label: "Chrome › Gemini Nano model", safety: Review, clean: Delete, cmd: None, admin: false,
       what: "The on-device AI model Chrome downloads for its built-in AI features (about 4 GB).",
-      how: "Chrome downloads it again unless the GenAILocalFoundationalModelSettings policy is set to 1, or the on-device AI option is turned off in chrome://settings/system.", mode: "", alts: &[] },
+      how: "Chrome downloads it again unless the GenAILocalFoundationalModelSettings policy is set to 1, or the on-device AI option is turned off in chrome://settings/system.", mode: "", alts: &[], keep: &[] },
     loc("browser-caches", "{local}\\Microsoft\\Edge\\User Data\\*\\Cache", W, "Edge › {star} › HTTP cache", Safe, Delete),
     loc("browser-caches", "{local}\\Microsoft\\Edge\\User Data\\*\\Code Cache", W, "Edge › {star} › Code cache", Safe, Delete),
     loc("browser-caches", "{local}\\Microsoft\\Edge\\User Data\\*\\Service Worker\\CacheStorage", W, "Edge › {star} › Service worker cache", Safe, Delete),
@@ -415,7 +445,7 @@ pub static LOCATIONS: &[LocRule] = &[
     loc("browser-caches", "{local}\\Opera Software\\*\\Cache", W, "{star} › HTTP cache", Safe, Delete),
     loc("browser-caches", "{roaming}\\Opera Software\\*\\Cache", W, "{star} › HTTP cache", Safe, Delete),
     loc("browser-caches", "{local}\\Mozilla\\Firefox\\Profiles\\*\\cache2", W, "Firefox › {star} › HTTP cache", Safe, Delete),
-    loc("browser-caches", "{local}\\ms-playwright-go", W, "Playwright-Go › Browser downloads", Safe, Delete),
+
     // GPU
     loc("gpu-caches", "{local}\\NVIDIA\\DXCache", W, "NVIDIA DirectX cache", Safe, Contents),
     loc("gpu-caches", "{local}\\NVIDIA\\GLCache", W, "NVIDIA OpenGL cache", Safe, Contents),
@@ -437,7 +467,7 @@ pub static LOCATIONS: &[LocRule] = &[
     loc("ml-caches", "{roaming}\\NVIDIA\\ComputeCache", W, "CUDA JIT cache", Safe, Delete),
     loc("ml-caches", "{local}\\Mozilla\\sccache", W, "sccache compiler cache", Safe, Delete),
     loc("ml-caches", "{home}\\.cache\\torch_extensions", W, "torch C++ extension builds", Safe, Delete),
-    locc("ml-caches", "{home}\\.cache\\pre-commit", W, "pre-commit environments", Safe, Delete, "pre-commit clean", false).modes("delete all environments", PRE_COMMIT_GC),
+    locc("ml-caches", "{home}\\.cache\\pre-commit", W, "pre-commit environments", Safe, Delete, "pre-commit clean", false).modes("delete all environments", PRE_COMMIT_GC_W),
     loc("ml-toolkits", "{pf}\\NVIDIA GPU Computing Toolkit\\CUDA\\v*", W, "CUDA {name}", Review, Clean::None),
     loc("ml-downloads", "{home}\\.cache\\torch\\hub", W, "torch.hub weights", Review, Delete),
     loc("ml-downloads", "{home}\\.cache\\whisper", W, "Whisper models", Review, Delete),
@@ -498,14 +528,14 @@ pub static LOCATIONS: &[LocRule] = &[
     loc("media-caches", "{roaming}\\Blackmagic Design\\DaVinci Resolve\\Support\\CacheClip", W, "DaVinci Resolve cache", Safe, Contents),
     // Knowledge-only locations
     info("{windir}\\Installer", W, "Windows Installer cache", "Copies of .msi/.msp packages Windows needs to repair, update or uninstall programs.", "Never delete files here manually; uninstall programs instead.", Info),
+    // _Instances is the installer's list of installed instances: without it the
+    // installer and vswhere no longer know Visual Studio is installed
     LocRule { group: "dev-installers", path: "{pd}\\Microsoft\\VisualStudio\\Packages", scope: W, label: "Visual Studio installer cache", safety: Safe, clean: Delete, cmd: None, admin: true,
       what: "Packages the Visual Studio Installer keeps after installing, for repairs and updates.",
-      how: "Safe to delete; the installer downloads payloads again when a repair or update needs them. The _Instances folder (its record of installed instances) is kept. Run `vs_installer.exe --nocache` (or set the KeepDownloadedPayloads policy to 0) so it stops keeping them.", mode: "", alts: &[] },
-    // listed (never deleted) so a sweep of the cache above goes around it: without it the
-    // installer and vswhere no longer know Visual Studio is installed
-    LocRule { group: "dev-installers", path: "{pd}\\Microsoft\\VisualStudio\\Packages\\_Instances", scope: W, label: "Visual Studio instance records (kept)", safety: Info, clean: Clean::None, cmd: None, admin: false,
-      what: "The Visual Studio Installer's record of every installed Visual Studio instance (state.json per instance), read by the installer, vswhere and build tools.",
-      how: "Never delete it; Strata keeps it when cleaning the installer cache around it.", mode: "", alts: &[] },
+      how: "Safe to delete; the installer downloads payloads again when a repair or update needs them. The _Instances folder (its record of installed instances) is always kept. Run `vs_installer.exe --nocache` (or set the KeepDownloadedPayloads policy to 0) so it stops keeping them.", mode: "", alts: &[], keep: &["_Instances"] },
+    info("{pd}\\Microsoft\\VisualStudio\\Packages\\_Instances", W, "Visual Studio instance records",
+      "The Visual Studio Installer's record of every installed Visual Studio instance (state.json per instance), read by the installer, vswhere and build tools.",
+      "Never delete it; Strata keeps it when cleaning the installer cache around it.", Info),
     info("{pd}\\Package Cache", W, "Package Cache", "Installer payloads (Visual Studio, .NET, VC++ redistributables) kept for repair and uninstall.", "Deleting breaks repair/uninstall of those products. Remove products you don't need instead.", Info),
     info("{windir}\\System32\\DriverStore", W, "Driver Store", "Every driver package ever staged on this PC, including old GPU drivers.", "Remove old packages with `pnputil /delete-driver oemNN.inf` (admin) or a DriverStore Explorer tool.", Info),
     info("{pf}\\WindowsApps", W, "Microsoft Store apps", "Installed Store and MSIX apps.", "Uninstall apps via Settings › Apps.", Info),
@@ -523,7 +553,7 @@ pub static LOCATIONS: &[LocRule] = &[
     locc("js-caches", "~/.cache/yarn", L, "yarn cache", Safe, Delete, "yarn cache clean", false),
     locc("js-caches", "~/.bun/install/cache", L, "bun cache", Safe, Delete, "bun pm cache rm", false),
     locc("go-caches", "~/.cache/go-build", L, "Go build cache", Safe, Delete, "go clean -cache", false),
-    locc("go-caches", "~/go/pkg/mod", L, "Go module cache", Rebuild, Cmd, "go clean -modcache", false),
+    locc("go-caches", "~/go/pkg/mod", L, "Go module cache", Rebuild, Cmd, "GOMODCACHE={envpath} go clean -modcache", false),
     loc("rust-caches", "~/.cargo/registry/src", L, "cargo extracted sources", Safe, Delete),
     loc("rust-caches", "~/.cargo/registry/cache", L, "cargo downloads", Safe, Delete),
     loc("rust-caches", "~/.cargo/git", L, "cargo git cache", Safe, Delete),
@@ -540,15 +570,15 @@ pub static LOCATIONS: &[LocRule] = &[
     loc("python-venv", "~/.cache/pypoetry/virtualenvs/*", L, "", Rebuild, Delete),
     loc("python-venv", "~/.local/share/virtualenvs/*", L, "", Rebuild, Delete),
     loc("python-venv", "~/.virtualenvs/*", L, "", Rebuild, Delete),
-    locc("conda-envs", "~/miniconda3/envs/*", L, "", Review, Delete, "conda env remove -n {name} -y", false),
-    locc("conda-envs", "~/anaconda3/envs/*", L, "", Review, Delete, "conda env remove -n {name} -y", false),
-    locc("conda-envs", "~/miniforge3/envs/*", L, "", Review, Delete, "conda env remove -n {name} -y", false),
-    locc("conda-envs", "~/.conda/envs/*", L, "", Review, Delete, "conda env remove -n {name} -y", false),
+    locc("conda-envs", "~/miniconda3/envs/*", L, "", Review, Delete, "conda env remove -p {path} -y", false),
+    locc("conda-envs", "~/anaconda3/envs/*", L, "", Review, Delete, "conda env remove -p {path} -y", false),
+    locc("conda-envs", "~/miniforge3/envs/*", L, "", Review, Delete, "conda env remove -p {path} -y", false),
+    locc("conda-envs", "~/.conda/envs/*", L, "", Review, Delete, "conda env remove -p {path} -y", false),
     loc("py-caches", "~/.cache/rattler", L, "pixi / rattler cache", Safe, Delete),
-    locc("py-caches", "~/miniconda3/pkgs", L, "conda packages", Safe, Cmd, "conda clean --all -y", false),
-    locc("py-caches", "~/anaconda3/pkgs", L, "conda packages", Safe, Cmd, "conda clean --all -y", false),
-    locc("py-caches", "~/miniforge3/pkgs", L, "conda packages", Safe, Cmd, "conda clean --all -y", false),
-    locc("py-caches", "~/.conda/pkgs", L, "conda packages", Safe, Cmd, "conda clean --all -y", false),
+    locc("py-caches", "~/miniconda3/pkgs", L, "conda packages", Safe, Cmd, CONDA_CLEAN_L, false),
+    locc("py-caches", "~/anaconda3/pkgs", L, "conda packages", Safe, Cmd, CONDA_CLEAN_L, false),
+    locc("py-caches", "~/miniforge3/pkgs", L, "conda packages", Safe, Cmd, CONDA_CLEAN_L, false),
+    locc("py-caches", "~/.conda/pkgs", L, "conda packages", Safe, Cmd, CONDA_CLEAN_L, false),
     loc("electron-caches", "~/.vscode-server/data/CachedExtensionVSIXs", L, "VS Code extension downloads", Safe, Delete),
     loc("ml-caches", "~/.triton/cache", L, "Triton kernel cache", Safe, Delete),
     loc("ml-caches", "~/.cache/torch/kernels", L, "torch kernel cache", Safe, Delete),
@@ -557,7 +587,7 @@ pub static LOCATIONS: &[LocRule] = &[
     loc("ml-caches", "~/.cache/vllm", L, "vLLM compile cache", Safe, Delete),
     loc("ml-caches", "~/.cache/sccache", L, "sccache compiler cache", Safe, Delete),
     loc("electron-caches", "~/.cache/vscode-cpptools", L, "C/C++ IntelliSense cache", Safe, Delete),
-    locc("ml-caches", "~/.cache/pre-commit", L, "pre-commit environments", Safe, Delete, "pre-commit clean", false).modes("delete all environments", PRE_COMMIT_GC),
+    locc("ml-caches", "~/.cache/pre-commit", L, "pre-commit environments", Safe, Delete, "pre-commit clean", false).modes("delete all environments", PRE_COMMIT_GC_L),
     loc("ml-caches", "/tmp/torchinductor_*", L, "", Safe, Delete),
     loc("editor-data", "~/.cursor/worktrees/*/*", L, "", Review, Delete),
     loc("ml-toolkits", "/usr/local/cuda-*", L, "", Review, Clean::None),
