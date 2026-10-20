@@ -1516,7 +1516,8 @@ fn scope_items(t: &Tree, a: &insights::Analysis, key: (usize, u64, u64, u32), mo
     let all = scope == t.root;
     let mut items = Vec::with_capacity(a.insights.len());
     let mut bytes = Vec::with_capacity(a.insights.len());
-    let mut by_safety: [Vec<(u32, u64)>; 3] = Default::default();
+    // (node, bytes, the picked mode deletes, the analysis took nested items out of the folders around them)
+    let mut by_safety: [Vec<(u32, u64, bool, bool)>; 3] = Default::default();
     for ins in &a.insights {
         let idx: Vec<u32> = (0..ins.items.len() as u32)
             .filter(|&i| {
@@ -1524,7 +1525,8 @@ fn scope_items(t: &Tree, a: &insights::Analysis, key: (usize, u64, u64, u32), mo
                 all || t.is_ancestor(scope, n) || t.is_ancestor(n, scope)
             })
             .collect();
-        let freed = |i: u32| how(&ins.items[i as usize], mode_in(modes, key.0, ins, i as usize)).1;
+        let picked = |i: u32| how(&ins.items[i as usize], mode_in(modes, key.0, ins, i as usize));
+        let freed = |i: u32| picked(i).1;
         let large = ins.category == Category::LargeFiles;
         bytes.push(if large {
             idx.iter().map(|&i| ins.items[i as usize].size).sum()
@@ -1541,15 +1543,21 @@ fn scope_items(t: &Tree, a: &insights::Analysis, key: (usize, u64, u64, u32), mo
             Safety::Info => 3,
         };
         if k < 3 && !large {
-            by_safety[k].extend(idx.iter().map(|&i| (ins.items[i as usize].node, freed(i))).filter(|x| x.1 > 0));
+            // duplicates are found after the analysis, so it never took them out of the folders around them
+            let core = ins.category != Category::Duplicates;
+            by_safety[k].extend(
+                idx.iter().map(|&i| (ins.items[i as usize].node, picked(i))).filter(|x| x.1 .1 > 0).map(|(n, (c, b))| (n, b, !matches!(c, Clean::Command | Clean::None), core)),
+            );
         }
         items.push(idx);
     }
-    // the same folder can sit in two cards (a model repo and its duplicate): count it once
-    let dedup = |v: &Vec<(u32, u64)>| -> u64 {
-        let set: rustc_hash::FxHashSet<u32> = v.iter().map(|x| x.0).collect();
+    // the same folder can sit in two cards (a model repo and its duplicate): count it once. An item
+    // inside another one counts on its own unless the nearest one around holds its bytes: cleaned by
+    // a command, that takes the whole folder; a deleting one had the analysis' items taken out
+    let dedup = |v: &Vec<(u32, u64, bool, bool)>| -> u64 {
+        let deletes: FxHashMap<u32, bool> = v.iter().map(|x| (x.0, x.2)).collect();
         let mut seen = rustc_hash::FxHashSet::default();
-        v.iter().filter(|(n, _)| seen.insert(*n) && !t.ancestors(*n).any(|x| set.contains(&x))).map(|x| x.1).sum()
+        v.iter().filter(|x| seen.insert(x.0) && t.ancestors(x.0).find_map(|n| deletes.get(&n)).is_none_or(|&d| d && x.3)).map(|x| x.1).sum()
     };
     let totals = [dedup(&by_safety[0]), dedup(&by_safety[1]), dedup(&by_safety[2])];
     ScopeCache { key, items, bytes, totals }
@@ -1806,6 +1814,34 @@ mod tests {
         b.insights[cj].items[0].selected = true;
         let sc = scope_items(&t, &b, (0, 1, 1, t.root), &FxHashMap::default());
         assert!(app.plan_from_insights(0, &t, &b, Some(&b.insights[cj].id.clone()), &sc).err().is_some_and(|e| e.contains("wsl --unregister")));
+    }
+
+    #[test]
+    fn nested_items_count_unless_the_folder_around_holds_them() {
+        let (t, env) = strata_core::demo::build(42);
+        let a = insights::analyze(&t, &env);
+        // Gradio's temp files sit in Temp, which is cleaned by age: the analysis took them out of it
+        let mut b = a.clone();
+        b.insights.retain(|i| i.id == "temp" || i.id == "ml-caches");
+        for ins in b.insights.iter_mut() {
+            ins.items.retain(|it| it.label == "Temp (older than 7 days)" || it.label == "Gradio temp files");
+        }
+        let at = |b: &insights::Analysis, label: &str| b.insights.iter().flat_map(|i| i.items.iter()).find(|it| it.label == label).unwrap().clone();
+        let (temp, gradio) = (at(&b, "Temp (older than 7 days)"), at(&b, "Gradio temp files"));
+        assert!(t.is_ancestor(temp.node, gradio.node));
+        let none = FxHashMap::default();
+        let safe = |b: &insights::Analysis| scope_items(&t, b, (0, 1, 1, t.root), &none).totals[0];
+        assert_eq!(safe(&b), temp.bytes + gradio.bytes);
+        // a folder cleaned by a command takes everything in it
+        let mut c = b.clone();
+        c.insights.iter_mut().flat_map(|i| i.items.iter_mut()).filter(|it| it.node == temp.node).for_each(|it| it.clean = Clean::Command);
+        assert_eq!(safe(&c), temp.bytes);
+        // and duplicates were never taken out of the folder around them
+        let mut d = b.clone();
+        for ins in d.insights.iter_mut().filter(|i| i.id == "ml-caches") {
+            ins.category = Category::Duplicates;
+        }
+        assert_eq!(safe(&d), temp.bytes);
     }
 
     #[test]
