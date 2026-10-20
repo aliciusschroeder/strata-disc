@@ -354,6 +354,9 @@ pub static LOCATIONS: &[LocRule] = &[
     locc("js-caches", "{local}\\deno", W, "deno cache", Safe, Delete, "deno clean", false),
     loc("js-caches", "{local}\\node-gyp\\Cache", W, "node-gyp headers", Safe, Delete),
     locc("js-caches", "{local}\\ms-playwright", W, "Playwright browsers", Review, Delete, "npx playwright uninstall --all", false),
+    LocRule { group: "js-caches", path: "{local}\\ms-playwright-go", scope: W, label: "Playwright-Go driver", safety: Safe, clean: Delete, cmd: None, admin: false,
+      what: "The Node.js runtime and Playwright package that playwright-go downloads to drive browsers; the browsers themselves are in ms-playwright.",
+      how: "Programs that call playwright.Install() download it again; otherwise run `go run github.com/playwright-community/playwright-go/cmd/playwright@latest install`.", mode: "", alts: &[], keep: &[] },
     loc("js-caches", "{home}\\.cache\\puppeteer", W, "Puppeteer browsers", Review, Delete),
     loc("js-caches", "{local}\\Cypress\\Cache", W, "Cypress binaries", Safe, Delete),
     loc("js-caches", "{local}\\electron\\Cache", W, "Electron downloads", Safe, Delete),
@@ -442,7 +445,7 @@ pub static LOCATIONS: &[LocRule] = &[
     loc("browser-caches", "{local}\\Opera Software\\*\\Cache", W, "{star} › HTTP cache", Safe, Delete),
     loc("browser-caches", "{roaming}\\Opera Software\\*\\Cache", W, "{star} › HTTP cache", Safe, Delete),
     loc("browser-caches", "{local}\\Mozilla\\Firefox\\Profiles\\*\\cache2", W, "Firefox › {star} › HTTP cache", Safe, Delete),
-    loc("browser-caches", "{local}\\ms-playwright-go", W, "Playwright-Go › Browser downloads", Safe, Delete),
+
     // GPU
     loc("gpu-caches", "{local}\\NVIDIA\\DXCache", W, "NVIDIA DirectX cache", Safe, Contents),
     loc("gpu-caches", "{local}\\NVIDIA\\GLCache", W, "NVIDIA OpenGL cache", Safe, Contents),
