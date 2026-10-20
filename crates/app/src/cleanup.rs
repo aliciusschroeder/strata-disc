@@ -118,6 +118,8 @@ pub struct Job {
     /// The trees the entries refer to (see CleanPlan::snap).
     pub snap: FxHashMap<usize, (u64, Arc<Tree>)>,
     pub keep: FxHashMap<usize, Arc<FxHashSet<u32>>>,
+    /// Paths excluded from insights: a folder swept around them leaves them.
+    pub excluded: Vec<String>,
     /// Disks of registered WSL distros and Docker Desktop: never deleted.
     pub disks: Vec<String>,
     pub user_sid: Option<String>,
@@ -256,10 +258,15 @@ pub fn execute(job: &Job) -> CleanReport {
     let elevated = platform::is_elevated();
     let sid = job.user_sid.as_deref();
     // what folders cleaned by age or contents go around: other insight items,
-    // unticked entries and virtual disks; ticked entries are swept normally
+    // unticked entries, paths excluded from insights, what an item always
+    // keeps and virtual disks; ticked entries are swept normally (an excluded
+    // path deleted by hand still goes)
     let mut protect: FxHashMap<usize, FxHashSet<u32>> = FxHashMap::default();
     for (&v, k) in &job.keep {
         protect.entry(v).or_default().extend(k.iter().copied());
+    }
+    for (&v, (_, t)) in &job.snap {
+        protect.entry(v).or_default().extend(job.excluded.iter().filter_map(|x| t.resolve(x)));
     }
     for e in job.entries.iter().filter(|e| !e.on && e.mode != Clean::Command) {
         protect.entry(e.vol).or_default().insert(e.node);
@@ -268,6 +275,9 @@ pub fn execute(job: &Job) -> CleanReport {
         if let Some(p) = protect.get_mut(&e.vol) {
             p.remove(&e.node);
         }
+    }
+    for e in job.entries.iter().filter(|e| e.on && e.mode != Clean::Command) {
+        protect.entry(e.vol).or_default().extend(e.keep.iter().copied());
     }
     let mut around: FxHashMap<usize, FxHashSet<u32>> = FxHashMap::default();
     for (&v, (_, t)) in &job.snap {
@@ -988,6 +998,7 @@ mod tests {
             group: String::new(),
             on,
             danger: None,
+            keep: Vec::new(),
         }
     }
 
@@ -1002,6 +1013,7 @@ mod tests {
             compact: vec![],
             snap,
             keep: k,
+            excluded: vec![],
             disks: vec![],
             user_sid: sid.map(String::from),
             now: NOW,
@@ -1042,6 +1054,56 @@ mod tests {
         assert_eq!(removed(&rep), vec!["C:\\Temp\\gradio".to_string(), "C:\\Temp\\old.tmp".to_string()]);
         assert_eq!(rep.freed, 4096 + 8192);
         assert_eq!(rep.gens.get(&0), Some(&1));
+    }
+
+    /// C:\\ProgramData\\…\\Packages with _Instances and a payload, and C:\\Temp
+    /// with a file and a folder to exclude.
+    fn vs_tree() -> Arc<Tree> {
+        let mut b = TreeBuilder::new(true);
+        let root = b.push(NONE, "C:", flags::DIR | flags::FS_ROOT, 0, 0, 0);
+        b.root = root;
+        let mut p = root;
+        for c in ["ProgramData", "Microsoft", "VisualStudio", "Packages"] {
+            p = b.push(p, c, flags::DIR, 0, 0, 0);
+        }
+        let inst = b.push(p, "_Instances", flags::DIR, 0, 0, 0);
+        b.push(inst, "state.json", 0, 1000, 4096, NOW);
+        let pay = b.push(p, "Foo,version=1", flags::DIR, 0, 0, 0);
+        b.push(pay, "payload.vsix", 0, 8000, 8192, NOW);
+        let temp = b.push(root, "Temp", flags::DIR, 0, 0, 0);
+        b.push(temp, "junk.tmp", 0, 1000, 4096, NOW);
+        let keep = b.push(temp, "keepme", flags::DIR, 0, 0, 0);
+        b.push(keep, "f.bin", 0, 8192, 8192, NOW);
+        Arc::new(b.finalize(TreeInfo { root_path: "C:\\".into(), ..Default::default() }))
+    }
+
+    #[test]
+    fn what_an_item_keeps_stays() {
+        let t = vs_tree();
+        let pk = "ProgramData\\Microsoft\\VisualStudio\\Packages";
+        let inst = t.resolve(&format!("{pk}\\_Instances")).unwrap();
+        // kept by the item itself, and still kept when it is also excluded from insights
+        for excluded in [vec![], vec![t.path(inst)]] {
+            let mut e = entry(&t, pk, Clean::Delete, true);
+            e.keep = vec![inst];
+            let mut j = job(&t, vec![e], &[], true, None);
+            j.excluded = excluded;
+            let rep = execute(&j);
+            assert_eq!(removed(&rep), vec![format!("C:\\{pk}\\Foo,version=1")]);
+            assert_eq!(rep.freed, 8192);
+        }
+    }
+
+    #[test]
+    fn excluded_folders_inside_a_swept_folder_stay() {
+        let t = vs_tree();
+        let mut j = job(&t, vec![entry(&t, "Temp", Clean::Contents, true)], &[], true, None);
+        j.excluded = vec!["c:\\temp\\keepme".into()];
+        assert_eq!(removed(&execute(&j)), vec!["C:\\Temp\\junk.tmp".to_string()]);
+        // an excluded folder deleted by hand still goes, also inside another excluded one
+        let mut j = job(&t, vec![entry(&t, "Temp\\keepme", Clean::Delete, true)], &[], true, None);
+        j.excluded = vec!["C:\\Temp\\keepme".into(), "C:\\Temp".into()];
+        assert_eq!(removed(&execute(&j)), vec!["C:\\Temp\\keepme".to_string()]);
     }
 
     #[test]
@@ -1251,6 +1313,7 @@ mod tests {
             group: String::new(),
             on: true,
             danger: None,
+            keep: Vec::new(),
         };
         let mut j = job(&t, vec![e(nm), e(gone)], &[], true, None);
         j.demo = false;
@@ -1343,6 +1406,7 @@ mod tests {
             group: String::new(),
             on: true,
             danger: None,
+            keep: Vec::new(),
         };
         let mut j = job(&t, vec![e], &[], true, None);
         j.demo = false;
