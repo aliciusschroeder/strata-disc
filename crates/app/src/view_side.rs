@@ -686,7 +686,7 @@ impl StrataApp {
                     self.select_keep_scope(vi, it.node);
                 }
                 let node = it.node;
-                resp.context_menu(|ui| self.node_menu(ui, t, node));
+                resp.context_menu(|ui| self.node_menu(ui, vi, t, node));
             }
             // paging: next 20, all, or back to the first few
             let rest = n - listed;

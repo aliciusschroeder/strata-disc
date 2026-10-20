@@ -1086,6 +1086,15 @@ impl StrataApp {
     // ------------------------------------------------------------------
     // Actions
 
+    /// After a collapse: a selection now hidden moves onto the row hiding it.
+    fn unhide_selection(&mut self, vi: usize) {
+        if let Some(t) = self.vols[vi].tree.clone() {
+            if let Some(row) = crate::view_center::unhide_selection(&t, &mut self.vols[vi].view) {
+                self.side_hold = self.side_hold.and_then(|h| h.after_select(vi, row));
+            }
+        }
+    }
+
     fn apply_acts(&mut self) {
         let acts = std::mem::take(&mut self.acts);
         for a in acts {
@@ -1121,6 +1130,10 @@ impl StrataApp {
                     v.selected = Some(n);
                 }
                 Act::Select(vi, n, reveal) => {
+                    // an id from another tree (another volume, a stale menu) must not index this one
+                    if self.vols[vi].tree.as_ref().is_some_and(|t| n as usize >= t.nodes.len()) {
+                        continue;
+                    }
                     if vi != self.cur {
                         self.cur = vi;
                     }
@@ -1132,12 +1145,10 @@ impl StrataApp {
                         v.multi.clear();
                         v.anchor = Some(n);
                         if reveal {
-                            let mut anc: Vec<u32> = t.ancestors(n).collect();
-                            anc.reverse();
-                            for x in anc {
-                                v.expanded.insert(x);
+                            // rows are rebuilt only when a folder actually opened
+                            if t.ancestors(n).fold(false, |grew, x| v.expanded.insert(x) | grew) {
+                                v.expand_gen += 1;
                             }
-                            v.expand_gen += 1;
                             v.scroll_to = Some(n);
                             // keep the selection visible in the treemap
                             if !t.is_ancestor(v.location, n) {
@@ -1148,7 +1159,9 @@ impl StrataApp {
                     self.tab = if self.tab == SideTab::Types { SideTab::Types } else { self.tab };
                 }
                 Act::Zoom(vi, n, from) => {
-                    if let Some(t) = self.vols[vi].tree.clone() {
+                    if let Some(t) = self.vols[vi].tree.clone().filter(|t| (n as usize) < t.nodes.len()) {
+                        // from a search result's menu on another volume: go there
+                        self.cur = vi;
                         let n = if t.is_dir(n) || t.node(n).child_count > 0 { n } else { t.parent(n).unwrap_or(t.root) };
                         let v = &mut self.vols[vi].view;
                         if v.location != n {
@@ -1157,11 +1170,9 @@ impl StrataApp {
                             v.fwd.clear();
                             v.location = n;
                             // show the new location in the tree too
-                            v.expanded.insert(n);
-                            for a in t.ancestors(n) {
-                                v.expanded.insert(a);
+                            if t.ancestors(n).fold(v.expanded.insert(n), |grew, a| v.expanded.insert(a) | grew) {
+                                v.expand_gen += 1;
                             }
-                            v.expand_gen += 1;
                             v.scroll_to = Some(n);
                             match from {
                                 Some(r) => self.start_zoom_in_anim(r),
@@ -1203,33 +1214,46 @@ impl StrataApp {
                 }
                 Act::Toggle(vi, n) => {
                     let v = &mut self.vols[vi].view;
+                    v.expand_gen += 1;
                     if !v.expanded.remove(&n) {
                         v.expanded.insert(n);
+                    } else {
+                        self.unhide_selection(vi);
                     }
-                    v.expand_gen += 1;
                 }
                 Act::ExpandWithin(vi, n) => {
-                    if let Some(t) = self.vols[vi].tree.clone() {
-                        let (dirs, capped) = crate::view_center::expand_within(&t, n, EXPAND_MAX_DIRS, EXPAND_MAX_ROWS);
+                    if let Some(t) = self.vols[vi].tree.clone().filter(|t| (n as usize) < t.nodes.len()) {
+                        let (dirs, skipped, stopped) = crate::view_center::expand_within(&t, n, EXPAND_MAX_DIRS, EXPAND_MAX_ROWS);
                         let v = &mut self.vols[vi].view;
+                        let before = v.expanded.len();
                         v.expanded.extend(t.ancestors(n));
                         v.expanded.extend(dirs.iter().copied());
-                        v.expand_gen += 1;
+                        if v.expanded.len() != before {
+                            v.expand_gen += 1;
+                        }
                         v.scroll_to = Some(n);
-                        if capped {
-                            self.toast(format!("Expanded the nearest {} folders; deeper ones stay collapsed", fmt::count(dirs.len() as u64)), false);
+                        let opened = fmt::count_of(dirs.len() as u64, "folder", "folders");
+                        if stopped {
+                            self.toast(format!("Expanded the nearest {opened}; the rest stay collapsed"), false);
+                        } else if skipped > 0 {
+                            let more = fmt::count_of(skipped as u64, "more folder stays", "more folders stay");
+                            self.toast(format!("Expanded {opened}; {more} collapsed to keep the list under {} rows", fmt::count(EXPAND_MAX_ROWS as u64)), false);
                         }
                     }
                 }
                 Act::CollapseWithin(vi, n) => {
-                    if let Some(t) = self.vols[vi].tree.clone() {
+                    if let Some(t) = self.vols[vi].tree.clone().filter(|t| (n as usize) < t.nodes.len()) {
                         let v = &mut self.vols[vi].view;
-                        v.expanded.retain(|&x| (x as usize) >= t.nodes.len() || !t.is_ancestor(n, x));
+                        let before = v.expanded.len();
                         // the top level stays open
-                        v.expanded.insert(t.root);
-                        v.expand_gen += 1;
-                        // "Collapse all" keeps the selection (or the folder now hiding it) in view
-                        v.scroll_to = Some(if n == t.root { v.selected.map_or(n, |s| crate::view_center::shown_row(&t, &v.expanded, s)) } else { n });
+                        v.expanded.retain(|&x| x == t.root || (x as usize) >= t.nodes.len() || !t.is_ancestor(n, x));
+                        if v.expanded.insert(t.root) || v.expanded.len() != before {
+                            v.expand_gen += 1;
+                        }
+                        self.unhide_selection(vi);
+                        // "Collapse all" keeps the selection in view, "within" the folder
+                        let v = &mut self.vols[vi].view;
+                        v.scroll_to = Some(if n == t.root { v.selected.unwrap_or(n) } else { n });
                     }
                 }
                 Act::SetVolume(i) => {
