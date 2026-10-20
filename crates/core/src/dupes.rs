@@ -167,6 +167,8 @@ pub fn insight(t: &Tree, groups: &[DupGroup], now: u32) -> Option<Insight> {
                     cmd: None,
                     admin: false,
                     shared: 0,
+                    mode_label: String::new(),
+                    alts: Vec::new(),
                 };
                 if let Some(id) = u.hf.as_ref().filter(|id| crate::insights::plain_token(id)) {
                     it.clean = Clean::Command;
@@ -194,6 +196,8 @@ pub fn insight(t: &Tree, groups: &[DupGroup], now: u32) -> Option<Insight> {
                 cmd: None,
                 admin: false,
                 shared: 0,
+                mode_label: String::new(),
+                alts: Vec::new(),
             });
         }
     }
@@ -224,6 +228,8 @@ pub fn insight(t: &Tree, groups: &[DupGroup], now: u32) -> Option<Insight> {
         cmd: None,
         link: None,
         score: waste as f64 * 0.5,
+        // copies on both sides of the WSL boundary are the point: never split per distro
+        distro: None,
     })
 }
 

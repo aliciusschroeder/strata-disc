@@ -775,6 +775,7 @@ pub fn build(seed: u64) -> (Tree, Env) {
         user_sid: Some("S-1-5-21-3623811015-3361044348-30300820-1001".into()),
         excluded: vec![],
         large_file: GB,
+        wsl_cards: Default::default(),
         games: [
             ("Baldurs Gate 3", "Baldur's Gate 3", 1086940u32, 231u32),
             ("Cyberpunk 2077", "Cyberpunk 2077", 1091500, 46),
