@@ -299,7 +299,20 @@ impl StrataApp {
         let mut history = false;
         let mut follow: Option<Act> = None;
         let screen_h = ctx.content_rect().height();
-        let modal = egui::Modal::new(egui::Id::unique("clean-modal"))
+        let id = egui::Id::unique("clean-modal");
+        // while reviewing, the dialog is placed for the tallest it has been, so
+        // unticking (all at once too) never moves the list away from the pointer
+        let mut area = egui::Modal::default_area(id);
+        if let Some(p) = self.plan.as_ref().filter(|p| !p.running && p.done.is_none()) {
+            let key = id.with((&p.title, p.entries.len(), p.entries.first().map(|e| &e.path)));
+            if let Some(r) = ctx.memory(|m| m.area_rect(id)) {
+                let h = ctx.data_mut(|d| *d.get_temp_mut_or_insert_with(key, || 0.0f32)).max(r.height());
+                ctx.data_mut(|d| d.insert_temp(key, h));
+                area = area.anchor(Align2::CENTER_TOP, vec2(0.0, ((screen_h - h) / 2.0).max(12.0)));
+            }
+        }
+        let modal = egui::Modal::new(id)
+            .area(area)
             .backdrop_color(Color32::from_black_alpha(if pal.dark { 150 } else { 90 }))
             .frame(egui::Frame::new().fill(pal.raised).stroke(Stroke::new(1.0, pal.border)).corner_radius(CornerRadius::same(14)).inner_margin(Margin::same(20)));
         let elevated = self.elevated;
