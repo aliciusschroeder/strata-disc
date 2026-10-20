@@ -615,6 +615,11 @@ fn delete(job: &Job, targets: &[Target], done: &mut [bool], elevated: bool, out:
     let mut win_bin: Vec<usize> = Vec::new();
     for (i, t) in targets.iter().enumerate() {
         match &t.linux {
+            Some((_, lp)) if lp.is_empty() => {
+                out.err(Some(t.entry), &t.path, "its path inside WSL is not known; kept".into());
+                prog.tick(t.bytes);
+                done[i] = true;
+            }
             Some((d, _)) => by_distro.entry(d.clone()).or_default().push(i),
             None if t.admin && !elevated => {
                 out.err(Some(t.entry), &t.path, "needs administrator rights (restart Strata as admin)".into());
