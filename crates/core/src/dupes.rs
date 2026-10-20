@@ -1,0 +1,245 @@
+//! Duplicate detection: size groups → sampled hash → full hash (within a
+//! read budget). Works across grafted WSL disks so the same model weights
+//! downloaded on Windows and inside Linux are found.
+
+use crate::fmt;
+use crate::insights::{Category, Clean, Cmd, Insight, Item, Safety};
+use crate::tree::{flags, Tree};
+use rustc_hash::FxHashMap;
+use serde::{Deserialize, Serialize};
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct DupGroup {
+    pub size: u64,
+    pub nodes: Vec<u32>,
+    /// Full-content hash verified (otherwise a sampled-hash match).
+    pub verified: bool,
+}
+
+/// Groups of at least two files with the same logical size, largest waste first.
+pub fn size_groups(t: &Tree, min: u64, max_files: usize) -> Vec<Vec<u32>> {
+    let mut by: FxHashMap<u64, Vec<u32>> = FxHashMap::default();
+    // Skip OS and app install locations: duplicates there are owned by installers.
+    let deny_win = ["windows", "program files", "program files (x86)", "$recycle.bin", "system volume information", "programdata", "recovery", "$winreagent"];
+    let deny_linux = ["usr", "lib", "lib64", "bin", "sbin", "snap", "boot", "etc", "proc", "sys"];
+    let mut skip: rustc_hash::FxHashSet<u32> = rustc_hash::FxHashSet::default();
+    for &c in t.children(t.root) {
+        if deny_win.contains(&t.name(c).to_ascii_lowercase().as_str()) {
+            skip.insert(c);
+        }
+    }
+    for g in &t.grafts {
+        for &c in t.children(g.fs_root) {
+            if deny_linux.contains(&t.name(c)) {
+                skip.insert(c);
+            }
+        }
+        if let Some(d) = t.resolve_from(g.fs_root, &["var", "lib", "docker"]) {
+            skip.insert(d);
+        }
+    }
+    let mut stack = vec![t.root];
+    let mut files: Vec<u32> = Vec::new();
+    while let Some(d) = stack.pop() {
+        for &c in t.children(d) {
+            if skip.contains(&c) {
+                continue;
+            }
+            let nd = t.node(c);
+            if nd.flags & flags::DELETED != 0 {
+                continue;
+            }
+            if nd.child_count > 0 {
+                stack.push(c);
+            }
+            if !nd.is_dir() {
+                files.push(c);
+            }
+        }
+    }
+    for id in files {
+        let nd = t.node(id);
+        if nd.size < min {
+            continue;
+        }
+        if nd.flags & (flags::LINK_DUP | flags::CLOUD | flags::VIRTUAL | flags::SYSTEM | flags::SPARSE | flags::SYMLINK | flags::CONTAINER) != 0 {
+            continue;
+        }
+        by.entry(nd.size).or_default().push(id);
+    }
+    let mut groups: Vec<Vec<u32>> = by.into_values().filter(|v| v.len() >= 2).collect();
+    groups.sort_by_key(|g| std::cmp::Reverse(t.node(g[0]).size * (g.len() as u64 - 1)));
+    let mut total = 0usize;
+    groups.retain(|g| {
+        total += g.len();
+        total <= max_files
+    });
+    groups
+}
+
+/// The folder a duplicate belongs to as a whole: a Hugging Face repo
+/// (`models--org--name`) or an LM Studio repo. `None` for loose files.
+struct Unit {
+    node: u32,
+    label: String,
+    /// `hf cache rm` id for Hugging Face repos.
+    hf: Option<String>,
+}
+
+fn unit_of(t: &Tree, n: u32) -> Option<Unit> {
+    let mut cur = t.parent(n);
+    let mut depth = 0;
+    while let Some(c) = cur {
+        let nm = t.name(c);
+        for (prefix, kind) in [("models--", "model"), ("datasets--", "dataset")] {
+            if let Some(rest) = nm.strip_prefix(prefix) {
+                let repo = rest.replacen("--", "/", 1);
+                return Some(Unit { node: c, label: repo.clone(), hf: Some(format!("{kind}/{repo}")) });
+            }
+        }
+        if nm.eq_ignore_ascii_case(".lmstudio") || nm.eq_ignore_ascii_case("lm-studio") {
+            let repo = t.parent(n)?;
+            let publisher = t.parent(repo)?;
+            return Some(Unit { node: repo, label: format!("{}/{}", t.name(publisher), t.name(repo)), hf: None });
+        }
+        depth += 1;
+        if depth > 16 {
+            break;
+        }
+        cur = t.parent(c);
+    }
+    None
+}
+
+fn side(t: &Tree, n: u32) -> String {
+    match t.graft_of(n) {
+        Some(g) => format!("WSL {}", g.distro),
+        None if t.info.linux => "Linux".into(),
+        None => "Windows".into(),
+    }
+}
+
+/// Turns confirmed groups into an insight. The copy kept is the oldest
+/// Windows copy (or the oldest overall). Copies inside a Hugging Face or
+/// LM Studio repo are listed per repo, since deleting single shards only
+/// makes the tool download them again.
+pub fn insight(t: &Tree, groups: &[DupGroup], now: u32) -> Option<Insight> {
+    let mut items: Vec<Item> = Vec::new();
+    let mut cross = 0usize;
+    let mut waste = 0u64;
+    // unit node -> (item index)
+    let mut unit_items: FxHashMap<u32, usize> = FxHashMap::default();
+    for g in groups {
+        let mut nodes: Vec<u32> = g.nodes.iter().copied().filter(|&n| t.node(n).flags & flags::DELETED == 0).collect();
+        if nodes.len() < 2 {
+            continue;
+        }
+        let has_linux = nodes.iter().any(|&n| t.node(n).flags & flags::LINUX != 0);
+        let has_win = nodes.iter().any(|&n| t.node(n).flags & flags::LINUX == 0);
+        if has_linux && has_win {
+            cross += 1;
+        }
+        nodes.sort_by_key(|&n| (t.node(n).flags & flags::LINUX != 0, t.node(n).mtime, t.path(n).len()));
+        let keep = nodes[0];
+        let keep_side = side(t, keep);
+        let how_sure = if g.verified { "identical content" } else { "same size and sampled content" };
+        for &n in &nodes[1..] {
+            let nd = t.node(n);
+            waste += nd.alloc;
+            let n_side = side(t, n);
+            if let Some(u) = unit_of(t, n) {
+                if let Some(&ix) = unit_items.get(&u.node) {
+                    let it = &mut items[ix];
+                    it.bytes += nd.alloc;
+                    it.size = it.bytes;
+                    continue;
+                }
+                let where_keep = if keep_side == n_side { "another folder".to_string() } else { keep_side.clone() };
+                let mut it = Item {
+                    node: u.node,
+                    bytes: nd.alloc,
+                    size: nd.alloc,
+                    label: format!("{} · {n_side}", u.label),
+                    note: format!("{how_sure} with the copy on {where_keep}"),
+                    mtime: t.node(u.node).mtime,
+                    selected: false,
+                    clean: Clean::Delete,
+                    cmd: None,
+                    admin: false,
+                    shared: 0,
+                };
+                if let Some(id) = u.hf.as_ref().filter(|id| crate::insights::plain_token(id)) {
+                    it.clean = Clean::Command;
+                    let shell = match t.graft_of(n) {
+                        Some(gr) => format!("wsl:{}", gr.distro),
+                        None => "powershell".into(),
+                    };
+                    it.cmd = Some(Cmd { text: format!("hf cache rm {id} -y"), shell, admin: false });
+                }
+                unit_items.insert(u.node, items.len());
+                items.push(it);
+                continue;
+            }
+            let parent = t.parent(n).map(|p| t.name(p).to_string()).unwrap_or_default();
+            let note = if n_side != keep_side { format!("{how_sure} with the copy on {keep_side}") } else { format!("{how_sure} with {}", t.rel_path(t.root, keep)) };
+            items.push(Item {
+                node: n,
+                bytes: nd.alloc,
+                size: nd.alloc,
+                label: format!("{parent} \u{203a} {}", t.name(n)),
+                note,
+                mtime: nd.mtime,
+                selected: false,
+                clean: Clean::Delete,
+                cmd: None,
+                admin: false,
+                shared: 0,
+            });
+        }
+    }
+    if items.is_empty() {
+        return None;
+    }
+    items.sort_by(|a, b| b.bytes.cmp(&a.bytes));
+    let _ = now;
+    let files: usize = groups.iter().map(|g| g.nodes.len().saturating_sub(1)).sum();
+    let repos = unit_items.len();
+    let mut summary = format!("{} wasted by {files} extra cop{}", fmt::size(waste), if files == 1 { "y" } else { "ies" });
+    if repos > 0 {
+        summary.push_str(&format!(" · {repos} model repo{} stored twice", if repos == 1 { "" } else { "s" }));
+    }
+    if cross > 0 {
+        summary.push_str(" · on both Windows and WSL");
+    }
+    Some(Insight {
+        id: "duplicates".into(),
+        title: "Duplicate files".into(),
+        summary,
+        what: "Files with identical content stored more than once. Hard links are not counted: they already share their bytes.".into(),
+        how: "Keep one copy. For models used from both Windows and WSL, keep them on one side and point the other side's cache there (for example HF_HOME); reading Windows files from WSL through /mnt/c is slower than the Linux disk. On the same NTFS volume, a hard link (`New-Item -ItemType HardLink`) keeps both paths with one copy of the bytes.".into(),
+        category: Category::Duplicates,
+        safety: Safety::Review,
+        bytes: waste,
+        items,
+        cmd: None,
+        link: None,
+        score: waste as f64 * 0.5,
+    })
+}
+
+/// Demo / fallback: groups by identical name and size (no file access).
+pub fn by_name_and_size(t: &Tree, groups: &[Vec<u32>]) -> Vec<DupGroup> {
+    let mut out = Vec::new();
+    for g in groups {
+        let mut by: FxHashMap<&str, Vec<u32>> = FxHashMap::default();
+        for &n in g {
+            by.entry(t.name(n)).or_default().push(n);
+        }
+        for (_, v) in by {
+            if v.len() >= 2 {
+                out.push(DupGroup { size: t.node(v[0]).size, nodes: v, verified: false });
+            }
+        }
+    }
+    out
+}

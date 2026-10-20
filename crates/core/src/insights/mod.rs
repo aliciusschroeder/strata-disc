@@ -1,0 +1,2381 @@
+//! Recommendation engine: turns a scanned tree into ranked, explained,
+//! hard-link-aware cleanup suggestions and a "what is this?" knowledge base.
+
+pub mod kb;
+
+use crate::fmt;
+use crate::kind::Kind;
+use crate::tree::{flags, Tree, NONE};
+use kb::{Group, LocRule, Marker, NameRule, Scope};
+use rustc_hash::{FxHashMap, FxHashSet};
+use serde::{Deserialize, Serialize};
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, PartialOrd, Ord, Serialize, Deserialize)]
+pub enum Safety {
+    /// Regenerated automatically by the owning tool; deleting is harmless.
+    Safe,
+    /// Recreated by reinstalling or rebuilding (a command away).
+    Rebuild,
+    /// Possibly valuable: look before deleting.
+    Review,
+    /// Not directly deletable; settings or commands only.
+    Info,
+}
+
+impl Safety {
+    pub fn label(self) -> &'static str {
+        match self {
+            Safety::Safe => "Safe to clean",
+            Safety::Rebuild => "Rebuildable",
+            Safety::Review => "Review first",
+            Safety::Info => "Good to know",
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, PartialOrd, Ord, Serialize, Deserialize)]
+pub enum Category {
+    DevArtifacts,
+    PackageCaches,
+    AiModels,
+    AppCaches,
+    System,
+    Wsl,
+    Downloads,
+    Duplicates,
+    ColdData,
+    Growth,
+    LargeFiles,
+    VirtualMachines,
+    Games,
+}
+
+impl Category {
+    pub fn label(self) -> &'static str {
+        match self {
+            Category::DevArtifacts => "Build artifacts & dependencies",
+            Category::PackageCaches => "Package & tool caches",
+            Category::AiModels => "AI models & datasets",
+            Category::AppCaches => "App & browser caches",
+            Category::System => "Windows",
+            Category::Wsl => "WSL & Docker",
+            Category::Downloads => "Downloads",
+            Category::Duplicates => "Duplicates",
+            Category::ColdData => "Cold data",
+            Category::Growth => "Growth",
+            Category::LargeFiles => "Large files",
+            Category::VirtualMachines => "Virtual machines & emulators",
+            Category::Games => "Games",
+        }
+    }
+}
+
+/// How an item is cleaned.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub enum Clean {
+    /// Delete the node (file or whole folder).
+    Delete,
+    /// Delete everything inside the folder, keep the folder.
+    Contents,
+    /// Delete direct children older than N days.
+    OlderThan(u32),
+    /// Only a command can clean this properly.
+    Command,
+    /// Nothing to delete.
+    None,
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct Item {
+    pub node: u32,
+    /// Bytes deleting this would actually free (hard-link aware).
+    pub bytes: u64,
+    /// Allocated size as displayed in the tree.
+    pub size: u64,
+    pub label: String,
+    pub note: String,
+    /// Last activity (minutes since epoch).
+    pub mtime: u32,
+    pub selected: bool,
+    pub clean: Clean,
+    /// Specific command for this item (overrides the group command).
+    pub cmd: Option<Cmd>,
+    /// Deleting needs administrator rights.
+    pub admin: bool,
+    /// Bytes inside that are hard links shared with other places (not freed).
+    pub shared: u64,
+}
+
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct Cmd {
+    /// What the user sees on the button / copies.
+    pub text: String,
+    /// "powershell" (Windows) or "wsl:<distro>" (Linux shell inside a distro).
+    pub shell: String,
+    pub admin: bool,
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct Insight {
+    pub id: String,
+    pub title: String,
+    pub summary: String,
+    pub what: String,
+    pub how: String,
+    pub category: Category,
+    pub safety: Safety,
+    pub bytes: u64,
+    pub items: Vec<Item>,
+    pub cmd: Option<Cmd>,
+    /// ms-settings: URI or URL with the right switch.
+    pub link: Option<(String, String)>,
+    /// Ranking score (bytes adjusted by safety).
+    pub score: f64,
+}
+
+impl Insight {
+    pub fn selected_bytes(&self) -> u64 {
+        self.items.iter().filter(|i| i.selected).map(|i| i.bytes).sum()
+    }
+}
+
+#[derive(Clone, Debug, Default, Serialize, Deserialize)]
+pub struct WslDistro {
+    pub name: String,
+    pub vhdx: String,
+    pub version: u8,
+    pub running: bool,
+    pub default: bool,
+    pub sparse: Option<bool>,
+}
+
+#[derive(Clone, Debug, Default, Serialize, Deserialize)]
+pub struct DockerDf {
+    pub images: u64,
+    pub images_reclaimable: u64,
+    pub containers: u64,
+    pub containers_reclaimable: u64,
+    pub volumes: u64,
+    pub volumes_reclaimable: u64,
+    pub build_cache: u64,
+    pub build_cache_reclaimable: u64,
+}
+
+#[derive(Clone, Debug, Default)]
+pub struct Env {
+    pub now: u32,
+    pub ram_bytes: u64,
+    pub wsl: Vec<WslDistro>,
+    pub docker: Option<DockerDf>,
+    /// Minimum bytes for a group to be reported.
+    pub min_bytes: u64,
+    /// Windows user profile folder name of the person running the app.
+    pub user: Option<String>,
+    /// String SID of the person running the app (names their Recycle Bin folder).
+    pub user_sid: Option<String>,
+    /// Paths (lowercase, as shown) the user excluded from insights.
+    pub excluded: Vec<String>,
+    /// Large-file threshold.
+    pub large_file: u64,
+    /// Installed Steam games from the library manifests (read by the app).
+    pub games: Vec<Game>,
+}
+
+/// One installed Steam game, from `steamapps/appmanifest_<appid>.acf`.
+#[derive(Clone, Debug, Default, Serialize, Deserialize)]
+pub struct Game {
+    /// The library's `steamapps` folder.
+    pub library: String,
+    pub installdir: String,
+    pub appid: u32,
+    pub name: String,
+    /// Unix seconds; 0 when Steam has not recorded a play.
+    pub last_played: i64,
+}
+
+const DAY: u32 = 60 * 24;
+
+/// Per-profile template variables (Windows) or home dirs (Linux).
+#[derive(Clone, Debug)]
+struct Profile {
+    /// Node of the home directory.
+    home: u32,
+    local: Option<u32>,
+    roaming: Option<u32>,
+    temp: Option<u32>,
+    name: String,
+}
+
+struct Ctx<'a> {
+    t: &'a Tree,
+    env: &'a Env,
+    windows_root: Option<u32>,
+    profiles: Vec<Profile>,
+    /// For each Linux filesystem root: (fs_root, distro, homes)
+    linux: Vec<(u32, String, Vec<Profile>)>,
+    claimed: FxHashSet<u32>,
+    /// Hugging Face hub caches found anywhere on the volume.
+    hubs: Vec<u32>,
+    /// Docker Desktop is installed (its distro or data disk exists).
+    docker_desktop: bool,
+    groups: FxHashMap<&'static str, Vec<Item>>,
+    extra: Vec<Insight>,
+    /// node -> knowledge reference, for explain()
+    pub known: FxHashMap<u32, Known>,
+}
+
+#[derive(Clone, Copy, Debug)]
+pub enum Known {
+    Loc(usize),
+    Name(usize),
+}
+
+/// Result of analysis: ranked insights plus a node → rule index.
+#[derive(Default, Clone)]
+pub struct Analysis {
+    pub insights: Vec<Insight>,
+    pub known: FxHashMap<u32, Known>,
+    pub ms: u64,
+}
+
+pub fn analyze(t: &Tree, env: &Env) -> Analysis {
+    let t0 = std::time::Instant::now();
+    let mut cx = Ctx {
+        t,
+        env,
+        windows_root: None,
+        profiles: Vec::new(),
+        linux: Vec::new(),
+        claimed: FxHashSet::default(),
+        hubs: Vec::new(),
+        docker_desktop: env.wsl.iter().any(|d| d.name.eq_ignore_ascii_case("docker-desktop")),
+        groups: FxHashMap::default(),
+        extra: Vec::new(),
+        known: FxHashMap::default(),
+    };
+    cx.discover();
+    cx.location_rules();
+    cx.name_rules();
+    cx.special();
+    let mut out = cx.finish();
+    out.ms = t0.elapsed().as_millis() as u64;
+    out
+}
+
+fn lower(s: &str) -> String {
+    s.to_ascii_lowercase()
+}
+
+/// Simple glob for one path component: '*' matches any run of characters.
+pub fn glob_match(pat: &str, name: &str) -> bool {
+    let p = pat.as_bytes();
+    let n = name.as_bytes();
+    let (mut pi, mut ni, mut star, mut mark) = (0usize, 0usize, usize::MAX, 0usize);
+    while ni < n.len() {
+        if pi < p.len() && (p[pi] == b'?' || p[pi].eq_ignore_ascii_case(&n[ni])) {
+            pi += 1;
+            ni += 1;
+        } else if pi < p.len() && p[pi] == b'*' {
+            star = pi;
+            mark = ni;
+            pi += 1;
+        } else if star != usize::MAX {
+            pi = star + 1;
+            mark += 1;
+            ni = mark;
+        } else {
+            return false;
+        }
+    }
+    while pi < p.len() && p[pi] == b'*' {
+        pi += 1;
+    }
+    pi == p.len()
+}
+
+impl<'a> Ctx<'a> {
+    fn live(&self, id: u32) -> bool {
+        self.t.node(id).flags & (flags::DELETED | flags::VIRTUAL) == 0
+    }
+
+    fn excluded(&self, id: u32) -> bool {
+        if self.env.excluded.is_empty() {
+            return false;
+        }
+        let p = lower(&self.t.path(id));
+        // the folder itself or anything inside it ("…\\web" does not exclude "…\\webapp")
+        self.env.excluded.iter().any(|e| {
+            let e = e.trim_end_matches(['\\', '/']);
+            p.starts_with(e) && p[e.len()..].chars().next().is_none_or(|c| c == '\\' || c == '/')
+        })
+    }
+
+    /// Finds Windows profiles and Linux homes.
+    fn discover(&mut self) {
+        let t = self.t;
+        if !t.info.linux {
+            if let Some(w) = t.find_child_ci(t.root, "Windows") {
+                if t.find_child_ci(w, "System32").is_some() {
+                    self.windows_root = Some(w);
+                }
+            }
+            if let Some(users) = t.find_child_ci(t.root, "Users") {
+                for &u in t.children(users) {
+                    let nm = t.name(u);
+                    let ln = lower(nm);
+                    if !t.is_dir(u) || matches!(ln.as_str(), "public" | "default" | "default user" | "all users") {
+                        continue;
+                    }
+                    let appdata = t.find_child_ci(u, "AppData");
+                    let local = appdata.and_then(|a| t.find_child_ci(a, "Local"));
+                    let roaming = appdata.and_then(|a| t.find_child_ci(a, "Roaming"));
+                    let temp = local.and_then(|l| t.find_child_ci(l, "Temp"));
+                    if appdata.is_none() && t.node(u).alloc < (1 << 20) {
+                        continue;
+                    }
+                    self.profiles.push(Profile { home: u, local, roaming, temp, name: nm.to_string() });
+                }
+                // the current user first
+                if let Some(me) = &self.env.user {
+                    self.profiles.sort_by_key(|p| !p.name.eq_ignore_ascii_case(me));
+                }
+            }
+        }
+        // Linux roots: native Linux tree or grafted disks
+        let mut roots: Vec<(u32, String)> = Vec::new();
+        if t.info.linux {
+            roots.push((t.root, t.info.label.clone()));
+        }
+        for g in &t.grafts {
+            roots.push((g.fs_root, g.distro.clone()));
+        }
+        for (r, distro) in roots {
+            let mut homes = Vec::new();
+            if let Some(h) = t.find_child_exact(r, "home") {
+                for &u in t.children(h) {
+                    if t.is_dir(u) {
+                        homes.push(Profile { home: u, local: None, roaming: None, temp: None, name: t.name(u).to_string() });
+                    }
+                }
+            }
+            if let Some(rt) = t.find_child_exact(r, "root") {
+                homes.push(Profile { home: rt, local: None, roaming: None, temp: None, name: "root".into() });
+            }
+            self.linux.push((r, distro, homes));
+        }
+    }
+
+    /// Resolves a template to nodes; supports '*' components.
+    fn resolve_template(&self, tpl: &str, scope: Scope) -> Vec<(u32, Option<String>)> {
+        self.resolve_template_star(tpl, scope).into_iter().map(|(n, w, _)| (n, w)).collect()
+    }
+
+    /// Like `resolve_template`, also returning the name matched by the first wildcard.
+    fn resolve_template_star(&self, tpl: &str, scope: Scope) -> Vec<(u32, Option<String>, Option<String>)> {
+        let t = self.t;
+        let mut starts: Vec<(u32, Option<String>)> = Vec::new();
+        let (head, rest) = match tpl.find(['\\', '/']) {
+            Some(i) => (&tpl[..i], &tpl[i + 1..]),
+            None => (tpl, ""),
+        };
+        match (scope, head) {
+            (Scope::Windows, "{home}") => starts.extend(self.profiles.iter().map(|p| (p.home, Some(p.name.clone())))),
+            (Scope::Windows, "{local}") => starts.extend(self.profiles.iter().filter_map(|p| p.local.map(|l| (l, Some(p.name.clone()))))),
+            (Scope::Windows, "{roaming}") => starts.extend(self.profiles.iter().filter_map(|p| p.roaming.map(|l| (l, Some(p.name.clone()))))),
+            (Scope::Windows, "{temp}") => starts.extend(self.profiles.iter().filter_map(|p| p.temp.map(|l| (l, Some(p.name.clone()))))),
+            (Scope::Windows, "{windir}") => {
+                if let Some(w) = self.windows_root {
+                    starts.push((w, None));
+                }
+            }
+            (Scope::Windows, "{pd}") => {
+                if self.windows_root.is_some() {
+                    if let Some(p) = t.find_child_ci(t.root, "ProgramData") {
+                        starts.push((p, None));
+                    }
+                }
+            }
+            (Scope::Windows, "{sys}") => {
+                if self.windows_root.is_some() {
+                    starts.push((t.root, None));
+                }
+            }
+            (Scope::Windows, "{root}") => {
+                if !t.info.linux {
+                    starts.push((t.root, None));
+                }
+            }
+            (Scope::Windows, "{pf}") => {
+                if let Some(p) = t.find_child_ci(t.root, "Program Files") {
+                    starts.push((p, None));
+                }
+            }
+            (Scope::Linux, "~") => {
+                let many = self.linux.len() > 1;
+                for (_, distro, homes) in &self.linux {
+                    let users = homes.iter().filter(|h| h.name != "root").count() > 1;
+                    starts.extend(homes.iter().map(|h| {
+                        let who = match (many, users) {
+                            (true, true) => format!("WSL {distro} · {}", h.name),
+                            (true, false) => format!("WSL {distro}"),
+                            (false, true) => h.name.clone(),
+                            (false, false) => String::new(),
+                        };
+                        (h.home, Some(who))
+                    }));
+                }
+            }
+            (Scope::Linux, "") => {
+                let many = self.linux.len() > 1;
+                for (r, distro, _) in &self.linux {
+                    starts.push((*r, Some(if many { format!("WSL {distro}") } else { String::new() })));
+                }
+            }
+            _ => return Vec::new(),
+        }
+        let mut cur: Vec<(u32, Option<String>, Option<String>)> = starts.into_iter().map(|(n, w)| (n, w, None)).collect();
+        if rest.is_empty() {
+            return cur;
+        }
+        let comps: Vec<&str> = rest.split(['\\', '/']).filter(|c| !c.is_empty()).collect();
+        for c in comps {
+            let mut next = Vec::new();
+            for (n, who, star) in cur {
+                if c.contains('*') || c.contains('?') {
+                    for &ch in t.children(n) {
+                        if self.live(ch) && glob_match(c, t.name(ch)) {
+                            let st = star.clone().or_else(|| Some(t.name(ch).to_string()));
+                            next.push((ch, who.clone(), st));
+                        }
+                    }
+                } else if let Some(ch) = t.find_child_ci(n, c) {
+                    next.push((ch, who, star));
+                }
+            }
+            cur = next;
+            if cur.is_empty() {
+                break;
+            }
+        }
+        cur
+    }
+
+    fn item(&self, node: u32, clean: Clean, label: String, note: String, selected: bool) -> Item {
+        let t = self.t;
+        let nd = t.node(node);
+        let bytes = match &clean {
+            Clean::OlderThan(days) => older_than(t, node, *days, self.env.now).into_iter().map(|c| t.exclusive_alloc(c)).sum(),
+            Clean::None => 0,
+            _ => t.exclusive_alloc(node),
+        };
+        let shared = match clean {
+            Clean::Delete | Clean::Contents => nd.alloc.saturating_sub(bytes),
+            _ => 0,
+        };
+        Item { node, bytes, size: nd.alloc, label, note, mtime: nd.mtime, selected, clean, cmd: None, admin: false, shared }
+    }
+
+    fn location_rules(&mut self) {
+        for (ri, r) in kb::LOCATIONS.iter().enumerate() {
+            if r.scope == Scope::Linux && self.linux.is_empty() {
+                continue;
+            }
+            if r.scope == Scope::Windows && (self.t.info.linux) {
+                continue;
+            }
+            let hits = self.resolve_template_star(r.path, r.scope);
+            for (node, who, star) in hits {
+                if !self.live(node) || self.claimed.contains(&node) || self.excluded(node) {
+                    continue;
+                }
+                if r.group == "user-scratch" && !scratch_name(self.t.name(node)) {
+                    continue;
+                }
+                self.known.entry(node).or_insert(Known::Loc(ri));
+                if r.group.is_empty() {
+                    continue; // knowledge only
+                }
+                let it = self.loc_item(r, node, who, star);
+                if it.bytes == 0 && it.size == 0 {
+                    continue;
+                }
+                self.claim(node);
+                self.groups.entry(r.group).or_default().push(it);
+            }
+        }
+    }
+
+    fn loc_item(&self, r: &LocRule, node: u32, who: Option<String>, star: Option<String>) -> Item {
+        let label = if !r.label.is_empty() {
+            r.label.to_string()
+        } else if r.path.contains('*') {
+            let nm = self.t.name(node);
+            match star {
+                Some(st) if st != nm => format!("{st} \u{203a} {nm}"),
+                _ => nm.to_string(),
+            }
+        } else {
+            self.t.name(node).to_string()
+        };
+        let mut note = String::new();
+        if let Some(w) = who {
+            if r.scope == Scope::Linux || self.profiles.len() > 1 {
+                note = w;
+            }
+        }
+        let idle_days = self.env.now.saturating_sub(self.t.node(node).mtime) / DAY;
+        let selected = match r.safety {
+            Safety::Safe => r.clean != Clean::None,
+            Safety::Rebuild => idle_days >= 60,
+            _ => false,
+        };
+        let mut it = self.item(node, r.clean.clone(), label, note, selected);
+        it.admin = r.admin;
+        if let Some(c) = r.cmd.filter(|c| !c.is_empty()) {
+            let shell = if r.scope == Scope::Linux { format!("wsl:{}", self.distro_of(node).unwrap_or_default()) } else { "powershell".to_string() };
+            let text = c.replace("{name}", self.t.name(node));
+            it.cmd = Some(Cmd { text, shell, admin: r.admin });
+        }
+        it
+    }
+
+    fn distro_of(&self, node: u32) -> Option<String> {
+        if self.t.info.linux {
+            return Some(self.t.info.label.clone());
+        }
+        self.t.graft_of(node).map(|g| g.distro.clone())
+    }
+
+    fn claim(&mut self, node: u32) {
+        self.claimed.insert(node);
+    }
+
+    fn is_claimed_or_inside(&self, node: u32) -> bool {
+        if self.claimed.is_empty() {
+            return false;
+        }
+        let mut cur = Some(node);
+        while let Some(c) = cur {
+            if self.claimed.contains(&c) {
+                return true;
+            }
+            cur = self.t.parent(c);
+        }
+        false
+    }
+
+    fn has_sibling(&self, dir: u32, names: &[&str]) -> bool {
+        let Some(p) = self.t.parent(dir) else { return false };
+        self.t.children(p).iter().any(|&c| names.iter().any(|n| self.t.name(c).eq_ignore_ascii_case(n)))
+    }
+
+    fn has_sibling_ext(&self, dir: u32, exts: &[&str]) -> bool {
+        let Some(p) = self.t.parent(dir) else { return false };
+        self.t.children(p).iter().any(|&c| {
+            let nm = self.t.name(c);
+            exts.iter().any(|e| nm.len() > e.len() && nm[nm.len() - e.len()..].eq_ignore_ascii_case(e))
+        })
+    }
+
+    fn has_child(&self, dir: u32, names: &[&str]) -> bool {
+        self.t.children(dir).iter().any(|&c| names.iter().any(|n| glob_match(n, self.t.name(c))))
+    }
+
+    fn marker_ok(&self, dir: u32, m: &Marker) -> bool {
+        match m {
+            Marker::None => true,
+            Marker::Sibling(n) => self.has_sibling(dir, n),
+            Marker::SiblingExt(e) => self.has_sibling_ext(dir, e),
+            Marker::Child(n) => self.has_child(dir, n),
+            Marker::SiblingOrChild(s, c) => self.has_sibling(dir, s) || self.has_child(dir, c),
+            Marker::SiblingAndChild(s, c) => self.has_sibling(dir, s) && self.has_child(dir, c),
+            Marker::Parent(n) => self.t.parent(dir).map(|p| n.iter().any(|x| self.t.name(p).eq_ignore_ascii_case(x))).unwrap_or(false),
+        }
+    }
+
+    /// Project activity: newest file in the project outside artifact folders.
+    fn project_activity(&self, artifact: u32) -> u32 {
+        let t = self.t;
+        let Some(p) = t.parent(artifact) else { return t.node(artifact).mtime };
+        let mut m = 0u32;
+        for &c in t.children(p) {
+            if c == artifact {
+                continue;
+            }
+            let ln = lower(t.name(c));
+            if kb::ARTIFACT_NAMES.contains(&ln.as_str()) {
+                continue;
+            }
+            m = m.max(t.node(c).mtime);
+        }
+        if m == 0 {
+            t.node(artifact).mtime
+        } else {
+            m
+        }
+    }
+
+    /// Folders the name rules never look into: the OS, installed programs,
+    /// global package installs and editor extensions, where a matching name
+    /// (node_modules next to package.json, __pycache__…) belongs to software
+    /// that would break if it were deleted.
+    fn no_descend(&self) -> FxHashSet<u32> {
+        let t = self.t;
+        let mut skip = FxHashSet::default();
+        if !t.info.linux {
+            for n in [
+                "Windows",
+                "Program Files",
+                "Program Files (x86)",
+                "ProgramData",
+                "$Recycle.Bin",
+                "System Volume Information",
+                "Recovery",
+                "$WinREAgent",
+                "Windows.old",
+                "$Windows.~BT",
+                "$Windows.~WS",
+            ] {
+                if let Some(c) = t.find_child_ci(t.root, n) {
+                    skip.insert(c);
+                }
+            }
+            for p in &self.profiles {
+                for rel in [
+                    &["AppData", "Local", "Programs"][..],
+                    &["AppData", "Local", "Microsoft"],
+                    &["AppData", "Local", "nvm"],
+                    &["AppData", "Local", "Volta"],
+                    &["AppData", "Local", "pnpm"],
+                    &["AppData", "Local", "JetBrains"],
+                    &["AppData", "Roaming", "npm"],
+                    &["AppData", "Roaming", "nvm"],
+                    &[".vscode", "extensions"],
+                    &[".vscode-insiders", "extensions"],
+                    &[".cursor", "extensions"],
+                    &[".windsurf", "extensions"],
+                    &[".antigravity", "extensions"],
+                    &["scoop", "apps"],
+                    &[".rustup"],
+                    &[".nvm"],
+                    &[".volta"],
+                    &[".bun", "install", "global"],
+                    &[".pyenv"],
+                ] {
+                    if let Some(n) = t.resolve_from(p.home, rel) {
+                        skip.insert(n);
+                    }
+                }
+            }
+        }
+        for (root, _, homes) in &self.linux {
+            for n in ["usr", "lib", "lib32", "lib64", "bin", "sbin", "snap", "boot", "etc", "proc", "sys", "dev", "run", "opt", "mnt", "srv"] {
+                if let Some(c) = t.find_child_exact(*root, n) {
+                    skip.insert(c);
+                }
+            }
+            if let Some(c) = t.resolve_from(*root, &["var", "lib"]) {
+                skip.insert(c);
+            }
+            for h in homes {
+                for rel in [
+                    &[".nvm"][..],
+                    &[".npm-global"],
+                    &[".local", "lib"],
+                    &[".local", "share", "pnpm", "global"],
+                    &[".local", "share", "JetBrains"],
+                    &[".bun", "install", "global"],
+                    &[".vscode-server", "extensions"],
+                    &[".vscode-server-insiders", "extensions"],
+                    &[".cursor-server"],
+                    &[".windsurf-server"],
+                    &[".rustup"],
+                    &[".pyenv"],
+                    &[".volta"],
+                    &[".deno"],
+                ] {
+                    if let Some(n) = t.resolve_from(h.home, rel) {
+                        skip.insert(n);
+                    }
+                }
+            }
+        }
+        skip
+    }
+
+    fn name_rules(&mut self) {
+        let t = self.t;
+        let mut by_name: FxHashMap<&'static str, Vec<usize>> = FxHashMap::default();
+        for (i, r) in kb::NAMES.iter().enumerate() {
+            for n in r.names {
+                by_name.entry(n).or_default().push(i);
+            }
+        }
+        let venv_rule = kb::NAMES.iter().position(|r| r.group == "python-venv");
+        let skip = self.no_descend();
+        // iterative DFS over directories (and virtual disks with a grafted filesystem)
+        let mut stack: Vec<u32> = vec![t.root];
+        let mut lname = String::with_capacity(64);
+        while let Some(d) = stack.pop() {
+            let nd = t.node(d);
+            if nd.flags & (flags::DELETED | flags::MOUNT) != 0 {
+                continue;
+            }
+            for &c in t.children(d) {
+                let cn = t.node(c);
+                let container = cn.flags & flags::CONTAINER != 0;
+                if (!cn.is_dir() && !container) || cn.flags & (flags::DELETED | flags::REPARSE | flags::VIRTUAL) != 0 {
+                    continue;
+                }
+                if skip.contains(&c) || self.claimed.contains(&c) {
+                    continue;
+                }
+                if container {
+                    stack.push(c);
+                    continue;
+                }
+                lname.clear();
+                lname.push_str(t.name(c));
+                lname.make_ascii_lowercase();
+                // Hugging Face hub anywhere (HF_HOME / HF_HUB_CACHE moved to another drive)
+                if is_hf_hub(t, c) {
+                    self.hubs.push(c);
+                    continue;
+                }
+                let mut matched = false;
+                let mut rules: Vec<usize> = by_name.get(lname.as_str()).cloned().unwrap_or_default();
+                if rules.is_empty() {
+                    if let Some(v) = venv_rule {
+                        if cn.child_count > 0 && t.children(c).iter().any(|&k| t.name_bytes(k).eq_ignore_ascii_case(b"pyvenv.cfg")) {
+                            rules.push(v);
+                        }
+                    }
+                }
+                for ri in rules {
+                    let r = &kb::NAMES[ri];
+                    let marker_ok = if r.group == "python-venv" { self.has_child(c, &["pyvenv.cfg"]) } else { self.marker_ok(c, &r.marker) };
+                    if !marker_ok {
+                        continue;
+                    }
+                    if self.excluded(c) {
+                        matched = true;
+                        break;
+                    }
+                    self.known.entry(c).or_insert(Known::Name(ri));
+                    if cn.alloc < r.min_item {
+                        // too small to report; keep looking inside
+                        break;
+                    }
+                    let it = self.name_item(r, c);
+                    self.groups.entry(r.group).or_default().push(it);
+                    self.claimed.insert(c);
+                    matched = true;
+                    break;
+                }
+                if !matched && cn.child_count > 0 {
+                    stack.push(c);
+                }
+            }
+        }
+    }
+
+    fn name_item(&self, r: &NameRule, node: u32) -> Item {
+        let t = self.t;
+        let act = if r.project { self.project_activity(node) } else { t.node(node).mtime };
+        let idle_days = self.env.now.saturating_sub(act) / DAY;
+        let project = t.parent(node).map(|p| t.name(p).to_string()).unwrap_or_default();
+        let label = if r.project { project } else { t.name(node).to_string() };
+        let note = if act == 0 {
+            String::new()
+        } else if r.project {
+            format!("project touched {}", fmt::age(act, self.env.now))
+        } else {
+            format!("modified {}", fmt::age(act, self.env.now))
+        };
+        let selected = match r.safety {
+            Safety::Safe => true,
+            Safety::Rebuild => idle_days >= 60,
+            _ => false,
+        };
+        let mut it = self.item(node, r.clean.clone(), label, note, selected);
+        it.mtime = act;
+        it
+    }
+
+    /// Removes bytes of items nested inside other items from the outer item,
+    /// so totals never double count (e.g. a node_modules inside a scratch folder).
+    fn dedupe_nested(&mut self) {
+        let t = self.t;
+        let mut idx: FxHashMap<u32, (u8, usize, usize)> = FxHashMap::default();
+        let mut keys: Vec<&'static str> = self.groups.keys().copied().collect();
+        keys.sort();
+        for (gi, k) in keys.iter().enumerate() {
+            for (ii, it) in self.groups[k].iter().enumerate() {
+                idx.entry(it.node).or_insert((0, gi, ii));
+            }
+        }
+        for (ei, ins) in self.extra.iter().enumerate() {
+            if ins.category == Category::LargeFiles {
+                continue;
+            }
+            for (ii, it) in ins.items.iter().enumerate() {
+                idx.entry(it.node).or_insert((1, ei, ii));
+            }
+        }
+        let mut deductions: Vec<((u8, usize, usize), u64)> = Vec::new();
+        for (&node, &loc) in &idx {
+            let bytes = self.item_at(&keys, loc).map(|i| i.bytes).unwrap_or(0);
+            if bytes == 0 {
+                continue;
+            }
+            let mut prev = node;
+            let mut cur = t.parent(node);
+            while let Some(a) = cur {
+                if let Some(&outer) = idx.get(&a) {
+                    if let Some(oi) = self.item_at(&keys, outer) {
+                        let applies = match oi.clean {
+                            Clean::Delete | Clean::Contents => true,
+                            Clean::OlderThan(days) => t.node(prev).mtime < self.env.now.saturating_sub(days * DAY),
+                            _ => false,
+                        };
+                        if applies {
+                            deductions.push((outer, bytes));
+                        }
+                    }
+                    break;
+                }
+                prev = a;
+                cur = t.parent(a);
+            }
+        }
+        for (loc, b) in deductions {
+            let it = match loc.0 {
+                0 => self.groups.get_mut(keys[loc.1]).and_then(|v| v.get_mut(loc.2)),
+                _ => self.extra.get_mut(loc.1).and_then(|i| i.items.get_mut(loc.2)),
+            };
+            if let Some(it) = it {
+                it.bytes = it.bytes.saturating_sub(b);
+            }
+        }
+        for ins in self.extra.iter_mut() {
+            if ins.category != Category::LargeFiles && ins.items.iter().all(|i| i.clean != Clean::Command) {
+                let sel: u64 = ins.items.iter().filter(|i| i.selected).map(|i| i.bytes).sum();
+                let all: u64 = ins.items.iter().map(|i| i.bytes).sum();
+                if ins.bytes > 0 {
+                    let _ = sel;
+                    ins.bytes = all;
+                }
+            }
+        }
+    }
+
+    fn item_at(&self, keys: &[&'static str], loc: (u8, usize, usize)) -> Option<&Item> {
+        match loc.0 {
+            0 => self.groups.get(keys[loc.1]).and_then(|v| v.get(loc.2)),
+            _ => self.extra.get(loc.1).and_then(|i| i.items.get(loc.2)),
+        }
+    }
+
+    fn finish(mut self) -> Analysis {
+        self.dedupe_nested();
+        let mut out: Vec<Insight> = Vec::new();
+        let min = self.env.min_bytes.max(1);
+        let groups = std::mem::take(&mut self.groups);
+        for (gid, mut items) in groups {
+            let Some(g) = kb::GROUPS.iter().find(|g| g.id == gid) else { continue };
+            // a folder already emptied leaves only its own few KB behind
+            items.retain(|i| i.size > 0 && (matches!(i.clean, Clean::None | Clean::Command) || i.bytes >= 1 << 20));
+            if items.is_empty() {
+                continue;
+            }
+            items.sort_by(|a, b| b.bytes.cmp(&a.bytes).then(b.size.cmp(&a.size)));
+            let bytes: u64 = items.iter().map(|i| i.bytes).sum();
+            let size: u64 = items.iter().map(|i| i.size).sum();
+            if size < min && g.safety != Safety::Info {
+                continue;
+            }
+            let summary = group_summary(g, &items, self.env.now);
+            let linux_shell = items.first().and_then(|i| self.distro_of(i.node)).map(|d| format!("wsl:{d}"));
+            let shell = match (&linux_shell, g.cat) {
+                (Some(l), Category::Wsl) => l.clone(),
+                _ => g.shell.to_string(),
+            };
+            let cmd = g.cmd.map(|c| Cmd { text: c.to_string(), shell: shell.clone(), admin: g.admin });
+            out.push(Insight {
+                id: g.id.to_string(),
+                title: g.title.to_string(),
+                summary,
+                what: g.what.to_string(),
+                how: g.how.to_string(),
+                category: g.cat,
+                safety: g.safety,
+                bytes,
+                items,
+                cmd,
+                link: g.link.map(|(a, b)| (a.to_string(), b.to_string())),
+                score: 0.0,
+            });
+        }
+        out.extend(self.extra.drain(..));
+        if self.docker_desktop {
+            // With Docker Desktop's WSL integration the distro's `docker` talks to
+            // Docker Desktop, so /var/lib/docker belongs to a separate engine.
+            for i in out.iter_mut().filter(|i| i.id == "docker-linux") {
+                i.title = "Leftover Docker Engine data inside WSL".into();
+                i.what = "Data of a Docker Engine installed inside the distro. Docker Desktop is installed too, and the `docker` command in WSL talks to Docker Desktop, so this engine is usually a leftover.".into();
+                i.how = "Check with `systemctl is-active docker`. If it is inactive: `apt purge docker-ce docker-ce-cli containerd.io`, then delete /var/lib/docker and /var/lib/containerd. Running `docker system prune` here would prune Docker Desktop instead.".into();
+                i.cmd = None;
+                for it in i.items.iter_mut() {
+                    it.cmd = None;
+                    it.clean = Clean::Delete;
+                    it.selected = false;
+                    it.note = "only if the engine above is not in use".into();
+                }
+            }
+        }
+        for i in out.iter_mut() {
+            let w = match i.safety {
+                Safety::Safe => 1.0,
+                Safety::Rebuild => 0.8,
+                Safety::Review => 0.5,
+                Safety::Info => 0.3,
+            };
+            i.score = i.bytes.max(i.items.iter().map(|x| x.size).sum::<u64>() / 4) as f64 * w;
+        }
+        out.sort_by(|a, b| b.score.partial_cmp(&a.score).unwrap_or(std::cmp::Ordering::Equal));
+        Analysis { insights: out, known: self.known, ms: 0 }
+    }
+
+    // ------------------------------------------------------------------
+    // Special analyzers
+    // ------------------------------------------------------------------
+
+    fn special(&mut self) {
+        self.wsl_disks();
+        self.windows_specials();
+        self.model_caches();
+        self.toolchains();
+        self.downloads();
+        self.large_files();
+        self.cold_data();
+        self.games();
+        self.linux_specials();
+    }
+
+    fn push(&mut self, ins: Insight) {
+        if ins.bytes > 0 || ins.safety == Safety::Info || !ins.items.is_empty() {
+            self.extra.push(ins);
+        }
+    }
+
+    fn mk(&self, id: &str, title: String, cat: Category, safety: Safety, what: &str, how: &str) -> Insight {
+        Insight {
+            id: id.to_string(),
+            title,
+            summary: String::new(),
+            what: what.to_string(),
+            how: how.to_string(),
+            category: cat,
+            safety,
+            bytes: 0,
+            items: Vec::new(),
+            cmd: None,
+            link: None,
+            score: 0.0,
+        }
+    }
+
+    fn wsl_disks(&mut self) {
+        let t = self.t;
+        if t.info.linux {
+            return;
+        }
+        // all .vhdx files on this volume
+        let mut vhdx: Vec<u32> = Vec::new();
+        big_files(t, t.root, 64 << 20, false, |id| {
+            let nm = t.name_bytes(id);
+            if nm.len() > 5 && nm[nm.len() - 5..].eq_ignore_ascii_case(b".vhdx") && t.node(id).flags & flags::LINUX == 0 {
+                vhdx.push(id);
+            }
+        });
+        // the current user's AppData\Local: WSL disks of other accounts are not ours to judge
+        let my_local = self.profiles.first().filter(|p| self.env.user.as_deref().is_none_or(|u| p.name.eq_ignore_ascii_case(u))).and_then(|p| p.local);
+        let vol_prefix = lower(&t.info.root_path);
+        let mut registered: FxHashMap<u32, &WslDistro> = FxHashMap::default();
+        for d in &self.env.wsl {
+            let p = lower(&d.vhdx.replace("\\\\?\\", ""));
+            if !p.starts_with(&vol_prefix) {
+                continue;
+            }
+            if let Some(n) = t.resolve(&d.vhdx.replace("\\\\?\\", "")) {
+                registered.insert(n, d);
+            }
+        }
+        for id in vhdx {
+            let nd = *t.node(id);
+            let path = t.path(id);
+            let lp = lower(&path);
+            let fname = lower(t.name(id));
+            let is_docker = fname == "docker_data.vhdx" || (lp.contains("\\docker\\wsl\\") && fname == "ext4.vhdx");
+            self.known.entry(id).or_insert(Known::Loc(usize::MAX));
+            if let Some(d) = registered.get(&id).copied() {
+                let graft = t.grafts.iter().find(|g| g.container == id);
+                let mut ins = self.mk("wsl-disk", format!("WSL disk: {}", d.name), Category::Wsl, Safety::Info, kb::WSL_DISK_WHAT, "");
+                ins.id = format!("wsl-disk:{}", d.name);
+                let sparse = d.sparse.unwrap_or(nd.flags & flags::SPARSE != 0);
+                if let Some(g) = graft {
+                    // the unused-space node grows when Strata deletes inside the distro
+                    let slack = t
+                        .children(id)
+                        .iter()
+                        .copied()
+                        .find(|&c| t.node(c).flags & flags::SLACK != 0 && t.node(c).flags & flags::DELETED == 0)
+                        .map(|c| t.node(c).alloc)
+                        .unwrap_or_else(|| nd.alloc.saturating_sub(g.fs_used));
+                    let used_inside = nd.alloc.saturating_sub(slack);
+                    ins.summary = format!("{} file on disk · {} used inside · {} unused space trapped in the file", fmt::size(nd.alloc), fmt::size(used_inside), fmt::size(slack));
+                    if slack > (4 << 30) && slack * 10 > nd.alloc {
+                        ins.safety = Safety::Safe;
+                        ins.title = format!("Compact WSL disk \"{}\"", d.name);
+                        ins.bytes = slack;
+                        ins.how = if sparse {
+                            format!("This disk is sparse, so Windows gets space back once Linux discards freed blocks: the command runs `fstrim -av` as root inside {}.", d.name)
+                        } else {
+                            "Deleted files inside Linux do not shrink the .vhdx. The command trims the filesystem, quits Docker Desktop, runs `wsl --shutdown` (stopping every distro) and compacts the file with diskpart. Sparse disks (`wsl --manage <distro> --set-sparse true`) shrink without compaction but are still experimental in current WSL releases.".to_string()
+                        };
+                        let script = if sparse { format!("wsl -d {} -u root -- fstrim -av", ps_arg(&d.name)) } else { compact_script(&d.name, &path) };
+                        ins.cmd = Some(Cmd { text: script, shell: "powershell".into(), admin: !sparse });
+                        // Point at the slack pseudo node so the cleanup lens highlights only the trapped space.
+                        let slack_node = t.children(id).iter().copied().find(|&c| t.node(c).flags & flags::SLACK != 0).unwrap_or(id);
+                        let mut it = self.item(
+                            slack_node,
+                            Clean::Command,
+                            format!("{} (unused space)", d.name),
+                            if sparse { "trims inside the distro".into() } else { "stops WSL and Docker Desktop while it runs".into() },
+                            false,
+                        );
+                        it.bytes = slack;
+                        it.size = slack;
+                        it.shared = 0;
+                        ins.items.push(it);
+                    } else {
+                        ins.how = "Nothing to compact right now; the virtual disk is reasonably tight.".into();
+                        let mut it = self.item(id, Clean::None, d.name.clone(), String::new(), false);
+                        it.bytes = 0;
+                        ins.items.push(it);
+                    }
+                } else {
+                    ins.summary = format!("{} on disk · {} · open it in Strata to see what is inside", fmt::size(nd.alloc), if d.running { "running" } else { "stopped" });
+                    let mut it = self.item(id, Clean::None, d.name.clone(), "not scanned inside yet".into(), false);
+                    it.bytes = 0;
+                    ins.items.push(it);
+                }
+                self.push(ins);
+                let idle = self.env.now.saturating_sub(nd.mtime) / DAY;
+                if idle >= 180 && !d.running && nd.mtime > 0 {
+                    let mut st = self.mk(
+                        "wsl-stale",
+                        format!("Unused WSL distro \"{}\"", d.name),
+                        Category::Wsl,
+                        Safety::Review,
+                        "A registered distro whose disk has not changed in months.",
+                        "Export it to an archive first if you may need it again, then unregister it; `wsl --unregister` deletes the virtual disk.",
+                    );
+                    st.id = format!("wsl-stale:{}", d.name);
+                    let mut it = self.item(id, Clean::Command, d.name.clone(), format!("last used {}", fmt::age(nd.mtime, self.env.now)), false);
+                    it.cmd = Some(Cmd {
+                        // a dated archive name never overwrites an earlier backup
+                        text: format!(
+                            "$f = \"$env:USERPROFILE\\{1}-backup-$(Get-Date -Format yyyyMMdd-HHmmss).tar\"; wsl --export {0} $f; if ($? -and (Test-Path -LiteralPath $f)) {{ wsl --unregister {0} }}",
+                            ps_arg(&d.name),
+                            ps_dq_escape(&d.name.chars().map(|c| if c.is_control() || matches!(c, '<' | '>' | ':' | '"' | '/' | '\\' | '|' | '?' | '*') { '_' } else { c }).collect::<String>())
+                        ),
+                        shell: "powershell".into(),
+                        admin: false,
+                    });
+                    st.bytes = it.bytes;
+                    st.summary = format!("{} disk untouched for {} months", fmt::size(nd.alloc), idle / 30);
+                    st.items.push(it);
+                    self.push(st);
+                }
+            } else if is_docker {
+                self.docker_desktop = true;
+                let mut ins = self.mk("docker-disk", "Docker Desktop data disk".into(), Category::Wsl, Safety::Review, kb::DOCKER_WHAT, kb::DOCKER_HOW);
+                let ps = |text: &str| Some(Cmd { text: text.to_string(), shell: "powershell".into(), admin: false });
+                if let Some(df) = self.env.docker.clone() {
+                    for (label, bytes, cmd, note) in [
+                        ("Build cache", df.build_cache_reclaimable, "docker builder prune -f", "rebuilt by the next docker build"),
+                        ("Unused images", df.images_reclaimable, "docker image prune -a -f", "images no container uses; pulled again when needed"),
+                        ("Stopped containers", df.containers_reclaimable, "docker container prune -f", "their writable layers are lost"),
+                        ("Unused volumes", df.volumes_reclaimable, "docker volume prune -a -f", "named volumes can hold databases and other data"),
+                    ] {
+                        if bytes < (32 << 20) {
+                            continue;
+                        }
+                        let mut it = self.item(id, Clean::Command, label.into(), note.into(), false);
+                        it.bytes = bytes;
+                        it.size = bytes;
+                        it.shared = 0;
+                        it.cmd = ps(cmd);
+                        ins.items.push(it);
+                    }
+                    ins.summary = format!(
+                        "{} file · images {} ({} unused) · build cache {} · volumes {}",
+                        fmt::size(nd.alloc),
+                        fmt::size(df.images),
+                        fmt::size(df.images_reclaimable),
+                        fmt::size(df.build_cache),
+                        fmt::size(df.volumes)
+                    );
+                } else {
+                    ins.summary = format!("{} virtual disk with images, containers, volumes and build cache · start Docker Desktop for a breakdown", fmt::size(nd.alloc));
+                }
+                let mut it = self.item(id, Clean::Command, "Compact the disk".into(), "returns space freed inside it to Windows; quits Docker Desktop".into(), false);
+                it.bytes = 0;
+                it.shared = 0;
+                it.cmd = Some(Cmd { text: compact_script("", &path), shell: "powershell".into(), admin: true });
+                ins.items.push(it);
+                ins.bytes = ins.items.iter().map(|i| i.bytes).sum();
+                ins.cmd = ps("docker system df -v");
+                self.push(ins);
+            } else if fname == "ext4.vhdx" && my_local.is_some_and(|l| t.is_ancestor(l, id)) {
+                // A WSL disk in this user's profile that no registered distro uses
+                let mut ins = self.mk(
+                    "wsl-orphan",
+                    "Orphaned WSL disk".into(),
+                    Category::Wsl,
+                    Safety::Review,
+                    kb::WSL_ORPHAN_WHAT,
+                    "If `wsl -l -v` does not list a distro using this file, it is a leftover from an uninstalled or unregistered distro. You can import it back with `wsl --import-in-place <Name> <path>` or delete it.",
+                );
+                ins.id = format!("wsl-orphan:{id}");
+                let it = self.item(id, Clean::Delete, t.name(t.parent(id).unwrap_or(id)).to_string(), fmt::age(nd.mtime, self.env.now), false);
+                ins.bytes = it.bytes;
+                ins.summary = format!("{} not registered with WSL, last modified {}", fmt::size(nd.alloc), fmt::age(nd.mtime, self.env.now));
+                ins.items.push(it);
+                if !self.env.wsl.is_empty() {
+                    self.push(ins);
+                }
+            }
+        }
+    }
+
+    fn windows_specials(&mut self) {
+        let t = self.t;
+        if t.info.linux || self.windows_root.is_none() {
+            return;
+        }
+        let root = t.root;
+        // Hibernation file
+        if let Some(h) = t.find_child_ci(root, "hiberfil.sys") {
+            let a = t.node(h).alloc;
+            if a > (1 << 30) {
+                let mut ins = self.mk("hiberfil", "Hibernation file".into(), Category::System, Safety::Info, kb::HIBERFIL_WHAT, kb::HIBERFIL_HOW);
+                ins.summary = format!(
+                    "{} reserved for hibernate / Fast Startup{}",
+                    fmt::size(a),
+                    if self.env.ram_bytes > 0 { format!(" ({}% of RAM)", a * 100 / self.env.ram_bytes.max(1)) } else { String::new() }
+                );
+                // the reduced type keeps about 20% of RAM
+                ins.bytes = if self.env.ram_bytes > 0 { a.saturating_sub(self.env.ram_bytes / 5) } else { a / 2 };
+                let mut it = self.item(h, Clean::Command, "hiberfil.sys".into(), "powercfg".into(), false);
+                it.bytes = ins.bytes;
+                ins.items.push(it);
+                ins.cmd = Some(Cmd { text: "powercfg /h /type reduced".into(), shell: "powershell".into(), admin: true });
+                self.push(ins);
+            }
+        }
+        // WinSxS truth
+        if let Some(w) = self.windows_root.and_then(|w| t.find_child_ci(w, "WinSxS")) {
+            let shown = t.node(w).alloc;
+            let excl = t.exclusive_alloc(w);
+            let mut ins = self.mk("winsxs", "Windows component store (WinSxS)".into(), Category::System, Safety::Info, kb::WINSXS_WHAT, kb::WINSXS_HOW);
+            let shared = t.shared_alloc(w);
+            ins.summary = format!("Counted here: {} · hard links shared with System32 (counted there): {} · exclusive: {}", fmt::size(shown), fmt::size(shared), fmt::size(excl));
+            ins.bytes = excl / 5; // typical StartComponentCleanup yield
+            let mut it = self.item(w, Clean::Command, "WinSxS".into(), String::new(), false);
+            it.bytes = ins.bytes;
+            ins.items.push(it);
+            ins.cmd = Some(Cmd { text: "Dism.exe /Online /Cleanup-Image /StartComponentCleanup".into(), shell: "powershell".into(), admin: true });
+            if excl > (2 << 30) {
+                self.push(ins);
+            }
+        }
+        // Old NVIDIA/AMD driver packages in the DriverStore
+        if let Some(fr) = self.windows_root.and_then(|w| t.resolve_from(w, &["System32", "DriverStore", "FileRepository"])) {
+            let mut fams: FxHashMap<String, Vec<u32>> = FxHashMap::default();
+            for &c in t.children(fr) {
+                let ln = lower(t.name(c));
+                let fam = ln.split("_amd64_").next().unwrap_or(&ln).to_string();
+                if t.node(c).alloc > (100 << 20) {
+                    fams.entry(fam).or_default().push(c);
+                }
+            }
+            let mut ins = self.mk("driverstore", "Superseded driver packages".into(), Category::System, Safety::Review, kb::DRIVERSTORE_WHAT, kb::DRIVERSTORE_HOW);
+            for (fam, mut v) in fams {
+                if v.len() < 2 {
+                    continue;
+                }
+                v.sort_by_key(|&c| std::cmp::Reverse(t.node(c).mtime));
+                for &old in &v[1..] {
+                    let mut it = self.item(old, Clean::Command, fam.clone(), format!("older package, {}", fmt::age(t.node(old).mtime, self.env.now)), false);
+                    it.bytes = t.node(old).alloc;
+                    ins.items.push(it);
+                }
+            }
+            if !ins.items.is_empty() {
+                ins.bytes = ins.items.iter().map(|i| i.bytes).sum();
+                ins.summary = format!("{} old driver versions still staged (graphics drivers are ~1 GB each)", ins.items.len());
+                ins.cmd = Some(Cmd { text: "pnputil /enum-drivers /class Display".into(), shell: "powershell".into(), admin: true });
+                self.push(ins);
+            }
+        }
+        // Recycle bins
+        if let Some(rb) = t.find_child_ci(root, "$Recycle.Bin") {
+            let a = t.node(rb).alloc;
+            if a > (100 << 20) {
+                let mut ins = self.mk(
+                    "recycle",
+                    "Recycle Bin".into(),
+                    Category::System,
+                    Safety::Safe,
+                    kb::RECYCLE_WHAT,
+                    "Emptying is permanent. Strata empties it through the shell, the same as Explorer.",
+                );
+                for &u in t.children(rb) {
+                    if t.node(u).alloc > 0 {
+                        let sid = t.name(u);
+                        let mine = self.env.user_sid.as_deref().is_some_and(|s| s.eq_ignore_ascii_case(sid));
+                        let label = if mine { "Your Recycle Bin".to_string() } else { format!("Recycle Bin of another account ({})", sid.rsplit('-').next().unwrap_or(sid)) };
+                        let mut it = self.item(u, Clean::Contents, label, if mine { String::new() } else { "emptying it needs admin rights".into() }, mine);
+                        it.admin = !mine;
+                        ins.items.push(it);
+                    }
+                }
+                ins.bytes = ins.items.iter().map(|i| i.bytes).sum();
+                ins.summary = format!("{} of deleted files waiting to be emptied", fmt::size(a));
+                ins.cmd = Some(Cmd { text: "Clear-RecycleBin -Force".into(), shell: "powershell".into(), admin: false });
+                self.push(ins);
+            }
+        }
+        // Restore points / shadow copies
+        if let Some(svi) = t.find_child_ci(root, "System Volume Information") {
+            let a = t.node(svi).alloc;
+            if a > (2 << 30) {
+                let mut ins = self.mk("shadow", "System Restore & shadow copies".into(), Category::System, Safety::Info, kb::SHADOW_WHAT, kb::SHADOW_HOW);
+                ins.summary = format!("{} used by restore points and volume shadow copies", fmt::size(a));
+                let mut it = self.item(svi, Clean::Command, "System Volume Information".into(), String::new(), false);
+                it.bytes = a / 2;
+                ins.bytes = it.bytes;
+                ins.items.push(it);
+                ins.cmd = Some(Cmd { text: "vssadmin list shadowstorage".into(), shell: "powershell".into(), admin: true });
+                ins.link = Some(("Open System Protection".into(), "SystemPropertiesProtection.exe".into()));
+                self.push(ins);
+            }
+        }
+        // Previous Windows installation
+        if let Some(wo) = t.find_child_ci(root, "Windows.old") {
+            let a = t.exclusive_alloc(wo);
+            if a > (1 << 30) {
+                let days = self.env.now.saturating_sub(t.node(wo).mtime) / DAY;
+                let mut ins = self.mk(
+                    "windows-old",
+                    "Previous Windows installation".into(),
+                    Category::System,
+                    if days < 10 { Safety::Review } else { Safety::Safe },
+                    "The previous Windows version, kept after an upgrade so you can go back. Windows removes it automatically after 10 days.",
+                    "Remove it in Settings › System › Storage › Temporary files › Previous Windows installation(s). Its files are owned by the system, so deleting the folder directly fails.",
+                );
+                let mut it = self.item(wo, Clean::None, "Windows.old".into(), format!("from an upgrade {}", fmt::age(t.node(wo).mtime, self.env.now)), false);
+                it.bytes = a;
+                ins.bytes = a;
+                ins.summary = format!("{} you can go back to for {} more days", fmt::size(a), 10u32.saturating_sub(days));
+                if days >= 10 {
+                    ins.summary = format!("{} left over from a Windows upgrade", fmt::size(a));
+                }
+                ins.items.push(it);
+                ins.link = Some(("Open Temporary files".into(), "ms-settings:storagesense".into()));
+                self.push(ins);
+            }
+        }
+        // Pagefile
+        if let Some(pf) = t.find_child_ci(root, "pagefile.sys") {
+            let a = t.node(pf).alloc;
+            if self.env.ram_bytes > 0 && a > self.env.ram_bytes.max(16 << 30) {
+                let mut ins = self.mk("pagefile", "Large page file".into(), Category::System, Safety::Info, kb::PAGEFILE_WHAT, kb::PAGEFILE_HOW);
+                ins.summary = format!("{} page file on a machine with {} RAM", fmt::size(a), fmt::size(self.env.ram_bytes));
+                let it = self.item(pf, Clean::None, "pagefile.sys".into(), String::new(), false);
+                ins.items.push(it);
+                ins.link = Some(("Open performance options".into(), "SystemPropertiesPerformance.exe".into()));
+                self.push(ins);
+            }
+        }
+    }
+
+    fn model_caches(&mut self) {
+        let t = self.t;
+        // Hugging Face hubs (found by the folder scan, wherever HF_HOME points)
+        let hubs = self.hubs.clone();
+        if !hubs.is_empty() {
+            let mut ins = self.mk("hf-hub", "Hugging Face model cache".into(), Category::AiModels, Safety::Review, kb::HF_WHAT, kb::HF_HOW);
+            let mut revs = self.mk(
+                "hf-old-revisions",
+                "Old Hugging Face model revisions".into(),
+                Category::AiModels,
+                Safety::Safe,
+                "Earlier snapshots of repos you have since updated. Without symlinks (Windows without Developer Mode) every revision is a full copy of the weights.",
+                "`hf cache prune -y` removes revisions no branch or tag points to. Code that pins an old revision downloads it again.",
+            );
+            // repo id -> [(linux, bytes)]
+            let mut sides: FxHashMap<String, Vec<(bool, u64)>> = FxHashMap::default();
+            for hub in hubs {
+                let linux = t.info.linux || t.node(hub).flags & flags::LINUX != 0;
+                let shell = if linux { format!("wsl:{}", self.distro_of(hub).unwrap_or_default()) } else { "powershell".to_string() };
+                let side = if linux { format!(" · WSL {}", self.distro_of(hub).unwrap_or_default()) } else { String::new() };
+                for &m in t.children(hub) {
+                    let nm = t.name(m);
+                    let (kind, rest) = if let Some(r) = nm.strip_prefix("models--") {
+                        ("model", r)
+                    } else if let Some(r) = nm.strip_prefix("datasets--") {
+                        ("dataset", r)
+                    } else if let Some(r) = nm.strip_prefix("spaces--") {
+                        ("space", r)
+                    } else {
+                        continue;
+                    };
+                    let repo = rest.replacen("--", "/", 1);
+                    let id = format!("{kind}/{repo}");
+                    let nd = t.node(m);
+                    let mut it = self.item(m, Clean::Delete, format!("{repo}{side}"), format!("{kind} · downloaded {}", fmt::age(nd.mtime, self.env.now)), false);
+                    // the folder name goes into a command line: only plain repo ids
+                    if plain_token(&id) {
+                        it.cmd = Some(Cmd { text: format!("hf cache rm {id} -y"), shell: shell.clone(), admin: false });
+                    }
+                    sides.entry(id.clone()).or_default().push((linux, it.bytes));
+                    ins.items.push(it);
+                    // superseded snapshots that hold real files (no-symlink layout)
+                    if let Some(snaps) = t.find_child_exact(m, "snapshots") {
+                        let kids: Vec<u32> = t.children(snaps).iter().copied().filter(|&k| t.is_dir(k)).collect();
+                        if kids.len() >= 2 {
+                            let newest = kids.iter().copied().max_by_key(|&k| t.node(k).mtime).unwrap_or(kids[0]);
+                            for &k in &kids {
+                                if k == newest || t.node(k).alloc < (64 << 20) {
+                                    continue;
+                                }
+                                let short: String = t.name(k).chars().take(7).collect();
+                                let mut r = self.item(
+                                    k,
+                                    Clean::Delete,
+                                    format!("{repo} @ {short}{side}"),
+                                    format!("superseded revision · downloaded {}", fmt::age(t.node(k).mtime, self.env.now)),
+                                    true,
+                                );
+                                r.cmd = Some(Cmd { text: "hf cache prune -y".into(), shell: shell.clone(), admin: false });
+                                revs.items.push(r);
+                            }
+                        }
+                    }
+                }
+                self.claim(hub);
+            }
+            // the same repo cached on both sides
+            for it in ins.items.iter_mut() {
+                let Some(id) = it.cmd.as_ref().and_then(|c| c.text.strip_prefix("hf cache rm ").map(|x| x.trim_end_matches(" -y").to_string())) else { continue };
+                let Some(v) = sides.get(&id) else { continue };
+                let linux = it.label.contains(" · WSL ");
+                if let Some((_, b)) = v.iter().find(|(l, _)| *l != linux) {
+                    it.note = format!("{} · also {} ({})", it.note, if linux { "on Windows" } else { "in WSL" }, fmt::size(*b));
+                }
+            }
+            ins.items.sort_by(|a, b| b.bytes.cmp(&a.bytes));
+            ins.bytes = ins.items.iter().map(|i| i.bytes).sum();
+            let n = ins.items.len();
+            let both = sides.values().filter(|v| v.iter().any(|x| x.0) && v.iter().any(|x| !x.0)).count();
+            ins.summary = if both > 0 { format!("{n} cached repos · {both} cached both on Windows and in WSL") } else { format!("{n} cached repos") };
+            ins.cmd = Some(Cmd { text: "hf cache ls".into(), shell: "powershell".into(), admin: false });
+            self.push(ins);
+            if !revs.items.is_empty() {
+                revs.items.sort_by(|a, b| b.bytes.cmp(&a.bytes));
+                revs.bytes = revs.items.iter().map(|i| i.bytes).sum();
+                revs.summary = format!("{} superseded revisions stored as full copies", revs.items.len());
+                self.push(revs);
+            }
+        }
+        // Ollama
+        let mut ollama: Vec<(u32, bool)> = self.resolve_template("{home}\\.ollama\\models", Scope::Windows).into_iter().map(|x| (x.0, false)).collect();
+        ollama.extend(self.resolve_template("~/.ollama/models", Scope::Linux).into_iter().map(|x| (x.0, true)));
+        ollama.extend(self.resolve_template("/usr/share/ollama/.ollama/models", Scope::Linux).into_iter().map(|x| (x.0, true)));
+        for (om, linux) in ollama {
+            let blobs = t.find_child_ci(om, "blobs").map(|b| t.node(b).alloc).unwrap_or(0);
+            if blobs < (512 << 20) {
+                continue;
+            }
+            let mut names: Vec<String> = Vec::new();
+            if let Some(man) = t.find_child_ci(om, "manifests") {
+                // manifests/<registry>/<namespace>/<model>/<tag>
+                for &reg in t.children(man) {
+                    for &ns in t.children(reg) {
+                        for &model in t.children(ns) {
+                            for &tag in t.children(model) {
+                                let nsn = t.name(ns);
+                                let mn = t.name(model);
+                                names.push(if nsn == "library" { format!("{mn}:{}", t.name(tag)) } else { format!("{nsn}/{mn}:{}", t.name(tag)) });
+                            }
+                        }
+                    }
+                }
+            }
+            names.sort();
+            let mut ins = self.mk("ollama", "Ollama models".into(), Category::AiModels, Safety::Review, kb::OLLAMA_WHAT, kb::OLLAMA_HOW);
+            ins.id = format!("ollama:{om}");
+            ins.summary = if names.is_empty() {
+                format!("{} of model blobs", fmt::size(blobs))
+            } else {
+                format!("{}: {}", fmt::count_of(names.len() as u64, "model", "models"), names.iter().take(6).cloned().collect::<Vec<_>>().join(", "))
+            };
+            let mut it = self.item(om, Clean::Command, "Ollama model store".into(), fmt::count_of(names.len() as u64, "model", "models"), false);
+            it.bytes = blobs;
+            ins.bytes = blobs;
+            ins.items.push(it);
+            ins.cmd = Some(Cmd {
+                text: "ollama list   # then: ollama rm <model>".into(),
+                shell: if linux { format!("wsl:{}", self.distro_of(om).unwrap_or_default()) } else { "powershell".into() },
+                admin: false,
+            });
+            self.claim(om);
+            self.push(ins);
+        }
+        // LM Studio and loose GGUF / safetensors collections
+        let mut lm: Vec<u32> = Vec::new();
+        for tpl in ["{home}\\.lmstudio\\models", "{home}\\.cache\\lm-studio\\models"] {
+            lm.extend(self.resolve_template(tpl, Scope::Windows).into_iter().map(|x| x.0));
+        }
+        if !lm.is_empty() {
+            let mut ins = self.mk(
+                "lmstudio",
+                "LM Studio models".into(),
+                Category::AiModels,
+                Safety::Review,
+                kb::LMSTUDIO_WHAT,
+                "Delete models you no longer load from LM Studio's My Models tab, or delete their folders here.",
+            );
+            for root in lm {
+                for &publisher in t.children(root) {
+                    for &repo in t.children(publisher) {
+                        if !t.is_dir(repo) {
+                            continue;
+                        }
+                        let nd = t.node(repo);
+                        let mut it =
+                            self.item(repo, Clean::Delete, format!("{}/{}", t.name(publisher), t.name(repo)), format!("modified {}", fmt::age(nd.mtime, self.env.now)), false);
+                        it.selected = false;
+                        ins.items.push(it);
+                    }
+                }
+                self.claim(root);
+            }
+            ins.items.sort_by(|a, b| b.bytes.cmp(&a.bytes));
+            ins.bytes = ins.items.iter().map(|i| i.bytes).sum();
+            ins.summary = format!("{} downloaded", fmt::count_of(ins.items.len() as u64, "model", "models"));
+            self.push(ins);
+        }
+    }
+
+    fn toolchains(&mut self) {
+        let t = self.t;
+        // rustup toolchains
+        let mut tcs: Vec<(u32, bool)> = self.resolve_template("{home}\\.rustup\\toolchains", Scope::Windows).into_iter().map(|x| (x.0, false)).collect();
+        tcs.extend(self.resolve_template("~/.rustup/toolchains", Scope::Linux).into_iter().map(|x| (x.0, true)));
+        for (tc, linux) in tcs {
+            let kids: Vec<u32> = t.children(tc).iter().copied().filter(|&c| t.is_dir(c)).collect();
+            if kids.len() < 2 {
+                continue;
+            }
+            let title = if linux { format!("Extra Rust toolchains in WSL ({})", self.distro_of(tc).unwrap_or_default()) } else { "Extra Rust toolchains".to_string() };
+            let mut ins = self.mk("rustup", title, Category::PackageCaches, Safety::Rebuild, kb::RUSTUP_WHAT, kb::RUSTUP_HOW);
+            ins.id = format!("rustup:{tc}");
+            for &k in &kids {
+                let nm = t.name(k);
+                let stable = nm.starts_with("stable-");
+                let it = Item {
+                    selected: !stable && self.env.now.saturating_sub(t.node(k).mtime) > 60 * DAY,
+                    cmd: Some(Cmd {
+                        text: format!("rustup toolchain uninstall {nm}"),
+                        shell: if linux { format!("wsl:{}", self.distro_of(k).unwrap_or_default()) } else { "powershell".into() },
+                        admin: false,
+                    }),
+                    ..self.item(
+                        k,
+                        Clean::Command,
+                        nm.to_string(),
+                        if stable { "stable channel".into() } else { format!("installed {}", fmt::age(t.node(k).mtime, self.env.now)) },
+                        false,
+                    )
+                };
+                ins.items.push(it);
+            }
+            ins.items.sort_by(|a, b| b.bytes.cmp(&a.bytes));
+            ins.items.retain(|i| !i.label.starts_with("stable-") || ins_count_stable(&kids, t) > 1);
+            ins.bytes = ins.items.iter().filter(|i| i.selected).map(|i| i.bytes).sum();
+            ins.summary = format!("{} installed", fmt::count_of(kids.len() as u64, "toolchain", "toolchains"));
+            self.claim(tc);
+            self.push(ins);
+        }
+        // VS Code / Cursor server builds inside WSL
+        for tpl in ["~/.vscode-server/bin", "~/.vscode-server-insiders/bin", "~/.cursor-server/bin", "~/.windsurf-server/bin", "~/.vscode-server/cli/servers"] {
+            for (bin, _) in self.resolve_template(tpl, Scope::Linux) {
+                let mut kids: Vec<u32> = t.children(bin).iter().copied().filter(|&c| t.is_dir(c)).collect();
+                if kids.len() < 2 {
+                    continue;
+                }
+                kids.sort_by_key(|&c| std::cmp::Reverse(t.node(c).mtime));
+                let editor = if tpl.contains("cursor") {
+                    "Cursor"
+                } else if tpl.contains("windsurf") {
+                    "Windsurf"
+                } else if tpl.contains("insiders") {
+                    "VS Code Insiders"
+                } else {
+                    "VS Code"
+                };
+                let mut ins = self.mk("vscode-server", format!("Old {editor} server builds in WSL"), Category::Wsl, Safety::Safe, kb::VSCODE_SERVER_WHAT, "Every editor update installs a new server build into WSL and leaves the old one behind. Keeping the newest is enough; the editor reinstalls a missing build on the next connection.");
+                ins.id = format!("vscode-server:{bin}");
+                for &k in &kids[1..] {
+                    let commit: String = t.name(k).chars().take(7).collect();
+                    ins.items.push(self.item(
+                        k,
+                        Clean::Delete,
+                        format!("build {} ({commit})", fmt::date(t.node(k).mtime)),
+                        format!("installed {}", fmt::age(t.node(k).mtime, self.env.now)),
+                        true,
+                    ));
+                }
+                ins.bytes = ins.items.iter().map(|i| i.bytes).sum();
+                ins.summary = format!("{} superseded builds (newest kept)", kids.len() - 1);
+                self.claim(bin);
+                self.push(ins);
+            }
+        }
+        // JetBrains: old version folders
+        for (jb, _) in self.resolve_template("{local}\\JetBrains", Scope::Windows) {
+            let mut by_product: FxHashMap<String, Vec<u32>> = FxHashMap::default();
+            for &c in t.children(jb) {
+                let nm = t.name(c);
+                let product: String = nm.chars().take_while(|ch| !ch.is_ascii_digit()).collect();
+                if product.len() < nm.len() && !product.is_empty() {
+                    by_product.entry(product).or_default().push(c);
+                }
+            }
+            let mut ins = self.mk(
+                "jetbrains-old",
+                "Caches of old JetBrains IDE versions".into(),
+                Category::AppCaches,
+                Safety::Safe,
+                kb::JETBRAINS_WHAT,
+                "Each IDE upgrade copies settings to a new versioned folder and leaves the old caches and indexes behind. Folders for versions you no longer run can be deleted.",
+            );
+            for (_, mut v) in by_product {
+                if v.len() < 2 {
+                    continue;
+                }
+                v.sort_by(|&a, &b| t.name(b).cmp(t.name(a)));
+                for &old in &v[1..] {
+                    ins.items.push(self.item(old, Clean::Delete, t.name(old).to_string(), format!("last used {}", fmt::age(t.node(old).mtime, self.env.now)), true));
+                }
+            }
+            if !ins.items.is_empty() {
+                ins.bytes = ins.items.iter().map(|i| i.bytes).sum();
+                ins.summary = format!("{} outdated version folders", ins.items.len());
+                self.push(ins);
+            }
+        }
+        // Squirrel-updated apps (Discord, Slack, Postman, GitHub Desktop…) keep old app-x.y.z folders
+        let locals: Vec<u32> = self.profiles.iter().filter_map(|p| p.local).collect();
+        for local in locals {
+            for &app in t.children(local) {
+                if !t.is_dir(app) || !t.children(app).iter().any(|&c| t.name(c).eq_ignore_ascii_case("Update.exe")) {
+                    continue;
+                }
+                let mut vers: Vec<(Vec<u64>, u32)> = t
+                    .children(app)
+                    .iter()
+                    .copied()
+                    .filter(|&c| t.is_dir(c) && t.name(c).to_ascii_lowercase().starts_with("app-"))
+                    .map(|c| (version_key(&t.name(c)[4..]), c))
+                    .collect();
+                if vers.len() < 2 {
+                    continue;
+                }
+                vers.sort();
+                let app_name = t.name(app).to_string();
+                for (_, k) in &vers[..vers.len() - 1] {
+                    if self.claimed.contains(k) {
+                        continue;
+                    }
+                    let it = self.item(*k, Clean::Delete, format!("{app_name} {}", &t.name(*k)[4..]), "older version; the newest is kept".into(), true);
+                    self.claim(*k);
+                    self.groups.entry("old-app-versions").or_default().push(it);
+                }
+            }
+        }
+        // Android: superseded NDKs and settings folders of old Android Studio versions
+        let homes: Vec<(Option<u32>, Option<u32>)> = self.profiles.iter().map(|p| (p.local, p.roaming)).collect();
+        for (local, roaming) in homes {
+            let Some(local) = local else { continue };
+            if let Some(ndk) = t.resolve_from(local, &["Android", "Sdk", "ndk"]) {
+                let mut v: Vec<(Vec<u64>, u32)> = t.children(ndk).iter().copied().filter(|&c| t.is_dir(c)).map(|c| (version_key(t.name(c)), c)).collect();
+                v.sort();
+                if v.len() >= 2 {
+                    let mut ins = self.mk("android-ndk", "Old Android NDK versions".into(), Category::VirtualMachines, Safety::Review, "Every NDK version Android Studio installed, 1-3 GB each.", "Projects that pin `ndkVersion` need that exact version; others use the newest. Remove old ones in Android Studio › SDK Manager › SDK Tools › NDK (Show Package Details).");
+                    for (_, k) in &v[..v.len() - 1] {
+                        ins.items.push(self.item(*k, Clean::Delete, format!("NDK {}", t.name(*k)), format!("installed {}", fmt::age(t.node(*k).mtime, self.env.now)), false));
+                    }
+                    ins.bytes = ins.items.iter().map(|i| i.bytes).sum();
+                    ins.summary = format!("{} older NDKs next to {}", v.len() - 1, t.name(v[v.len() - 1].1));
+                    self.claim(ndk);
+                    self.push(ins);
+                }
+            }
+            for base in [t.find_child_ci(local, "Google"), roaming.and_then(|r| t.find_child_ci(r, "Google"))].into_iter().flatten() {
+                let mut v: Vec<(Vec<u64>, u32)> =
+                    t.children(base).iter().copied().filter(|&c| t.is_dir(c) && t.name(c).starts_with("AndroidStudio")).map(|c| (version_key(t.name(c)), c)).collect();
+                v.sort();
+                if v.len() >= 2 {
+                    for (_, k) in &v[..v.len() - 1] {
+                        if self.claimed.contains(k) || self.is_claimed_or_inside(*k) {
+                            continue;
+                        }
+                        let it = self.item(*k, Clean::Delete, t.name(*k).to_string(), "settings and caches of an older Android Studio".into(), true);
+                        self.claim(*k);
+                        self.groups.entry("android").or_default().push(it);
+                    }
+                }
+            }
+        }
+    }
+
+    fn downloads(&mut self) {
+        let t = self.t;
+        let dl: Vec<(u32, Option<String>)> = self.resolve_template("{home}\\Downloads", Scope::Windows);
+        if dl.is_empty() {
+            return;
+        }
+        let mut ins = self.mk(
+            "downloads-old",
+            "Installers, archives and disk images in Downloads".into(),
+            Category::Downloads,
+            Safety::Review,
+            kb::DOWNLOADS_WHAT,
+            "Installers can be downloaded again; archives often have an extracted copy next to them.",
+        );
+        let cutoff = self.env.now.saturating_sub(30 * DAY);
+        for (d, _) in dl {
+            let names: FxHashSet<String> = t.children(d).iter().filter(|&&c| t.is_dir(c)).map(|&c| lower(t.name(c))).collect();
+            let mut stack = vec![d];
+            while let Some(x) = stack.pop() {
+                for &c in t.children(x) {
+                    let nd = t.node(c);
+                    if nd.is_dir() {
+                        if x == d {
+                            stack.push(c);
+                        }
+                        continue;
+                    }
+                    let k = t.kind(c);
+                    let nm = t.name(c);
+                    let ln = lower(nm);
+                    let installer = matches!(k, Kind::Installer | Kind::DiskImage) || ln.ends_with(".exe") || ln.ends_with(".msi");
+                    let archive = k == Kind::Archive;
+                    if !(installer || archive) || nd.alloc < (8 << 20) {
+                        continue;
+                    }
+                    let stem = ln.rsplit_once('.').map(|x| x.0).unwrap_or(&ln).trim_end_matches(".tar").to_string();
+                    let extracted = archive && names.contains(&stem);
+                    let note = if extracted { format!("extracted copy exists · {}", fmt::age(nd.mtime, self.env.now)) } else { fmt::age(nd.mtime, self.env.now) };
+                    let it = self.item(c, Clean::Delete, nm.to_string(), note, false);
+                    let _ = cutoff;
+                    ins.items.push(it);
+                }
+            }
+        }
+        if ins.items.is_empty() {
+            return;
+        }
+        ins.items.sort_by(|a, b| b.bytes.cmp(&a.bytes));
+        ins.items.truncate(200);
+        ins.bytes = ins.items.iter().map(|i| i.bytes).sum();
+        let old = ins.items.iter().filter(|i| i.mtime < cutoff).count();
+        ins.summary = format!("{} · {} older than 30 days", fmt::count_of(ins.items.len() as u64, "file", "files"), old);
+        self.push(ins);
+    }
+
+    fn large_files(&mut self) {
+        let t = self.t;
+        let thr = if self.env.large_file > 0 { self.env.large_file } else { 1 << 30 };
+        let mut v: Vec<u32> = Vec::new();
+        big_files(t, t.root, thr, true, |id| {
+            if t.node(id).flags & (flags::SYSTEM | flags::VIRTUAL | flags::LINK_DUP) == 0 {
+                v.push(id);
+            }
+        });
+        if v.is_empty() {
+            return;
+        }
+        v.sort_by_key(|&id| std::cmp::Reverse(t.node(id).alloc));
+        v.truncate(40);
+        let mut ins = self.mk(
+            "large-files",
+            "Largest files".into(),
+            Category::LargeFiles,
+            Safety::Info,
+            "The biggest individual files on this drive, excluding Windows system files.",
+            "Open the folder to decide; nothing is selected automatically.",
+        );
+        for id in v {
+            let nd = t.node(id);
+            let name = t.name(id);
+            let ln = lower(name);
+            let wsl_disk = nd.flags & flags::CONTAINER != 0
+                || t.grafts.iter().any(|g| g.container == id)
+                || self.env.wsl.iter().any(|d| !d.vhdx.is_empty() && d.vhdx.to_ascii_lowercase().ends_with(&lower(&t.path(id))));
+            let (clean, note) = if wsl_disk {
+                (Clean::None, "WSL disk in use; remove the distro with `wsl --unregister` instead".to_string())
+            } else if ln == "docker_data.vhdx" {
+                (Clean::None, "Docker Desktop data disk; clean it from Docker".to_string())
+            } else if nd.flags & flags::SYSTEM != 0 || ln == "pagefile.sys" || ln == "hiberfil.sys" || ln == "swapfile.sys" {
+                (Clean::None, "managed by Windows".to_string())
+            } else {
+                (Clean::Delete, format!("{} · modified {}", t.kind(id).label(), fmt::age(nd.mtime, self.env.now)))
+            };
+            let mut it = self.item(id, clean, name.to_string(), note, false);
+            it.bytes = nd.alloc;
+            it.selected = false;
+            ins.items.push(it);
+        }
+        ins.summary = format!("{} over {}", fmt::count_of(ins.items.len() as u64, "file", "files"), fmt::size(thr));
+        ins.bytes = 0;
+        self.extra.push(ins);
+    }
+
+    fn cold_data(&mut self) {
+        let t = self.t;
+        let year_ago = self.env.now.saturating_sub(365 * DAY);
+        let mut ins = self.mk(
+            "cold",
+            "Untouched for over a year".into(),
+            Category::ColdData,
+            Safety::Review,
+            kb::COLD_WHAT,
+            "Move them to another drive or cloud storage. NTFS compression (`compact /c /s`) helps text-heavy project folders; photos, videos and archives are already compressed.",
+        );
+        let mut roots: Vec<u32> = Vec::new();
+        for p in &self.profiles {
+            for sub in ["Documents", "Desktop", "Videos", "Pictures", "Music", "source", "github-projects", "projects", "dev", "repos", "code", "src"] {
+                if let Some(n) = t.find_child_ci(p.home, sub) {
+                    roots.push(n);
+                }
+            }
+        }
+        for (_, _, homes) in &self.linux {
+            for h in homes {
+                roots.push(h.home);
+            }
+        }
+        let mut cands: Vec<u32> = Vec::new();
+        for r in roots {
+            // look two levels down for big cold folders
+            let mut stack = vec![(r, 0u8)];
+            while let Some((d, depth)) = stack.pop() {
+                for &c in t.children(d) {
+                    let nd = t.node(c);
+                    if !nd.is_dir() || nd.alloc < (1 << 30) || self.is_claimed_or_inside(c) {
+                        continue;
+                    }
+                    if nd.mtime > 0 && nd.mtime < year_ago && !t.name(c).starts_with('.') {
+                        cands.push(c);
+                    } else if depth < 2 {
+                        stack.push((c, depth + 1));
+                    }
+                }
+            }
+        }
+        if cands.is_empty() {
+            return;
+        }
+        cands.sort_by_key(|&c| std::cmp::Reverse(t.node(c).alloc));
+        for c in cands.into_iter().take(30) {
+            let rel = t.path(c);
+            let it = self.item(c, Clean::Delete, t.name(c).to_string(), format!("newest file {} · {}", fmt::age(t.node(c).mtime, self.env.now), rel), false);
+            ins.items.push(it);
+        }
+        ins.bytes = ins.items.iter().map(|i| i.bytes).sum();
+        ins.summary = format!("{} large folders where nothing changed in a year", ins.items.len());
+        self.push(ins);
+    }
+
+    /// Installed games from Steam, Epic, GOG, EA, Ubisoft and Xbox, biggest
+    /// first, with when each was last played; Steam caches in the libraries.
+    fn games(&mut self) {
+        let t = self.t;
+        if t.info.linux {
+            return;
+        }
+        let now = self.env.now;
+        // Steam libraries: the ones Steam reported, plus the usual places
+        let mut libs: Vec<u32> = Vec::new();
+        for g in &self.env.games {
+            if let Some(n) = t.resolve(&g.library) {
+                if !libs.contains(&n) {
+                    libs.push(n);
+                }
+            }
+        }
+        for rel in [
+            "Program Files (x86)\\Steam\\steamapps",
+            "Program Files\\Steam\\steamapps",
+            "SteamLibrary\\steamapps",
+            "Steam\\steamapps",
+            "Games\\SteamLibrary\\steamapps",
+            "Games\\Steam\\steamapps",
+        ] {
+            let comps: Vec<&str> = rel.split('\\').collect();
+            if let Some(n) = t.resolve_from(t.root, &comps) {
+                if !libs.contains(&n) {
+                    libs.push(n);
+                }
+            }
+        }
+        let mut items: Vec<Item> = Vec::new();
+        for &lib in &libs {
+            // shader caches and leftover downloads (the name rules skip Program Files)
+            for (name, label) in [("shadercache", "Steam shader cache"), ("downloading", "Unfinished Steam downloads"), ("temp", "Steam temp files")] {
+                if let Some(c) = t.find_child_ci(lib, name) {
+                    if t.node(c).alloc >= (1 << 20) && !self.claimed.contains(&c) && !self.excluded(c) {
+                        let it = self.item(c, Clean::Contents, label.to_string(), String::new(), true);
+                        self.claim(c);
+                        self.groups.entry("steam").or_default().push(it);
+                    }
+                }
+            }
+            let Some(common) = t.find_child_ci(lib, "common") else { continue };
+            let lib_path = t.path(lib);
+            for &g in t.children(common) {
+                let nd = t.node(g);
+                if !nd.is_dir() || nd.alloc < (1 << 30) || self.excluded(g) {
+                    continue;
+                }
+                let dir = t.name(g);
+                let m = self
+                    .env
+                    .games
+                    .iter()
+                    .find(|x| x.installdir.eq_ignore_ascii_case(dir) && x.library.trim_end_matches('\\').eq_ignore_ascii_case(lib_path.trim_end_matches('\\')));
+                let label = m.map(|x| x.name.clone()).filter(|n| !n.is_empty()).unwrap_or_else(|| dir.to_string());
+                let played = m.map(|x| (x.last_played.max(0) / 60) as u32).unwrap_or(0);
+                let note = if played > 0 { format!("last played {}", fmt::age(played, now)) } else { format!("files last changed {}", fmt::age(nd.mtime, now)) };
+                let mut it = match m {
+                    Some(x) if x.appid > 0 => {
+                        let mut it = self.item(g, Clean::Command, label, note, false);
+                        it.cmd = Some(Cmd { text: format!("steam://uninstall/{}", x.appid), shell: "url".into(), admin: false });
+                        it
+                    }
+                    _ => self.item(g, Clean::None, label, format!("{note} · uninstall it in Steam"), false),
+                };
+                it.mtime = if played > 0 { played } else { nd.mtime };
+                items.push(it);
+            }
+        }
+        // other launchers install one folder per game
+        let others: [(&str, &str); 7] = [
+            ("Program Files\\Epic Games", "the Epic Games Launcher"),
+            ("Program Files (x86)\\GOG Galaxy\\Games", "GOG Galaxy"),
+            ("GOG Games", "GOG Galaxy or Settings › Apps"),
+            ("Program Files\\EA Games", "the EA app"),
+            ("Program Files (x86)\\Ubisoft\\Ubisoft Game Launcher\\games", "Ubisoft Connect"),
+            ("XboxGames", "Settings › Apps or the Xbox app"),
+            ("Program Files\\ModifiableWindowsApps", "Settings › Apps or the Xbox app"),
+        ];
+        for (rel, how) in others {
+            let comps: Vec<&str> = rel.split('\\').collect();
+            let Some(dir) = t.resolve_from(t.root, &comps) else { continue };
+            for &g in t.children(dir) {
+                let nd = t.node(g);
+                let name = t.name(g);
+                if !nd.is_dir() || nd.alloc < (1 << 30) || name.eq_ignore_ascii_case("Launcher") || name.eq_ignore_ascii_case("DirectXRedist") || self.excluded(g) {
+                    continue;
+                }
+                let note = format!("files last changed {} · uninstall it in {how}", fmt::age(nd.mtime, now));
+                items.push(self.item(g, Clean::None, name.to_string(), note, false));
+            }
+        }
+        if items.is_empty() {
+            return;
+        }
+        items.sort_by_key(|i| std::cmp::Reverse(i.size));
+        let half_year = now.saturating_sub(180 * DAY);
+        let idle = items.iter().filter(|i| i.mtime > 0 && i.mtime < half_year).count();
+        let mut ins = self.mk(
+            "games",
+            "Installed games".into(),
+            Category::Games,
+            Safety::Review,
+            "Games installed through Steam, Epic, GOG, EA, Ubisoft or Xbox. A single modern game often takes 50-150 GB, more than everything else in a profile.",
+            "Uninstall in the launcher, so it knows the game is gone; for Steam games Strata opens Steam's uninstall dialog. Saves usually live in the cloud or in Documents / Saved Games and survive an uninstall; reinstalling only costs download time.",
+        );
+        let n = fmt::count_of(items.len() as u64, "game", "games");
+        ins.summary = if idle > 0 { format!("{n} · {idle} not played or updated in 6+ months") } else { n };
+        ins.bytes = items.iter().map(|i| i.bytes).sum();
+        for it in &items {
+            self.claimed.insert(it.node);
+        }
+        ins.items = items;
+        self.push(ins);
+    }
+
+    fn linux_specials(&mut self) {
+        let t = self.t;
+        let linux = self.linux.clone();
+        for (root, distro, _) in linux {
+            // snap: disabled revisions are numbered .snap files beyond the newest two
+            if let Some(snaps) = t.resolve_from(root, &["var", "lib", "snapd", "snaps"]) {
+                let mut by: FxHashMap<String, Vec<u32>> = FxHashMap::default();
+                for &c in t.children(snaps) {
+                    let nm = t.name(c);
+                    if let Some((name, _)) = nm.trim_end_matches(".snap").rsplit_once('_') {
+                        by.entry(name.to_string()).or_default().push(c);
+                    }
+                }
+                let mut ins = self.mk(
+                    "snap-old",
+                    "Old snap revisions".into(),
+                    Category::Wsl,
+                    Safety::Safe,
+                    "Snap keeps previous revisions of every package for rollback.",
+                    "Remove disabled revisions with `snap remove <name> --revision=<rev>`; `sudo snap set system refresh.retain=2` limits how many are kept.",
+                );
+                ins.id = format!("snap-old:{distro}");
+                for (_, mut v) in by {
+                    if v.len() < 2 {
+                        continue;
+                    }
+                    v.sort_by_key(|&c| std::cmp::Reverse(t.name(c).trim_end_matches(".snap").rsplit('_').next().and_then(|r| r.parse::<u64>().ok()).unwrap_or(0)));
+                    for &old in &v[1..] {
+                        ins.items.push(self.item(old, Clean::Command, t.name(old).to_string(), String::new(), true));
+                    }
+                }
+                if !ins.items.is_empty() {
+                    ins.bytes = ins.items.iter().map(|i| i.bytes).sum();
+                    ins.summary = format!("{} superseded snap revisions in {distro}", ins.items.len());
+                    ins.cmd = Some(Cmd {
+                        text: "snap list --all | awk '/disabled/{print $1, $3}' | while read n r; do snap remove \"$n\" --revision=\"$r\"; done".into(),
+                        shell: format!("wsl:{distro}"),
+                        admin: true,
+                    });
+                    self.push(ins);
+                }
+            }
+        }
+    }
+}
+
+/// Direct children of `dir` not modified for `days`, skipping entries that
+/// belong to running sessions in Linux temp folders (tmux, ssh-agent,
+/// systemd private dirs, X11 sockets).
+pub fn older_than(t: &Tree, dir: u32, days: u32, now: u32) -> Vec<u32> {
+    let cutoff = now.saturating_sub(days * DAY);
+    let linux = t.info.linux || t.node(dir).flags & flags::LINUX != 0;
+    t.children(dir)
+        .iter()
+        .copied()
+        .filter(|&c| {
+            let nd = t.node(c);
+            if nd.flags & (flags::DELETED | flags::VIRTUAL) != 0 || nd.mtime >= cutoff {
+                return false;
+            }
+            if linux {
+                let n = t.name(c);
+                const KEEP: &[&str] = &["tmux-", "ssh-", "systemd-private-", "snap-private-tmp", "vscode-", "wsl", "pulse-", "dbus-", "krb5cc", "runtime-"];
+                if n.starts_with('.') || KEEP.iter().any(|k| n.starts_with(k)) || n.ends_with(".sock") || n.ends_with(".pid") || n.ends_with(".lock") {
+                    return false;
+                }
+            }
+            true
+        })
+        .collect()
+}
+
+/// A Hugging Face hub cache: holds `models--org--name` / `datasets--…`
+/// folders with `snapshots` inside.
+fn is_hf_hub(t: &Tree, dir: u32) -> bool {
+    t.children(dir).iter().any(|&c| {
+        let nm = t.name_bytes(c);
+        (nm.starts_with(b"models--") || nm.starts_with(b"datasets--")) && t.find_child_exact(c, "snapshots").is_some()
+    })
+}
+
+/// tmp, temp, scratch, optionally followed by a digit, '-', '_' or space
+/// (so "templates" and "temperature" don't match).
+fn scratch_name(n: &str) -> bool {
+    let l = n.to_ascii_lowercase();
+    ["scratch", "temp", "tmp"]
+        .iter()
+        .any(|p| l.strip_prefix(p).is_some_and(|rest| rest.is_empty() || rest.starts_with(|c: char| c.is_ascii_digit() || c == '-' || c == '_' || c == ' ')))
+}
+
+/// Calls `f` for every file of at least `min` allocated bytes below `root`.
+/// Children are sorted by size, so the walk stops at the first smaller one.
+fn big_files(t: &Tree, root: u32, min: u64, descend_containers: bool, mut f: impl FnMut(u32)) {
+    let mut stack = vec![root];
+    while let Some(d) = stack.pop() {
+        for &c in t.children(d) {
+            let nd = t.node(c);
+            if nd.alloc < min && nd.flags & flags::NO_TOTALS == 0 {
+                break;
+            }
+            if nd.flags & (flags::DELETED | flags::VIRTUAL) != 0 || nd.alloc < min {
+                continue;
+            }
+            if nd.child_count > 0 && (nd.is_dir() || descend_containers) {
+                stack.push(c);
+            }
+            if !nd.is_dir() {
+                f(c);
+            }
+        }
+    }
+}
+
+/// Numeric-aware version key: "1.0.9186" → [1, 0, 9186].
+fn version_key(v: &str) -> Vec<u64> {
+    v.split(|c: char| !c.is_ascii_digit()).filter(|x| !x.is_empty()).map(|x| x.parse().unwrap_or(0)).collect()
+}
+
+fn ins_count_stable(kids: &[u32], t: &Tree) -> usize {
+    kids.iter().filter(|&&k| t.name(k).starts_with("stable-")).count()
+}
+
+fn group_summary(g: &Group, items: &[Item], now: u32) -> String {
+    let n = items.len();
+    let mut s = if n == 1 {
+        items[0].label.clone()
+    } else {
+        // the biggest few by name, so the card says what is inside
+        let mut names: Vec<&str> = Vec::new();
+        for it in items {
+            let l = it.label.split(" \u{203a} ").next().unwrap_or(&it.label);
+            if !names.contains(&l) {
+                names.push(l);
+            }
+            if names.len() == 3 {
+                break;
+            }
+        }
+        let more = n.saturating_sub(names.len());
+        if more > 0 {
+            format!("{} and {more} more", names.join(", "))
+        } else {
+            names.join(", ")
+        }
+    };
+    if g.project_based {
+        let idle = items.iter().filter(|i| now.saturating_sub(i.mtime) >= 60 * DAY).count();
+        if idle > 0 {
+            s.push_str(&format!(" · {idle} untouched for 2+ months"));
+        }
+    }
+    let shared: u64 = items.iter().map(|i| i.shared).sum();
+    if shared > (128 << 20) {
+        s.push_str(&format!(" · {} hard-linked elsewhere (not freed)", fmt::size(shared)));
+    }
+    s
+}
+
+/// Trim (when a distro is given), stop Docker Desktop and WSL, then compact
+/// the virtual disk with diskpart. Runs elevated.
+pub fn compact_script(distro: &str, path: &str) -> String {
+    compact_script_all(&[(distro.to_string(), path.to_string())])
+}
+
+/// Compacts several disks in one go: every trim first, one shutdown, then
+/// diskpart for each disk in turn (WSL must stay down while it runs).
+pub fn compact_script_all(disks: &[(String, String)]) -> String {
+    let mut s = String::new();
+    for (d, _) in disks {
+        if !d.is_empty() {
+            s.push_str(&format!("wsl -d {} -u root -- fstrim -av; ", ps_arg(d)));
+        }
+    }
+    s.push_str("Get-Process 'Docker Desktop','com.docker.backend','com.docker.build' -ErrorAction SilentlyContinue | Stop-Process -Force; wsl --shutdown; ");
+    for (_, p) in disks {
+        // a fresh temp file per disk, so two windows never share a diskpart script
+        s.push_str(&format!(
+            "$s = New-TemporaryFile; Set-Content -Encoding ascii $s \"select vdisk file=`\"{}`\"`nattach vdisk readonly`ncompact vdisk`ndetach vdisk\"; diskpart /s $s; Remove-Item $s; ",
+            ps_dq_escape(p)
+        ));
+    }
+    s.trim_end().trim_end_matches(';').to_string()
+}
+
+/// Only letters, digits and `._-/`: safe to put on any command line as is
+/// (Hugging Face repo ids, WSL distro names).
+pub fn plain_token(s: &str) -> bool {
+    !s.is_empty() && s.chars().all(|c| c.is_ascii_alphanumeric() || matches!(c, '.' | '_' | '-' | '/'))
+}
+
+/// One PowerShell argument: as is when plain, single-quoted otherwise.
+pub fn ps_arg(s: &str) -> String {
+    if plain_token(s) {
+        s.to_string()
+    } else {
+        ps_single_quoted(s)
+    }
+}
+
+/// Text for inside a PowerShell "…" string: backtick-escapes every character
+/// PowerShell treats as special there, typographic quotes included.
+pub fn ps_dq_escape(s: &str) -> String {
+    let mut out = String::with_capacity(s.len() + 8);
+    for ch in s.chars() {
+        if matches!(ch, '`' | '$' | '"' | '\u{201C}' | '\u{201D}' | '\u{201E}') {
+            out.push('`');
+        }
+        out.push(ch);
+    }
+    out
+}
+
+/// A PowerShell '…' literal: every single-quote character, typographic ones
+/// included, is doubled.
+pub fn ps_single_quoted(s: &str) -> String {
+    let mut out = String::with_capacity(s.len() + 2);
+    out.push('\'');
+    for ch in s.chars() {
+        if matches!(ch, '\'' | '\u{2018}' | '\u{2019}' | '\u{201A}' | '\u{201B}') {
+            out.push(ch);
+        }
+        out.push(ch);
+    }
+    out.push('\'');
+    out
+}
+
+/// Knowledge for a single node ("What is this?").
+#[derive(Clone, Debug, Default)]
+pub struct Explanation {
+    pub title: String,
+    pub what: String,
+    pub how: String,
+    pub safety: Option<Safety>,
+}
+
+pub fn explain(t: &Tree, id: u32, a: &Analysis) -> Option<Explanation> {
+    if let Some(k) = a.known.get(&id) {
+        match *k {
+            Known::Loc(i) if i < kb::LOCATIONS.len() => {
+                let r = &kb::LOCATIONS[i];
+                let g = kb::GROUPS.iter().find(|g| g.id == r.group);
+                return Some(Explanation {
+                    title: if r.label.is_empty() { g.map(|g| g.title).unwrap_or("").to_string() } else { r.label.to_string() },
+                    what: if r.what.is_empty() { g.map(|g| g.what).unwrap_or("").to_string() } else { r.what.to_string() },
+                    how: if r.how.is_empty() { g.map(|g| g.how).unwrap_or("").to_string() } else { r.how.to_string() },
+                    safety: Some(r.safety),
+                });
+            }
+            Known::Name(i) => {
+                let r = &kb::NAMES[i];
+                let g = kb::GROUPS.iter().find(|g| g.id == r.group);
+                return Some(Explanation {
+                    title: g.map(|g| g.title).unwrap_or(r.group).to_string(),
+                    what: g.map(|g| g.what).unwrap_or("").to_string(),
+                    how: g.map(|g| g.how).unwrap_or("").to_string(),
+                    safety: Some(r.safety),
+                });
+            }
+            _ => {}
+        }
+    }
+    let nd = t.node(id);
+    if nd.flags & flags::SLACK != 0 {
+        return Some(Explanation { title: "Unused space inside the virtual disk".into(), what: kb::SLACK_WHAT.into(), how: kb::SLACK_HOW.into(), safety: Some(Safety::Safe) });
+    }
+    if nd.flags & flags::META != 0 {
+        return Some(Explanation { title: "Filesystem metadata".into(), what: kb::META_WHAT.into(), how: String::new(), safety: Some(Safety::Info) });
+    }
+    if nd.flags & flags::FREE != 0 {
+        return Some(Explanation { title: "Free space".into(), what: "Unallocated space on this volume.".into(), how: String::new(), safety: None });
+    }
+    if nd.flags & flags::UNACCOUNTED != 0 {
+        return Some(Explanation { title: "Not attributed to files".into(), what: kb::UNACCOUNTED_WHAT.into(), how: String::new(), safety: Some(Safety::Info) });
+    }
+    let nm = t.name(id);
+    let ln = lower(nm);
+    let at_root = t.parent(id) == Some(t.root) && !t.info.linux && nd.flags & flags::LINUX == 0;
+    for e in kb::NAMED {
+        if e.root_only && !at_root {
+            continue;
+        }
+        if glob_match(e.name, &ln) {
+            return Some(Explanation { title: e.title.to_string(), what: e.what.to_string(), how: e.how.to_string(), safety: Some(e.safety) });
+        }
+    }
+    if nd.flags & flags::CONTAINER != 0 || ln.ends_with(".vhdx") {
+        return Some(Explanation { title: "Virtual hard disk".into(), what: kb::WSL_DISK_WHAT.into(), how: String::new(), safety: Some(Safety::Info) });
+    }
+    if nd.flags & flags::HARDLINK != 0 {
+        return Some(Explanation {
+            title: "Hard-linked file".into(),
+            what: "This file has several names. Its bytes are stored once and counted at one location only, so deleting just this name frees nothing while another name remains."
+                .into(),
+            how: String::new(),
+            safety: None,
+        });
+    }
+    if nd.flags & flags::CLOUD != 0 {
+        return Some(Explanation {
+            title: "Cloud placeholder".into(),
+            what: "This file lives in the cloud (OneDrive or another sync provider) and takes little or no local space until opened.".into(),
+            how: String::new(),
+            safety: None,
+        });
+    }
+    let k = t.kind(id);
+    if !nd.is_dir() && k == Kind::Model {
+        return Some(Explanation { title: "Model weights".into(), what: kb::MODEL_FILE_WHAT.into(), how: String::new(), safety: Some(Safety::Review) });
+    }
+    None
+}
+
+/// Directory names treated as build artifacts when computing project activity.
+pub fn is_artifact_name(n: &str) -> bool {
+    kb::ARTIFACT_NAMES.contains(&lower(n).as_str())
+}
+
+pub fn node_label(t: &Tree, id: u32) -> String {
+    if id == NONE {
+        return String::new();
+    }
+    t.name(id).to_string()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::tree::{TreeBuilder, TreeInfo};
+
+    const MB: u64 = 1 << 20;
+
+    fn env() -> Env {
+        Env { now: 30_000_000, min_bytes: 1, user: Some("me".into()), large_file: 1 << 30, ..Default::default() }
+    }
+
+    fn file(b: &mut TreeBuilder, p: u32, n: &str, sz: u64) {
+        b.push(p, n, 0, sz, sz, 20_000_000);
+    }
+
+    fn dir(b: &mut TreeBuilder, p: u32, n: &str) -> u32 {
+        b.push(p, n, flags::DIR, 0, 0, 20_000_000)
+    }
+
+    fn ids(a: &Analysis) -> Vec<&str> {
+        a.insights.iter().map(|i| i.id.as_str()).collect()
+    }
+
+    #[test]
+    fn data_drive_root_is_not_system() {
+        // D:\AMD and D:\ESD on a data volume are user folders, not installer leftovers
+        let mut b = TreeBuilder::new(true);
+        let r = b.push(NONE, "D:", flags::DIR | flags::FS_ROOT, 0, 0, 0);
+        b.root = r;
+        let amd = dir(&mut b, r, "AMD");
+        file(&mut b, amd, "rocm.zip", 900 * MB);
+        let esd = dir(&mut b, r, "ESD");
+        file(&mut b, esd, "data.csv", 300 * MB);
+        let t = b.finalize(TreeInfo { root_path: "D:\\".into(), ..Default::default() });
+        let a = analyze(&t, &env());
+        assert!(!ids(&a).contains(&"driver-leftovers"), "{:?}", ids(&a));
+        assert!(!ids(&a).contains(&"windows-update"), "{:?}", ids(&a));
+    }
+
+    #[test]
+    fn installed_apps_are_left_alone() {
+        let mut b = TreeBuilder::new(true);
+        let r = b.push(NONE, "C:", flags::DIR | flags::FS_ROOT, 0, 0, 0);
+        b.root = r;
+        let w = dir(&mut b, r, "Windows");
+        dir(&mut b, w, "System32");
+        let u = dir(&mut b, r, "Users");
+        let me = dir(&mut b, u, "me");
+        let ad = dir(&mut b, me, "AppData");
+        let local = dir(&mut b, ad, "Local");
+        let progs = dir(&mut b, local, "Programs");
+        let app = dir(&mut b, progs, "cursor");
+        let res = dir(&mut b, app, "resources");
+        let appd = dir(&mut b, res, "app");
+        file(&mut b, appd, "package.json", 1000);
+        let nm = dir(&mut b, appd, "node_modules");
+        file(&mut b, nm, "big.node", 200 * MB);
+        // a real project next to it
+        let code = dir(&mut b, me, "code");
+        let proj = dir(&mut b, code, "web");
+        file(&mut b, proj, "package.json", 1000);
+        let pnm = dir(&mut b, proj, "node_modules");
+        file(&mut b, pnm, "lib.js", 50 * MB);
+        let t = b.finalize(TreeInfo { root_path: "C:\\".into(), ..Default::default() });
+        let a = analyze(&t, &env());
+        let nmi = a.insights.iter().find(|i| i.id == "node_modules").expect("node_modules insight");
+        assert_eq!(nmi.items.len(), 1);
+        assert_eq!(nmi.items[0].label, "web");
+    }
+
+    #[test]
+    fn finds_artifacts_inside_wsl() {
+        let mut b = TreeBuilder::new(true);
+        let r = b.push(NONE, "C:", flags::DIR | flags::FS_ROOT, 0, 0, 0);
+        b.root = r;
+        let d = dir(&mut b, r, "wsl");
+        file(&mut b, d, "ext4.vhdx", 2048 * MB);
+        let mut t = b.finalize(TreeInfo { root_path: "C:\\".into(), ..Default::default() });
+        let vhdx = t.resolve("wsl\\ext4.vhdx").unwrap();
+        let mut lb = TreeBuilder::new(false);
+        let lr = lb.push(NONE, "/", flags::DIR | flags::FS_ROOT, 0, 0, 0);
+        lb.root = lr;
+        let home = lb.push(lr, "home", flags::DIR, 0, 0, 0);
+        let me = lb.push(home, "me", flags::DIR, 0, 0, 0);
+        let p = lb.push(me, "api", flags::DIR, 0, 0, 0);
+        lb.push(p, "Cargo.toml", 0, 1000, 4096, 20_000_000);
+        let tg = lb.push(p, "target", flags::DIR, 0, 0, 20_000_000);
+        lb.push(tg, "app.rlib", 0, 900 * MB, 900 * MB, 20_000_000);
+        let info = crate::codec::HelperInfo { total_bytes: 1 << 40, free_bytes: (1 << 40) - (1 << 30), used_bytes: 1 << 30, ..Default::default() };
+        t.graft(vhdx, &crate::wsl::wrap_for_graft(lb, &info, 2048 * MB, "Ubuntu"), "Ubuntu");
+        let a = analyze(&t, &env());
+        let rt = a.insights.iter().find(|i| i.id == "rust-target").expect("rust target inside WSL");
+        assert_eq!(rt.items[0].label, "api");
+        assert!(t.path(rt.items[0].node).starts_with("\\\\wsl.localhost\\Ubuntu\\"));
+    }
+
+    #[test]
+    fn scratch_names() {
+        assert!(scratch_name("tmp"));
+        assert!(scratch_name("tmp25"));
+        assert!(scratch_name("temp-2"));
+        assert!(scratch_name("Scratch"));
+        assert!(!scratch_name("templates"));
+        assert!(!scratch_name("temperature-data"));
+    }
+
+    #[test]
+    fn tmp_keeps_session_sockets() {
+        let mut b = TreeBuilder::new(false);
+        let r = b.push(NONE, "/", flags::DIR | flags::FS_ROOT, 0, 0, 0);
+        b.root = r;
+        let tmp = b.push(r, "tmp", flags::DIR, 0, 0, 0);
+        b.push(tmp, "tmux-1000", flags::DIR, 0, 0, 1000);
+        b.push(tmp, "old.log", 0, 10, 4096, 1000);
+        b.push(tmp, ".X11-unix", flags::DIR, 0, 0, 1000);
+        let t = b.finalize(TreeInfo { root_path: "/".into(), linux: true, ..Default::default() });
+        let tmp = t.resolve("tmp").unwrap();
+        let old = older_than(&t, tmp, 7, 30_000_000);
+        assert_eq!(old.len(), 1);
+        assert_eq!(t.name(old[0]), "old.log");
+    }
+}

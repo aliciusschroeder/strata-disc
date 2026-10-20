@@ -1,0 +1,795 @@
+//! Synthetic "Windows 11 + WSL 2 developer machine" used for tests, UI work
+//! and the app's --demo mode. Deterministic for a given seed.
+
+use crate::codec::HelperInfo;
+use crate::insights::{DockerDf, Env, WslDistro};
+use crate::tree::{flags, ScanMethod, Tree, TreeBuilder, TreeInfo, NONE};
+
+struct Rng(u64);
+impl Rng {
+    fn next(&mut self) -> u64 {
+        self.0 ^= self.0 << 13;
+        self.0 ^= self.0 >> 7;
+        self.0 ^= self.0 << 17;
+        self.0
+    }
+    fn range(&mut self, a: u64, b: u64) -> u64 {
+        if b <= a {
+            a
+        } else {
+            a + self.next() % (b - a)
+        }
+    }
+    fn pick<'a>(&mut self, v: &[&'a str]) -> &'a str {
+        v[(self.next() % v.len() as u64) as usize]
+    }
+}
+
+pub const NOW: u32 = 29_335_000; // ~2025-10-11 in minutes since epoch
+const DAY: u32 = 1440;
+const GB: u64 = 1 << 30;
+const MB: u64 = 1 << 20;
+
+struct B {
+    b: TreeBuilder,
+    r: Rng,
+    linux: bool,
+    next_key: u64,
+    dirs: rustc_hash::FxHashMap<(u32, String), u32>,
+}
+
+impl B {
+    fn dir(&mut self, p: u32, name: &str) -> u32 {
+        let key = (p, name.to_ascii_lowercase());
+        if let Some(&d) = self.dirs.get(&key) {
+            return d;
+        }
+        let d = self.b.push(p, name, flags::DIR, 0, if self.linux { 4096 } else { 0 }, 0);
+        self.dirs.insert(key, d);
+        d
+    }
+    fn path(&mut self, p: u32, path: &str) -> u32 {
+        let mut cur = p;
+        for c in path.split(['\\', '/']).filter(|c| !c.is_empty()) {
+            cur = self.dir(cur, c);
+        }
+        cur
+    }
+    fn alloc_of(&self, size: u64) -> u64 {
+        if size < 700 && !self.linux {
+            0
+        } else {
+            size.div_ceil(4096) * 4096
+        }
+    }
+    fn file(&mut self, p: u32, name: &str, size: u64, age_days: u32) -> u32 {
+        let a = self.alloc_of(size);
+        let jitter = (self.r.next() % 1440) as u32;
+        self.b.push(p, name, 0, size, a, NOW.saturating_sub(age_days * DAY + jitter))
+    }
+    fn fl(&mut self, p: u32, name: &str, size: u64, age_days: u32, fl: u32) -> u32 {
+        let a = if fl & flags::CLOUD != 0 { 0 } else { self.alloc_of(size) };
+        self.b.push(p, name, fl, size, a, NOW.saturating_sub(age_days * DAY))
+    }
+    fn many(&mut self, p: u32, n: usize, exts: &[&str], min: u64, max: u64, age: (u32, u32)) {
+        for i in 0..n {
+            let e = self.r.pick(exts);
+            let sz = self.r.range(min, max);
+            let ag = self.r.range(age.0 as u64, age.1 as u64 + 1) as u32;
+            let name = format!("{}{}.{}", self.r.pick(&["index", "util", "core", "main", "lib", "types", "data", "test", "mod", "api", "chunk"]), i, e);
+            self.file(p, &name, sz, ag);
+        }
+    }
+    /// Recursive package-like tree of small files totaling roughly `bytes`.
+    fn pkgtree(&mut self, p: u32, bytes: u64, files_per_dir: usize, exts: &[&str], age: (u32, u32), depth: u32) {
+        let mut left = bytes;
+        let mut i = 0;
+        while left > 0 {
+            let name = format!("{}{}", self.r.pick(&["pkg", "lib", "src", "dist", "esm", "cjs", "node", "core", "utils", "vendor"]), i);
+            let d = self.dir(p, &name);
+            let chunk = (bytes / 6).max(64 * 1024).min(left);
+            if depth > 0 && chunk > 2 * MB {
+                self.pkgtree(d, chunk, files_per_dir, exts, age, depth - 1);
+            } else {
+                let n = files_per_dir.max(1);
+                let avg = (chunk / n as u64).max(64);
+                self.many(d, n, exts, avg / 3, avg * 2, age);
+            }
+            left = left.saturating_sub(chunk);
+            i += 1;
+        }
+    }
+    fn key(&mut self) -> u64 {
+        self.next_key += 1;
+        self.next_key
+    }
+    fn link(&mut self, a: u32, b: u32) {
+        let k = self.key();
+        self.b.link_keys.push((a, k));
+        self.b.link_keys.push((b, k));
+        self.b.nodes[a as usize].flags |= flags::HARDLINK;
+        self.b.nodes[b as usize].flags |= flags::HARDLINK;
+    }
+}
+
+fn win_tree(seed: u64) -> (Tree, u32, u32) {
+    let mut s = B { b: TreeBuilder::new(true), r: Rng(seed | 1), linux: false, next_key: 1 << 40, dirs: Default::default() };
+    let root = s.b.push(NONE, "C:", flags::DIR | flags::FS_ROOT, 0, 0, NOW);
+    s.b.root = root;
+    let sysf = flags::SYSTEM | flags::HIDDEN;
+    s.fl(root, "$MFT", 3 * GB + 420 * MB, 0, sysf);
+    s.fl(root, "$LogFile", 64 * MB, 0, sysf);
+    s.fl(root, "$Secure", 120 * MB, 0, sysf);
+    s.fl(root, "$Bitmap", 30 * MB, 0, sysf);
+    let ext = s.dir(root, "$Extend");
+    s.fl(ext, "$UsnJrnl", 48 * MB, 0, sysf);
+    s.fl(root, "pagefile.sys", 19 * GB, 0, sysf);
+    s.fl(root, "hiberfil.sys", 25 * GB + 300 * MB, 2, sysf);
+    s.fl(root, "swapfile.sys", 16 * MB, 2, sysf);
+    s.fl(root, "DumpStack.log.tmp", 8 * 1024, 2, sysf);
+    let svi = s.dir(root, "System Volume Information");
+    for i in 0..4 {
+        s.fl(svi, &format!("{{3808876b-c176-4e48-b7ae-04046e6cc75{i}}}{{3808876b-c176-4e48-b7ae-04046e6cc752}}"), 2 * GB + i * 700 * MB, 20 + i as u32 * 14, sysf);
+    }
+    let rb = s.path(root, "$Recycle.Bin\\S-1-5-21-3623811015-3361044348-30300820-1001");
+    for i in 0..40 {
+        let sz = s.r.range(MB, 400 * MB);
+        s.file(rb, &format!("$R{:06X}.zip", i * 7919), sz, 10 + i);
+    }
+    // Windows
+    let win = s.dir(root, "Windows");
+    let sys32 = s.dir(win, "System32");
+    let winsxs = s.dir(win, "WinSxS");
+    let mut sys_files = Vec::new();
+    for i in 0..6000 {
+        let sz = s.r.range(8 * 1024, 3 * MB);
+        let ext = s.r.pick(&["dll", "exe", "sys", "mui", "dat"]);
+        let f = s.file(sys32, &format!("system_{i}.{ext}"), sz, 120);
+        sys_files.push((f, sz, ext));
+    }
+    for (i, (f, sz, ext)) in sys_files.iter().enumerate() {
+        if i % 3 != 0 {
+            let comp = s.dir(winsxs, &format!("amd64_microsoft-windows-component{i}_31bf3856ad364e35_10.0.26100.{}_none", 1000 + i % 300));
+            let l = s.file(comp, &format!("system_{i}.{ext}"), *sz, 120);
+            s.link(*f, l);
+        }
+    }
+    let winsxs_ex = s.dir(winsxs, "Backup");
+    s.many(winsxs_ex, 800, &["dll", "cat", "manifest"], 100 * 1024, 9 * MB, (200, 400));
+    let inst = s.dir(win, "Installer");
+    s.many(inst, 300, &["msi", "msp"], MB, 60 * MB, (30, 900));
+    let sd = s.path(win, "SoftwareDistribution\\Download");
+    for i in 0..12 {
+        let hx = s.r.next() as u128 * (i + 1);
+        let d = s.dir(sd, &format!("{hx:032x}"));
+        s.many(d, 8, &["cab", "psf", "msu"], 10 * MB, 160 * MB, (15, 60));
+    }
+    let wtemp = s.dir(win, "Temp");
+    s.many(wtemp, 200, &["tmp", "log", "etl"], 10 * 1024, 30 * MB, (0, 200));
+    let lkr = s.dir(win, "LiveKernelReports");
+    s.file(lkr, "WATCHDOG-20250811-1022.dmp", 1100 * MB, 61);
+    s.file(lkr, "NDIS-20250402-0931.dmp", 780 * MB, 192);
+    let fr = s.path(win, "System32\\DriverStore\\FileRepository");
+    for (i, age) in [3u32, 50, 140, 260].iter().enumerate() {
+        let d = s.dir(fr, &format!("nv_dispi.inf_amd64_{:016x}", 0x5f3a7_u64 * (i as u64 + 3)));
+        s.many(d, 60, &["dll", "bin", "sys"], 2 * MB, 40 * MB, (*age, *age));
+    }
+    for i in 0..900 {
+        let d = s.dir(fr, &format!("driver{i}.inf_amd64_{:016x}", i * 31337));
+        s.many(d, 3, &["sys", "inf", "cat"], 8 * 1024, 400 * 1024, (200, 900));
+    }
+    s.pkgtree(sys32, 6 * GB, 40, &["dll", "exe", "mui"], (60, 200), 2);
+    let assembly = s.dir(win, "assembly");
+    s.pkgtree(assembly, 3 * GB, 30, &["dll", "ni.dll"], (100, 500), 1);
+    // Program files
+    let pf = s.dir(root, "Program Files");
+    for (app, gb) in [
+        ("NVIDIA Corporation", 2.6),
+        ("Docker", 3.2),
+        ("Microsoft Visual Studio", 14.0),
+        ("JetBrains", 6.5),
+        ("Blender Foundation", 1.4),
+        ("NVIDIA GPU Computing Toolkit", 9.2),
+        ("Git", 0.4),
+        ("PowerShell", 0.3),
+        ("WindowsApps", 11.0),
+        ("Microsoft Office", 3.4),
+    ] {
+        let d = s.dir(pf, app);
+        s.pkgtree(d, (gb * GB as f64) as u64, 50, &["dll", "exe", "pak", "dat", "json"], (20, 400), 2);
+    }
+    let pf86 = s.dir(root, "Program Files (x86)");
+    let steam = s.path(pf86, "Steam\\steamapps");
+    let common = s.dir(steam, "common");
+    for (game, gb, age) in [("Cyberpunk 2077", 72.0, 40u32), ("Baldurs Gate 3", 128.0, 220), ("Hades II", 11.0, 5), ("Factorio", 3.1, 90)] {
+        let d = s.dir(common, game);
+        s.pkgtree(d, (gb * GB as f64) as u64, 30, &["pak", "bin", "dll", "exe"], (age, age + 30), 2);
+    }
+    let shc = s.dir(steam, "shadercache");
+    s.pkgtree(shc, 2 * GB + 400 * MB, 40, &["bin", "foz"], (1, 60), 1);
+    // ProgramData
+    let pd = s.dir(root, "ProgramData");
+    let pc = s.dir(pd, "Package Cache");
+    s.pkgtree(pc, 6 * GB, 10, &["msi", "cab", "exe"], (60, 700), 1);
+    let nvdl = s.path(pd, "NVIDIA Corporation\\Downloader");
+    s.many(nvdl, 4, &["exe"], 700 * MB, 900 * MB, (10, 100));
+    let wer = s.path(pd, "Microsoft\\Windows\\WER\\ReportArchive");
+    s.many(wer, 60, &["wer", "hdmp"], 100 * 1024, 30 * MB, (5, 300));
+    let nvroot = s.dir(root, "NVIDIA");
+    s.pkgtree(nvroot, 1400 * MB, 40, &["dll", "exe", "inf"], (300, 320), 1);
+
+    // ---------------- User profile ----------------
+    let home = s.path(root, "Users\\sam");
+    let local = s.path(home, "AppData\\Local");
+    let roaming = s.path(home, "AppData\\Roaming");
+    // Hugging Face
+    let hub = s.path(home, ".cache\\huggingface\\hub");
+    let hf = [
+        ("models--Qwen--Qwen3-8B", 16.4, 12u32),
+        ("models--meta-llama--Llama-3.1-8B-Instruct", 16.1, 210),
+        ("models--black-forest-labs--FLUX.1-dev", 33.7, 160),
+        ("models--openai--whisper-large-v3", 3.1, 35),
+        ("models--sentence-transformers--all-MiniLM-L6-v2", 0.09, 3),
+        ("models--Qwen--Qwen2.5-VL-7B-Instruct", 15.8, 300),
+        ("models--stabilityai--stable-diffusion-xl-base-1.0", 13.9, 420),
+        ("datasets--HuggingFaceFW--fineweb-edu", 8.2, 150),
+    ];
+    let mut qwen_files = Vec::new();
+    for (name, gb, age) in hf {
+        let m = s.dir(hub, name);
+        let snap = s.path(m, "snapshots\\a1b2c3d4e5f6");
+        let shards = ((gb as f64 / 4.0).ceil() as u32).max(1);
+        for k in 0..shards {
+            let f = s.file(snap, &format!("model-{:05}-of-{:05}.safetensors", k + 1, shards), (gb as f64 * GB as f64 / shards as f64) as u64, age);
+            if name.contains("Qwen3-8B") {
+                qwen_files.push(f);
+            }
+        }
+        s.file(snap, "config.json", 1800, age);
+        s.file(snap, "tokenizer.json", 7 * MB, age);
+    }
+    let torch_hub = s.path(home, ".cache\\torch\\hub\\checkpoints");
+    s.many(torch_hub, 6, &["pth"], 90 * MB, 600 * MB, (100, 400));
+    // Ollama
+    let om = s.path(home, ".ollama\\models");
+    let blobs = s.dir(om, "blobs");
+    for (i, gbs) in [4.7f64, 9.0, 0.27, 19.0, 2.0].iter().enumerate() {
+        s.file(blobs, &format!("sha256-{:064x}", (i as u128 + 7) * 0x9e3779b97f4a7c15), (gbs * GB as f64) as u64, 30 + i as u32 * 40);
+    }
+    let man = s.path(om, "manifests\\registry.ollama.ai\\library");
+    for (m, tag) in [("llama3.1", "8b"), ("qwen2.5-coder", "14b"), ("nomic-embed-text", "latest"), ("deepseek-r1", "32b"), ("gemma3", "4b")] {
+        let d = s.dir(man, m);
+        s.file(d, tag, 900, 40);
+    }
+    // LM Studio
+    let lms = s.path(home, ".lmstudio\\models\\lmstudio-community");
+    for (repo, gb, age) in [("Qwen3-30B-A3B-GGUF", 18.6, 60u32), ("gemma-3-27b-it-GGUF", 16.5, 190), ("Mistral-Small-3.2-24B-Instruct-2506-GGUF", 14.3, 95)] {
+        let d = s.dir(lms, repo);
+        s.file(d, &format!("{repo}-Q4_K_M.gguf"), (gb * GB as f64) as u64, age);
+    }
+    // Rust
+    let cargo = s.path(home, ".cargo\\registry");
+    let cc = s.path(cargo, "cache\\index.crates.io-1949cf8c6b5b557f");
+    s.many(cc, 900, &["crate"], 20 * 1024, 3 * MB, (5, 500));
+    let csrc = s.path(cargo, "src\\index.crates.io-1949cf8c6b5b557f");
+    s.pkgtree(csrc, 3 * GB + 400 * MB, 60, &["rs", "toml", "md"], (5, 500), 2);
+    let tcs = s.path(home, ".rustup\\toolchains");
+    for (tc, age) in [
+        ("stable-x86_64-pc-windows-msvc", 20u32),
+        ("nightly-2025-03-01-x86_64-pc-windows-msvc", 220),
+        ("nightly-2025-08-14-x86_64-pc-windows-msvc", 60),
+        ("1.79.0-x86_64-pc-windows-msvc", 420),
+    ] {
+        let d = s.dir(tcs, tc);
+        s.pkgtree(d, 1300 * MB, 40, &["dll", "rlib", "exe", "html"], (age, age), 1);
+    }
+    // JVM
+    let gc = s.path(home, ".gradle\\caches");
+    s.pkgtree(gc, 4800 * MB, 40, &["jar", "bin", "lock"], (3, 300), 2);
+    let gw = s.path(home, ".gradle\\wrapper\\dists");
+    for v in ["gradle-8.2-bin", "gradle-8.7-bin", "gradle-8.10.2-all"] {
+        let d = s.dir(gw, v);
+        s.pkgtree(d, 380 * MB, 30, &["jar"], (100, 400), 1);
+    }
+    let m2 = s.path(home, ".m2\\repository");
+    s.pkgtree(m2, 1900 * MB, 30, &["jar", "pom", "sha1"], (60, 600), 2);
+    let jcpp = s.path(home, ".javacpp\\cache");
+    s.many(jcpp, 30, &["jar", "dll"], 5 * MB, 120 * MB, (100, 300));
+    // pnpm store (hard-linked into projects below)
+    let store = s.path(home, ".pnpm-store\\v10\\files");
+    let mut store_files: Vec<(u32, u64)> = Vec::new();
+    for b in 0..64 {
+        let d = s.dir(store, &format!("{b:02x}"));
+        for k in 0..220 {
+            let sz = s.r.range(500, 400 * 1024);
+            let ag = s.r.range(5, 300) as u32;
+            let f = s.file(d, &format!("{:062x}", (b as u128 * 1000 + k as u128) * 0x2545F4914F6CDD1D), sz, ag);
+            store_files.push((f, sz));
+        }
+    }
+    let npmc = s.path(home, "npm-cache\\_cacache");
+    s.pkgtree(npmc, 2300 * MB, 80, &["", "json"], (2, 400), 2);
+    let bun = s.path(home, ".bun\\install\\cache");
+    s.pkgtree(bun, 900 * MB, 60, &["js", "json", "tgz"], (10, 200), 1);
+    // Android / VMs
+    let avd = s.path(home, ".android\\avd");
+    for (n, gb, age) in [("Pixel_7_API_34.avd", 9.2, 140u32), ("Medium_Phone_API_35.avd", 7.1, 12)] {
+        let d = s.dir(avd, n);
+        s.file(d, "userdata-qemu.img.qcow2", (gb * 0.7 * GB as f64) as u64, age);
+        s.file(d, "cache.img", (gb * 0.3 * GB as f64) as u64, age);
+    }
+    let vb = s.path(home, "VirtualBox VMs");
+    for (n, gb, age) in [("Ubuntu 22.04 Server", 24.0, 480u32), ("Win10-Testbed", 41.0, 610)] {
+        let d = s.dir(vb, n);
+        s.file(d, &format!("{n}.vdi"), (gb * GB as f64) as u64, age);
+        s.file(d, &format!("{n}.vbox"), 9000, age);
+    }
+    // ML misc caches
+    for (p, sz, age) in [
+        (".triton\\cache", 650 * MB, 4u32),
+        (".cvlface_cache", 1200 * MB, 200),
+        (".fiftyone", 3100 * MB, 90),
+        (".skiko", 210 * MB, 30),
+        (".dspy_cache", 350 * MB, 40),
+        ("cachedir_joblib", 2200 * MB, 100),
+        (".modelscope", 5 * GB, 260),
+        (".unsloth", 480 * MB, 20),
+    ] {
+        let d = s.path(home, p);
+        s.pkgtree(d, sz, 20, &["bin", "json", "pkl", "db"], (age, age + 10), 1);
+    }
+    // Projects with node_modules (pnpm-linked), Rust targets, venvs
+    let uvc = s.path(local, "uv\\cache\\archive-v0");
+    let mut uv_torch: Vec<(u32, u64, String)> = Vec::new();
+    for (i, (n, sz)) in
+        [("torch_cuda.dll", 1300 * MB), ("cudnn_engines_precompiled64_9.dll", 610 * MB), ("cublasLt64_12.dll", 540 * MB), ("torch_cpu.dll", 420 * MB), ("nccl.dll", 230 * MB)]
+            .iter()
+            .enumerate()
+    {
+        let d = s.path(uvc, &format!("Zx{i}aQ9\\torch\\lib"));
+        let f = s.file(d, n, *sz, 50);
+        uv_torch.push((f, *sz, n.to_string()));
+    }
+    let uvsimple = s.path(local, "uv\\cache\\simple-v16");
+    s.many(uvsimple, 300, &["msgpack"], 2 * 1024, 300 * 1024, (1, 100));
+    let uvwheels = s.path(local, "uv\\cache\\wheels-v5");
+    s.pkgtree(uvwheels, 5 * GB, 30, &["whl", "msgpack"], (5, 300), 1);
+    let gp = s.dir(home, "code");
+    let projects = [
+        ("orbit-api", "js", 15u32),
+        ("vision-lab", "py", 40),
+        ("storefront", "js", 220),
+        ("pose-coach", "py", 70),
+        ("fare-watch", "js", 8),
+        ("trace2sdk", "rs", 30),
+        ("tiny-orm", "rs", 400),
+        ("pdf-pipeline", "py", 120),
+        ("voice-agent", "py", 260),
+        ("retro-ui", "js", 3),
+        ("spider-rs", "rs", 180),
+        ("wakeword-satellite", "py", 25),
+        ("personal-agent", "rs", 6),
+        ("photogrammetry-rack", "py", 330),
+        ("riftbound", "js", 500),
+    ];
+    for (pi, (name, kind, age)) in projects.iter().enumerate() {
+        let p = s.dir(gp, name);
+        let src = s.dir(p, "src");
+        let n_src = 40 + (pi * 7) % 60;
+        s.many(
+            src,
+            n_src,
+            &[match *kind {
+                "js" => "tsx",
+                "py" => "py",
+                _ => "rs",
+            }],
+            500,
+            30_000,
+            (*age, *age + 20),
+        );
+        let g = s.dir(p, ".git");
+        let gsz = s.r.range(20 * MB, 900 * MB);
+        s.pkgtree(g, gsz, 50, &["pack", "idx", ""], (*age, *age + 5), 1);
+        match *kind {
+            "js" => {
+                s.file(p, "package.json", 2400, *age);
+                s.file(p, "pnpm-lock.yaml", 300_000, *age);
+                let nm = s.dir(p, "node_modules");
+                let pn = s.path(nm, ".pnpm");
+                // hard links into the store
+                let take = 600 + (pi * 131) % 900;
+                for k in 0..take {
+                    let (sf, sz) = store_files[(k * 7 + pi * 13) % store_files.len()];
+                    let d = s.path(pn, &format!("pkg{}@1.{}.0\\node_modules\\pkg{}", k / 12, k % 7, k / 12));
+                    let f = s.file(d, &format!("file{k}.js"), sz, *age);
+                    s.link(sf, f);
+                }
+                // some unlinked files (built native modules)
+                let native = s.path(nm, ".pnpm\\esbuild-windows-64@0.21.5\\node_modules\\esbuild-windows-64");
+                s.file(native, "esbuild.exe", 9 * MB, *age);
+                if pi % 2 == 0 {
+                    let nx = s.dir(p, ".next");
+                    let nsz = s.r.range(200 * MB, 1200 * MB);
+                    s.pkgtree(nx, nsz, 40, &["js", "map", "pack"], (*age, *age + 1), 1);
+                }
+                if *name == "orbit-api" {
+                    let ab = s.path(p, "android\\app\\build");
+                    let android = s.path(p, "android");
+                    s.file(android, "build.gradle", 4000, *age);
+                    s.pkgtree(ab, 2600 * MB, 40, &["dex", "so", "apk", "class"], (*age, *age + 2), 2);
+                }
+            }
+            "py" => {
+                s.file(p, "pyproject.toml", 1500, *age);
+                s.file(p, "uv.lock", 400_000, *age);
+                let venv = s.dir(p, ".venv");
+                s.file(venv, "pyvenv.cfg", 300, *age);
+                let lib = s.path(venv, "Lib\\site-packages\\torch\\lib");
+                for (f, sz, n) in uv_torch.clone() {
+                    let l = s.file(lib, &n, sz, *age);
+                    s.link(f, l);
+                }
+                let sp = s.path(venv, "Lib\\site-packages");
+                let ssz = s.r.range(300 * MB, 1500 * MB);
+                s.pkgtree(sp, ssz, 50, &["py", "pyd", "pyc"], (*age, *age + 1), 2);
+                let pc = s.dir(src, "__pycache__");
+                s.many(pc, 30, &["pyc"], 2000, 60_000, (*age, *age));
+                if pi % 3 == 0 {
+                    let wb = s.dir(p, "wandb");
+                    for r in 0..6 {
+                        let rd = s.dir(wb, &format!("run-20250{}{:02}_120000-{:08x}", 1 + r % 9, 10 + r, r * 7777));
+                        s.many(rd, 20, &["wandb", "json", "log"], 10_000, 20 * MB, (*age + r as u32 * 3, *age + 30));
+                    }
+                    s.file(wb, "latest-run", 0, *age);
+                }
+            }
+            _ => {
+                s.file(p, "Cargo.toml", 1200, *age);
+                s.file(p, "Cargo.lock", 90_000, *age);
+                let t = s.dir(p, "target");
+                s.file(t, "CACHEDIR.TAG", 177, *age);
+                let dbg = s.path(t, "debug\\deps");
+                let tsize = s.r.range(2 * GB, 12 * GB);
+                s.pkgtree(dbg, tsize, 60, &["rlib", "rmeta", "pdb", "exe", "dll"], (*age, *age + 1), 2);
+                let inc = s.path(t, "debug\\incremental");
+                let isz = s.r.range(300 * MB, 2 * GB);
+                s.pkgtree(inc, isz, 40, &["bin", "o"], (*age, *age + 1), 1);
+            }
+        }
+    }
+    // Visual Studio solution
+    let vs = s.path(home, "source\\repos\\EngineTools");
+    s.file(vs, "EngineTools.sln", 8000, 150);
+    let dotv = s.dir(vs, ".vs");
+    s.file(dotv, "Browse.VC.db", 1800 * MB, 150);
+    let ipch = s.path(dotv, "EngineTools\\v17\\ipch");
+    s.many(ipch, 20, &["ipch"], 30 * MB, 120 * MB, (150, 150));
+    let proj = s.dir(vs, "Core");
+    s.file(proj, "Core.csproj", 4000, 150);
+    let bin = s.path(proj, "bin\\Debug\\net8.0");
+    s.many(bin, 120, &["dll", "pdb", "exe"], 50_000, 8 * MB, (150, 150));
+    let obj = s.dir(proj, "obj");
+    s.many(obj, 80, &["cache", "dll", "json"], 1000, 3 * MB, (150, 150));
+    // scratch folders
+    for (n, gb, age) in [("scratch-a", 4.2, 300u32), ("scratch-b", 1.2, 90), ("scratch-c", 0.6, 60), ("scratch-d", 2.8, 30), ("scratch-e", 0.3, 9)] {
+        let d = s.dir(home, n);
+        s.pkgtree(d, (gb * GB as f64) as u64, 20, &["zip", "json", "png", "mp4", "csv"], (age, age + 5), 1);
+    }
+    // Downloads
+    let dl = s.dir(home, "Downloads");
+    for (n, gb, age) in [
+        ("ubuntu-24.04.2-desktop-amd64.iso", 6.1, 200u32),
+        ("Win11_24H2_EnglishInternational_x64.iso", 5.6, 330),
+        ("CUDA_12.6.2_windows.exe", 3.2, 260),
+        ("cudnn-windows-x86_64-9.5.0.50_cuda12-archive.zip", 0.9, 250),
+        ("DockerDesktopInstaller.exe", 0.6, 120),
+        ("Blender-4.2.0-windows-x64.msi", 0.38, 150),
+        ("VSCodeUserSetup-x64-1.104.0.exe", 0.1, 20),
+        ("dataset-coco-2017-val.zip", 0.8, 400),
+        ("StarTrek_Voyager_EF2_Patch.zip", 1.1, 600),
+        ("node-v22.11.0-x64.msi", 0.03, 90),
+    ] {
+        s.file(dl, n, (gb * GB as f64) as u64, age);
+    }
+    let coco = s.dir(dl, "dataset-coco-2017-val");
+    s.many(coco, 500, &["jpg"], 100_000, 300_000, (400, 400));
+    s.many(dl, 120, &["pdf", "png", "docx", "json"], 20_000, 8 * MB, (1, 700));
+    // Media (cold)
+    let vids = s.dir(home, "Videos");
+    let caps = s.dir(vids, "Captures");
+    s.many(caps, 60, &["mp4"], 200 * MB, 2 * GB, (20, 300));
+    let old = s.dir(vids, "Iceland 2022");
+    s.many(old, 80, &["mp4", "mov"], 300 * MB, 1500 * MB, (1100, 1150));
+    let pics = s.dir(home, "Pictures");
+    let pexp = s.dir(pics, "Lisbon 2024");
+    s.many(pexp, 1200, &["jpg", "heic", "dng"], 2 * MB, 40 * MB, (500, 520));
+    let docs = s.dir(home, "Documents");
+    s.many(docs, 400, &["pdf", "docx", "xlsx", "md"], 10_000, 20 * MB, (5, 1500));
+    // OneDrive with cloud placeholders
+    let od = s.dir(home, "OneDrive");
+    let odd = s.dir(od, "Archive");
+    for i in 0..300 {
+        let sz = s.r.range(MB, 200 * MB);
+        s.fl(odd, &format!("scan_{i:04}.pdf"), sz, 800, flags::CLOUD);
+    }
+    let odl = s.dir(od, "Work");
+    s.many(odl, 150, &["pptx", "xlsx", "pdf"], MB, 80 * MB, (30, 600));
+    // AppData\Local
+    let temp = s.dir(local, "Temp");
+    s.many(temp, 900, &["tmp", "log", "zip", "msi", "cab"], 1000, 40 * MB, (0, 400));
+    let ti = s.dir(temp, "torchinductor_sam");
+    s.pkgtree(ti, 1500 * MB, 40, &["py", "so", "cubin", "json"], (5, 80), 2);
+    let gr = s.dir(temp, "gradio");
+    s.many(gr, 200, &["png", "wav", "mp4"], 100_000, 20 * MB, (10, 200));
+    let pip = s.path(local, "pip\\cache\\http-v2");
+    s.pkgtree(pip, 3 * GB, 50, &["", "body"], (5, 500), 2);
+    let docker_disk = s.path(local, "Docker\\wsl\\disk");
+    s.file(docker_disk, "docker_data.vhdx", 64 * GB + 300 * MB, 1);
+    let lsd = s.path(local, "Packages\\CanonicalGroupLimited.Ubuntu24.04LTS_79rhkp1fndgsc\\LocalState");
+    let ubuntu_vhdx = s.file(lsd, "ext4.vhdx", 141 * GB + 512 * MB, 0);
+    let orphan = s.path(local, "wsl\\{8a3c7d21-55fe-4c9a-9b16-0d3f3c2b9e11}");
+    s.file(orphan, "ext4.vhdx", 12 * GB + 700 * MB, 410);
+    let nvx = s.path(local, "NVIDIA\\DXCache");
+    s.many(nvx, 300, &["nvph", "toc"], 100_000, 10 * MB, (1, 200));
+    let d3d = s.dir(local, "D3DSCache");
+    s.pkgtree(d3d, 420 * MB, 30, &["idx", "val", "lock"], (1, 90), 1);
+    for prof in ["Default", "Profile 1"] {
+        let ch = s.path(local, &format!("Google\\Chrome\\User Data\\{prof}"));
+        let c = s.path(ch, "Cache\\Cache_Data");
+        s.many(c, 400, &[""], 4000, 2 * MB, (0, 30));
+        let cc = s.dir(ch, "Code Cache");
+        s.pkgtree(cc, 600 * MB, 40, &[""], (0, 30), 1);
+        let sw = s.path(ch, "Service Worker\\CacheStorage");
+        s.pkgtree(sw, 900 * MB, 40, &[""], (0, 60), 1);
+    }
+    let edge = s.path(local, "Microsoft\\Edge\\User Data\\Default\\Cache\\Cache_Data");
+    s.many(edge, 200, &[""], 4000, 2 * MB, (0, 40));
+    let jb = s.dir(local, "JetBrains");
+    for (v, gb, age) in [("PyCharm2024.3", 2.1, 300u32), ("PyCharm2025.2", 3.0, 2), ("IntelliJIdea2025.1", 1.4, 120), ("RustRover2025.2", 2.2, 4), ("RustRover2024.3", 1.9, 330)] {
+        let d = s.dir(jb, v);
+        s.pkgtree(d, (gb * GB as f64) as u64, 30, &["dat", "len", "keys"], (age, age + 2), 1);
+    }
+    let gob = s.dir(local, "go-build");
+    s.pkgtree(gob, 1600 * MB, 60, &["", "d"], (5, 200), 1);
+    let pw = s.dir(local, "ms-playwright");
+    for b in ["chromium-1140", "chromium-1161", "firefox-1466", "webkit-2104"] {
+        let d = s.dir(pw, b);
+        s.pkgtree(d, 480 * MB, 30, &["dll", "exe", "pak"], (60, 300), 1);
+    }
+    let yc = s.path(local, "Yarn\\Cache\\v6");
+    s.many(yc, 500, &["tgz"], 10_000, 3 * MB, (100, 600));
+    let cd = s.dir(local, "CrashDumps");
+    s.many(cd, 12, &["dmp"], 20 * MB, 120 * MB, (3, 200));
+    // Roaming: editors and electron apps
+    for (app, scale) in [("Code", 1.0), ("Code - Insiders", 0.6), ("Cursor", 0.8), ("discord", 0.5), ("Slack", 0.4), ("Notion", 0.3), ("Antigravity", 0.5)] {
+        let a = s.dir(roaming, app);
+        for (sub, mb) in [("Cache", 420.0), ("CachedData", 1100.0), ("Code Cache", 300.0), ("GPUCache", 40.0), ("logs", 260.0)] {
+            let d = s.dir(a, sub);
+            s.pkgtree(d, (mb * scale * MB as f64) as u64, 30, &["", "js", "log"], (0, 120), 1);
+        }
+        if app.starts_with("Code") || app == "Cursor" || app == "Antigravity" {
+            let ws = s.path(a, "User\\workspaceStorage");
+            s.pkgtree(ws, (2400.0 * scale * MB as f64) as u64, 20, &["vscdb", "json"], (0, 400), 1);
+            let vsix = s.dir(a, "CachedExtensionVSIXs");
+            s.many(vsix, 40, &[""], 2 * MB, 60 * MB, (2, 200));
+        }
+    }
+    let t = s.b.finalize(TreeInfo {
+        label: "C:".into(),
+        root_path: "C:\\".into(),
+        fs: "NTFS".into(),
+        method: ScanMethod::Mft,
+        total_bytes: 1863 * GB,
+        free_bytes: 0,
+        scanned_at: 0,
+        ..Default::default()
+    });
+    let _ = qwen_files;
+    let _ = ubuntu_vhdx;
+    let vhdx = t.resolve("Users\\sam\\AppData\\Local\\Packages\\CanonicalGroupLimited.Ubuntu24.04LTS_79rhkp1fndgsc\\LocalState\\ext4.vhdx").expect("demo vhdx");
+    (t, vhdx, 0)
+}
+
+fn linux_tree(seed: u64) -> (TreeBuilder, HelperInfo) {
+    let mut s = B { b: TreeBuilder::new(false), r: Rng(seed.wrapping_mul(7) | 1), linux: true, next_key: 1 << 50, dirs: Default::default() };
+    let root = s.b.push(NONE, "/", flags::DIR | flags::FS_ROOT, 0, 4096, NOW);
+    s.b.root = root;
+    let usr = s.dir(root, "usr");
+    s.pkgtree(usr, 5 * GB + 300 * MB, 60, &["so", "py", "h", "", "gz"], (30, 500), 3);
+    let docker = s.path(root, "var/lib/docker/overlay2");
+    for i in 0..18 {
+        let d = s.dir(docker, &format!("{:064x}", (i as u128 + 3) * 0x9e3779b97f4a7c15));
+        let sz = s.r.range(300 * MB, 2 * GB);
+        s.pkgtree(d, sz, 40, &["so", "py", "", "js"], (10, 400), 2);
+    }
+    let apt = s.path(root, "var/cache/apt/archives");
+    s.many(apt, 300, &["deb"], 100_000, 40 * MB, (5, 300));
+    let journal = s.path(root, "var/log/journal/3f1e2d4c5b6a79881726354a4b3c2d1e");
+    s.many(journal, 40, &["journal"], 40 * MB, 128 * MB, (1, 200));
+    let tmp = s.dir(root, "tmp");
+    s.many(tmp, 200, &["log", "tmp", "sock"], 1000, 10 * MB, (0, 90));
+    let snaps = s.path(root, "var/lib/snapd/snaps");
+    for (n, sz) in [("core22_1380.snap", 77 * MB), ("core22_1564.snap", 77 * MB), ("lxd_29351.snap", 95 * MB), ("lxd_30131.snap", 96 * MB), ("snapd_21759.snap", 39 * MB)] {
+        s.file(snaps, n, sz, 100);
+    }
+    let home = s.path(root, "home/sam");
+    let cache = s.dir(home, ".cache");
+    let pip = s.dir(cache, "pip");
+    s.pkgtree(pip, 2400 * MB, 50, &["", "body"], (3, 300), 2);
+    let uv = s.dir(cache, "uv");
+    s.pkgtree(uv, 6 * GB, 50, &["whl", "so", "py"], (1, 300), 2);
+    let hub = s.path(cache, "huggingface/hub");
+    let m = s.path(hub, "models--Qwen--Qwen3-8B/snapshots/a1b2c3d4e5f6");
+    for k in 0..5 {
+        s.file(m, &format!("model-{:05}-of-00005.safetensors", k + 1), (16.4 * GB as f64 / 5.0) as u64, 14);
+    }
+    let m2 = s.path(hub, "models--BAAI--bge-m3/snapshots/f0e1d2");
+    s.file(m2, "model.safetensors", 2270 * MB, 80);
+    let npm = s.path(home, ".npm/_cacache");
+    s.pkgtree(npm, 1800 * MB, 60, &["", "json"], (2, 300), 2);
+    let pnpm = s.path(home, ".local/share/pnpm/store/v10/files");
+    s.pkgtree(pnpm, 3 * GB, 80, &["", "json"], (5, 300), 2);
+    let vss = s.path(home, ".vscode-server/bin");
+    for (i, age) in [2u32, 30, 61, 95, 130, 170].iter().enumerate() {
+        let d = s.dir(vss, &format!("{:040x}", (i as u128 + 11) * 0x51_7cc1_b727_220a_95u128));
+        s.pkgtree(d, 240 * MB, 40, &["js", "node", "json"], (*age, *age), 1);
+    }
+    let cs = s.path(home, ".cursor-server/bin");
+    for (i, age) in [5u32, 44, 88].iter().enumerate() {
+        let d = s.dir(cs, &format!("{:040x}", (i as u128 + 5) * 0x3c6e_f372_fe94_f82b));
+        s.pkgtree(d, 300 * MB, 40, &["js", "node"], (*age, *age), 1);
+    }
+    let tcs = s.path(home, ".rustup/toolchains");
+    for (tc, age) in [("stable-x86_64-unknown-linux-gnu", 15u32), ("nightly-2025-05-20-x86_64-unknown-linux-gnu", 150)] {
+        let d = s.dir(tcs, tc);
+        s.pkgtree(d, 1200 * MB, 40, &["so", "rlib", "html"], (age, age), 1);
+    }
+    let cr = s.path(home, ".cargo/registry/src/index.crates.io-1949cf8c6b5b557f");
+    s.pkgtree(cr, 2 * GB, 60, &["rs", "toml"], (5, 300), 2);
+    let conda = s.path(home, "miniconda3/pkgs");
+    s.pkgtree(conda, 4 * GB, 40, &["conda", "json", "so"], (60, 400), 2);
+    let projs = s.dir(home, "projects");
+    for (i, (n, k, age)) in [
+        ("wakeword-trainer", "py", 20u32),
+        ("faceless-reid", "py", 45),
+        ("yoga-flow-finder", "js", 10),
+        ("mcp-flights", "js", 140),
+        ("zil-compiler", "rs", 300),
+        ("sdr-station", "py", 60),
+    ]
+    .iter()
+    .enumerate()
+    {
+        let p = s.dir(projs, n);
+        let src = s.dir(p, "src");
+        s.many(
+            src,
+            50,
+            &[match *k {
+                "js" => "ts",
+                "py" => "py",
+                _ => "rs",
+            }],
+            500,
+            30_000,
+            (*age, *age + 10),
+        );
+        match *k {
+            "js" => {
+                s.file(p, "package.json", 2000, *age);
+                let nm = s.dir(p, "node_modules");
+                let sz = s.r.range(300 * MB, 1200 * MB);
+                s.pkgtree(nm, sz, 80, &["js", "json", "map", "ts"], (*age, *age + 1), 3);
+            }
+            "py" => {
+                s.file(p, "pyproject.toml", 1500, *age);
+                let v = s.dir(p, ".venv");
+                s.file(v, "pyvenv.cfg", 300, *age);
+                let lib = s.path(v, "lib/python3.12/site-packages");
+                let sz = s.r.range(2 * GB, 6 * GB);
+                s.pkgtree(lib, sz, 60, &["py", "so", "pyc"], (*age, *age + 1), 3);
+                if i % 2 == 0 {
+                    let ll = s.dir(p, "lightning_logs");
+                    s.many(ll, 30, &["ckpt", "tfevents"], 5 * MB, 400 * MB, (*age, *age + 5));
+                }
+            }
+            _ => {
+                s.file(p, "Cargo.toml", 1000, *age);
+                let t = s.dir(p, "target");
+                s.file(t, "CACHEDIR.TAG", 177, *age);
+                let sz = s.r.range(2 * GB, 8 * GB);
+                s.pkgtree(t, sz, 60, &["rlib", "rmeta", "o", "d"], (*age, *age + 1), 2);
+            }
+        }
+    }
+    let tr = s.path(home, ".local/share/Trash/files");
+    s.many(tr, 30, &["zip", "tar", "log"], MB, 300 * MB, (10, 200));
+    let rt = s.dir(root, "root");
+    s.many(rt, 10, &["log", "sh"], 100, 50_000, (10, 300));
+    let files_alloc: u64 = s.b.nodes.iter().map(|n| n.alloc).sum();
+    let used = files_alloc + 1900 * MB;
+    let total = 1024 * GB;
+    let info = HelperInfo {
+        distro: "Ubuntu-24.04".into(),
+        os_name: "Ubuntu 24.04.3 LTS".into(),
+        kernel: "6.6.87.2-microsoft-standard-WSL2".into(),
+        root_path: "/".into(),
+        fs_type: "ext4".into(),
+        fs_source: "/dev/sdd".into(),
+        total_bytes: total,
+        free_bytes: total - used,
+        avail_bytes: total - used,
+        used_bytes: used,
+        scan_ms: 2140,
+        files: s.b.nodes.len() as u64,
+        dirs: 0,
+        errors: 0,
+        nodes: s.b.nodes.len() as u64,
+        mounts: vec![],
+        homes: vec!["/home/sam".into(), "/root".into()],
+        has_docker: true,
+        has_systemd: true,
+        fstrim_timer: false,
+        helper_version: "demo".into(),
+    };
+    (s.b, info)
+}
+
+/// Builds the demo C: drive with a grafted Ubuntu disk, and a matching Env.
+pub fn build(seed: u64) -> (Tree, Env) {
+    let (mut t, vhdx, _) = win_tree(seed);
+    let (lb, info) = linux_tree(seed);
+    let vhdx_alloc = t.node(vhdx).alloc;
+    let inner = crate::wsl::wrap_for_graft(lb, &info, vhdx_alloc, "Ubuntu-24.04");
+    t.graft(vhdx, &inner, "Ubuntu-24.04");
+    let used = t.used();
+    t.info.free_bytes = t.info.total_bytes.saturating_sub(used);
+    t.add_virtual_child(t.root, "Free space", flags::FREE, 0, t.info.free_bytes);
+    let env = Env {
+        now: NOW,
+        ram_bytes: 64 * GB,
+        wsl: vec![
+            WslDistro {
+                name: "Ubuntu-24.04".into(),
+                vhdx: "C:\\Users\\sam\\AppData\\Local\\Packages\\CanonicalGroupLimited.Ubuntu24.04LTS_79rhkp1fndgsc\\LocalState\\ext4.vhdx".into(),
+                version: 2,
+                running: true,
+                default: true,
+                sparse: Some(false),
+            },
+            WslDistro { name: "docker-desktop".into(), vhdx: String::new(), version: 2, running: true, default: false, sparse: None },
+        ],
+        docker: Some(DockerDf {
+            images: 28 * GB,
+            images_reclaimable: 11 * GB,
+            containers: 300 * MB,
+            containers_reclaimable: 200 * MB,
+            volumes: 6 * GB,
+            volumes_reclaimable: 1536 * MB,
+            build_cache: 9 * GB,
+            build_cache_reclaimable: 9 * GB,
+        }),
+        min_bytes: 64 * MB,
+        user: Some("sam".into()),
+        user_sid: Some("S-1-5-21-3623811015-3361044348-30300820-1001".into()),
+        excluded: vec![],
+        large_file: GB,
+        games: [
+            ("Baldurs Gate 3", "Baldur's Gate 3", 1086940u32, 231u32),
+            ("Cyberpunk 2077", "Cyberpunk 2077", 1091500, 46),
+            ("Hades II", "Hades II", 1145350, 2),
+            ("Factorio", "Factorio", 427520, 97),
+        ]
+        .iter()
+        .map(|(dir, name, appid, days)| crate::insights::Game {
+            library: "C:\\Program Files (x86)\\Steam\\steamapps".into(),
+            installdir: dir.to_string(),
+            appid: *appid,
+            name: name.to_string(),
+            last_played: (NOW.saturating_sub(days * 1440) as i64) * 60,
+        })
+        .collect(),
+    };
+    (t, env)
+}

@@ -1,0 +1,1643 @@
+//! Compact in-memory filesystem tree.
+//!
+//! Nodes are 48-byte records in one vector, children are stored in CSR form
+//! (one shared `children` array, each directory owns a slice sorted by
+//! allocated size descending). Names live in one UTF-8 arena.
+
+use crate::kind::{self, Kind};
+use rayon::prelude::*;
+use rustc_hash::FxHashMap;
+use serde::{Deserialize, Serialize};
+
+pub const NONE: u32 = u32::MAX;
+
+pub mod flags {
+    pub const DIR: u32 = 1 << 0;
+    pub const HIDDEN: u32 = 1 << 1;
+    pub const SYSTEM: u32 = 1 << 2;
+    pub const COMPRESSED: u32 = 1 << 3;
+    pub const SPARSE: u32 = 1 << 4;
+    pub const REPARSE: u32 = 1 << 5;
+    pub const CLOUD: u32 = 1 << 6;
+    pub const HARDLINK: u32 = 1 << 7;
+    /// Secondary hard link: displayed, but its bytes are counted at the primary link.
+    pub const LINK_DUP: u32 = 1 << 8;
+    pub const SYMLINK: u32 = 1 << 9;
+    pub const DELETED: u32 = 1 << 10;
+    /// Synthetic node (free space, slack, metadata, unaccounted).
+    pub const VIRTUAL: u32 = 1 << 11;
+    /// A virtual disk whose interior filesystem has been grafted as children.
+    pub const CONTAINER: u32 = 1 << 12;
+    /// Node belongs to a Linux filesystem (grafted WSL disk or Linux scan).
+    pub const LINUX: u32 = 1 << 13;
+    /// Root of a filesystem ("/" of a grafted disk, or the volume root).
+    pub const FS_ROOT: u32 = 1 << 14;
+    /// Directory could not be read.
+    pub const ERROR: u32 = 1 << 15;
+    /// Free-space pseudo node; excluded from parent totals.
+    pub const FREE: u32 = 1 << 16;
+    /// Mount point of another filesystem; not descended.
+    pub const MOUNT: u32 = 1 << 17;
+    pub const ENCRYPTED: u32 = 1 << 18;
+    pub const OFFLINE: u32 = 1 << 19;
+    pub const IN_USE: u32 = 1 << 20;
+    pub const ORPHANS: u32 = 1 << 21;
+    /// Unused space inside a virtual disk file (reclaimable by compacting).
+    pub const SLACK: u32 = 1 << 22;
+    /// Filesystem metadata / reserved blocks pseudo node.
+    pub const META: u32 = 1 << 23;
+    pub const UNACCOUNTED: u32 = 1 << 24;
+    /// Windows Overlay Filter compression (CompactOS / compact /exe).
+    pub const WOF: u32 = 1 << 25;
+    pub const PINNED: u32 = 1 << 26;
+    pub const READONLY: u32 = 1 << 27;
+    /// Directory whose subtree contains hard-linked files (freed-if-deleted
+    /// needs a walk); without it the directory's own total is exact.
+    pub const LINKS_BELOW: u32 = 1 << 28;
+
+    /// Nodes that do not contribute bytes to their parent.
+    pub const NO_TOTALS: u32 = LINK_DUP | FREE | DELETED;
+}
+
+#[derive(Clone, Copy, Debug, Default)]
+#[repr(C)]
+pub struct Node {
+    /// Logical bytes (directories: subtree total).
+    pub size: u64,
+    /// Allocated bytes on disk (directories: subtree total).
+    pub alloc: u64,
+    pub parent: u32,
+    pub first_child: u32,
+    pub child_count: u32,
+    pub name_off: u32,
+    /// Files in subtree (1 for files).
+    pub files: u32,
+    /// Minutes since Unix epoch; directories hold the newest file below them.
+    pub mtime: u32,
+    pub flags: u32,
+    pub name_len: u16,
+    pub ext: u16,
+}
+
+const _: () = assert!(std::mem::size_of::<Node>() == 48);
+
+impl Node {
+    #[inline]
+    pub fn is_dir(&self) -> bool {
+        self.flags & flags::DIR != 0
+    }
+    #[inline]
+    pub fn has(&self, f: u32) -> bool {
+        self.flags & f != 0
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize, Default)]
+pub enum ScanMethod {
+    #[default]
+    Mft,
+    Walk,
+    WslHelper,
+    Snapshot,
+}
+
+#[derive(Clone, Debug, Default, Serialize, Deserialize)]
+pub struct TreeInfo {
+    /// Short label ("C:", "Ubuntu").
+    pub label: String,
+    /// Root path as the OS shows it ("C:\", "/").
+    pub root_path: String,
+    pub fs: String,
+    pub method: ScanMethod,
+    pub total_bytes: u64,
+    pub free_bytes: u64,
+    pub scan_ms: u64,
+    pub records: u64,
+    pub bytes_read: u64,
+    pub errors: u64,
+    pub serial: u64,
+    pub scanned_at: i64,
+    pub linux: bool,
+}
+
+/// A Linux filesystem grafted into a host tree under a virtual-disk container.
+#[derive(Clone, Debug, Default)]
+pub struct Graft {
+    pub container: u32,
+    pub fs_root: u32,
+    pub distro: String,
+    pub first_node: u32,
+    pub prev_children: (u32, u32),
+    /// Array lengths (nodes, children, names) before and right after grafting;
+    /// the graft can be truncated away only while nothing was appended since.
+    pub prev_lens: Option<((usize, usize, usize), (usize, usize, usize))>,
+    pub fs_used: u64,
+    pub fs_total: u64,
+    pub files: u64,
+}
+
+#[derive(Default, Clone)]
+pub struct Tree {
+    pub nodes: Vec<Node>,
+    pub children: Vec<u32>,
+    pub names: Vec<u8>,
+    pub exts: Vec<Box<str>>,
+    pub ext_kind: Vec<Kind>,
+    pub root: u32,
+    /// Hard link ring: node -> next node of the same file.
+    pub links: FxHashMap<u32, u32>,
+    pub grafts: Vec<Graft>,
+    pub info: TreeInfo,
+}
+
+/// Raw nodes plus names, produced by scanners before finalization.
+#[derive(Default)]
+pub struct TreeBuilder {
+    pub nodes: Vec<Node>,
+    pub names: Vec<u8>,
+    /// (node, file identity) for files that may be hard linked.
+    pub link_keys: Vec<(u32, u64)>,
+    pub root: u32,
+    /// Windows trees: use '\' separators and case-insensitive heuristics.
+    pub windows: bool,
+}
+
+pub struct SyncPtr<T>(pub *mut T);
+unsafe impl<T> Send for SyncPtr<T> {}
+unsafe impl<T> Sync for SyncPtr<T> {}
+impl<T> Clone for SyncPtr<T> {
+    fn clone(&self) -> Self {
+        *self
+    }
+}
+impl<T> Copy for SyncPtr<T> {}
+impl<T> SyncPtr<T> {
+    #[inline]
+    pub fn get(self) -> *mut T {
+        self.0
+    }
+}
+
+pub fn filetime_to_minutes(ft: u64) -> u32 {
+    // FILETIME: 100ns ticks since 1601-01-01.
+    const EPOCH_DIFF_SECS: u64 = 11_644_473_600;
+    let secs = ft / 10_000_000;
+    if secs <= EPOCH_DIFF_SECS {
+        return 0;
+    }
+    ((secs - EPOCH_DIFF_SECS) / 60).min(u32::MAX as u64) as u32
+}
+
+pub fn unix_to_minutes(secs: i64) -> u32 {
+    if secs <= 0 {
+        0
+    } else {
+        ((secs as u64) / 60).min(u32::MAX as u64) as u32
+    }
+}
+
+impl TreeBuilder {
+    pub fn new(windows: bool) -> Self {
+        TreeBuilder { windows, ..Default::default() }
+    }
+
+    pub fn push_name(&mut self, name: &str) -> (u32, u16) {
+        let off = self.names.len() as u32;
+        let bytes = name.as_bytes();
+        let len = bytes.len().min(u16::MAX as usize);
+        self.names.extend_from_slice(&bytes[..len]);
+        (off, len as u16)
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn push(&mut self, parent: u32, name: &str, fl: u32, size: u64, alloc: u64, mtime: u32) -> u32 {
+        let (name_off, name_len) = self.push_name(name);
+        let id = self.nodes.len() as u32;
+        self.nodes.push(Node {
+            size,
+            alloc,
+            parent,
+            first_child: 0,
+            child_count: 0,
+            name_off,
+            files: if fl & flags::DIR != 0 { 0 } else { 1 },
+            mtime,
+            flags: fl | flags::IN_USE,
+            name_len,
+            ext: 0,
+        });
+        id
+    }
+
+    /// Builds CSR children, resolves hard links, aggregates sizes and sorts.
+    pub fn finalize(self, info: TreeInfo) -> Tree {
+        let TreeBuilder { mut nodes, names, link_keys, root, windows } = self;
+        let n = nodes.len();
+        let timing = std::env::var_os("STRATA_TIMING").is_some();
+        let t0 = std::time::Instant::now();
+        let lap = |what: &str| {
+            if timing {
+                eprintln!("  finalize {what}: {:.1} ms", t0.elapsed().as_secs_f64() * 1000.0);
+            }
+        };
+
+        // Files start with files=1; directories accumulate.
+        // (Scanners may have set this already; normalize.)
+        nodes.par_iter_mut().for_each(|nd| {
+            nd.files = if nd.flags & (flags::DIR | flags::VIRTUAL) != 0 { 0 } else { 1 };
+            nd.child_count = 0;
+        });
+
+        // 1. CSR children: sort (parent, child) pairs.
+        let mut keys: Vec<u64> = nodes
+            .par_iter()
+            .enumerate()
+            .filter_map(|(i, nd)| {
+                let p = nd.parent;
+                (i as u32 != root && nd.flags & flags::IN_USE != 0 && (p as usize) < n).then_some(((p as u64) << 32) | i as u64)
+            })
+            .collect();
+        keys.par_sort_unstable();
+        let children: Vec<u32> = keys.par_iter().map(|&k| k as u32).collect();
+        let mut i = 0usize;
+        while i < keys.len() {
+            let p = (keys[i] >> 32) as usize;
+            let mut j = i + 1;
+            while j < keys.len() && (keys[j] >> 32) as usize == p {
+                j += 1;
+            }
+            nodes[p].first_child = i as u32;
+            nodes[p].child_count = (j - i) as u32;
+            i = j;
+        }
+        drop(keys);
+
+        let mut tree = Tree { nodes, children, names, exts: vec!["".into()], ext_kind: vec![Kind::Other], root, links: FxHashMap::default(), grafts: Vec::new(), info };
+
+        lap("csr");
+        // 2. Hard links.
+        tree.resolve_links(link_keys, windows);
+        lap("links");
+
+        // 3. Extensions.
+        tree.assign_exts();
+        lap("exts");
+
+        // 4. Depth-first numbering: subtree walks become mostly sequential
+        //    memory access, unused MFT slots disappear.
+        tree.renumber();
+        lap("renumber");
+
+        // 5. Aggregate.
+        tree.aggregate();
+        lap("aggregate");
+
+        // 6. Sort children by allocated size.
+        tree.sort_all_children();
+        lap("sort");
+        tree
+    }
+}
+
+impl Tree {
+    #[inline]
+    pub fn node(&self, id: u32) -> &Node {
+        &self.nodes[id as usize]
+    }
+
+    #[inline]
+    pub fn name(&self, id: u32) -> &str {
+        let n = &self.nodes[id as usize];
+        let b = &self.names[n.name_off as usize..n.name_off as usize + n.name_len as usize];
+        // Names are always stored as UTF-8.
+        std::str::from_utf8(b).unwrap_or("?")
+    }
+
+    #[inline]
+    pub fn name_bytes(&self, id: u32) -> &[u8] {
+        let n = &self.nodes[id as usize];
+        &self.names[n.name_off as usize..n.name_off as usize + n.name_len as usize]
+    }
+
+    #[inline]
+    pub fn children(&self, id: u32) -> &[u32] {
+        let n = &self.nodes[id as usize];
+        &self.children[n.first_child as usize..(n.first_child + n.child_count) as usize]
+    }
+
+    #[inline]
+    pub fn is_dir(&self, id: u32) -> bool {
+        self.nodes[id as usize].flags & flags::DIR != 0
+    }
+
+    #[inline]
+    pub fn kind(&self, id: u32) -> Kind {
+        let n = &self.nodes[id as usize];
+        if n.flags & flags::DIR != 0 {
+            return Kind::Other;
+        }
+        if n.flags & flags::SYSTEM != 0 {
+            if let Some(k) = kind::kind_of_special_name(self.name(id)) {
+                return k;
+            }
+        }
+        if n.ext == 0 && n.flags & flags::VIRTUAL == 0 {
+            if let Some(k) = self.blob_kind(id) {
+                return k;
+            }
+        }
+        self.ext_kind.get(n.ext as usize).copied().unwrap_or(Kind::Other)
+    }
+
+    /// Model stores keep weights as hash-named blobs without an extension:
+    /// `.ollama/models/blobs/sha256-…` and `huggingface/hub/models--org--name/blobs/<hash>`.
+    fn blob_kind(&self, id: u32) -> Option<Kind> {
+        let p = self.parent(id)?;
+        if !self.name_bytes(p).eq_ignore_ascii_case(b"blobs") {
+            return None;
+        }
+        let g = self.parent(p)?;
+        let gn = self.name_bytes(g);
+        if gn.starts_with(b"models--") {
+            return Some(Kind::Model);
+        }
+        if gn.starts_with(b"datasets--") {
+            return Some(Kind::Data);
+        }
+        if gn.eq_ignore_ascii_case(b"models")
+            && self.parent(g).is_some_and(|o| self.name_bytes(o).eq_ignore_ascii_case(b".ollama") || self.name_bytes(o).eq_ignore_ascii_case(b"ollama"))
+        {
+            return Some(Kind::Model);
+        }
+        None
+    }
+
+    pub fn ext_str(&self, id: u32) -> &str {
+        &self.exts[self.nodes[id as usize].ext as usize]
+    }
+
+    pub fn len(&self) -> usize {
+        self.nodes.len()
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.nodes.is_empty()
+    }
+
+    pub fn parent(&self, id: u32) -> Option<u32> {
+        let p = self.nodes[id as usize].parent;
+        if id == self.root || p == NONE {
+            None
+        } else {
+            Some(p)
+        }
+    }
+
+    pub fn ancestors(&self, id: u32) -> Ancestors<'_> {
+        Ancestors { tree: self, cur: self.parent(id) }
+    }
+
+    pub fn depth(&self, id: u32) -> usize {
+        self.ancestors(id).count()
+    }
+
+    pub fn is_ancestor(&self, anc: u32, mut id: u32) -> bool {
+        loop {
+            if id == anc {
+                return true;
+            }
+            match self.parent(id) {
+                Some(p) => id = p,
+                None => return false,
+            }
+        }
+    }
+
+    /// The graft (Linux filesystem) containing `id`, if any.
+    pub fn graft_of(&self, id: u32) -> Option<&Graft> {
+        if self.info.linux || self.nodes[id as usize].flags & flags::LINUX == 0 {
+            return None;
+        }
+        self.grafts.iter().filter(|g| g.first_node <= id).max_by_key(|g| g.first_node)
+    }
+
+    /// Path components from the root (exclusive) to `id` (inclusive).
+    fn components(&self, id: u32, stop_at: u32) -> Vec<u32> {
+        let mut v = Vec::with_capacity(16);
+        let mut cur = id;
+        while cur != stop_at && cur != self.root {
+            v.push(cur);
+            match self.parent(cur) {
+                Some(p) => cur = p,
+                None => break,
+            }
+        }
+        v.reverse();
+        v
+    }
+
+    /// Full path as the host OS would show it. Nodes inside a grafted Linux
+    /// disk get a `\\wsl.localhost\<distro>\...` path on Windows trees.
+    pub fn path(&self, id: u32) -> String {
+        // pseudo nodes next to a grafted filesystem ("Unused space…")
+        if self.nodes[id as usize].flags & flags::VIRTUAL != 0 {
+            if let Some(p) = self.parent(id) {
+                if self.nodes[p as usize].flags & flags::CONTAINER != 0 {
+                    return format!("{} \u{203a} {}", self.path(p), self.name(id));
+                }
+            }
+        }
+        if let Some(g) = self.graft_of(id) {
+            let lp = self.linux_path(id).unwrap_or_default();
+            if self.info.linux {
+                return lp;
+            }
+            return format!("\\\\wsl.localhost\\{}{}", g.distro, lp.replace('/', "\\"));
+        }
+        if self.info.linux {
+            let lp = self.linux_path(id).unwrap_or_else(|| "/".into());
+            // a folder scan ("/mnt/backup") keeps its place: "/mnt/backup/home/x", not "/home/x"
+            let rp = self.info.root_path.trim_end_matches('/');
+            return if rp.is_empty() {
+                lp
+            } else if id == self.root {
+                self.info.root_path.clone()
+            } else {
+                format!("{rp}{lp}")
+            };
+        }
+        let mut s = self.info.root_path.clone();
+        if id == self.root {
+            return s;
+        }
+        // drive roots end in a backslash ("C:\\"), folder roots do not ("C:\\Data")
+        if !s.is_empty() && !s.ends_with(['\\', '/']) {
+            s.push('\\');
+        }
+        let comps = self.components(id, self.root);
+        for (i, c) in comps.iter().enumerate() {
+            if i > 0 {
+                s.push('\\');
+            }
+            s.push_str(self.name(*c));
+        }
+        s
+    }
+
+    /// POSIX path inside a Linux filesystem (graft or native Linux tree).
+    pub fn linux_path(&self, id: u32) -> Option<String> {
+        let stop = if let Some(g) = self.graft_of(id) {
+            g.fs_root
+        } else if self.info.linux {
+            self.root
+        } else {
+            return None;
+        };
+        if id == stop {
+            return Some("/".into());
+        }
+        let mut s = String::new();
+        for c in self.components(id, stop) {
+            if self.nodes[c as usize].flags & (flags::VIRTUAL) != 0 {
+                return Some(format!("[{}]", self.name(c)));
+            }
+            s.push('/');
+            s.push_str(self.name(c));
+        }
+        Some(s)
+    }
+
+    /// Path of `id` relative to `anc`, for display. Windows parts are joined with `\\`,
+    /// parts inside a grafted Linux filesystem with `/`.
+    pub fn rel_path(&self, anc: u32, id: u32) -> String {
+        let mut s = String::new();
+        let mut prev_linux = false;
+        for (i, &c) in self.components(id, anc).iter().enumerate() {
+            let nd = &self.nodes[c as usize];
+            if nd.flags & flags::FS_ROOT != 0 {
+                if i > 0 {
+                    s.push_str(" \u{203a} ");
+                }
+                s.push('/');
+                prev_linux = true;
+                continue;
+            }
+            let linux = nd.flags & flags::LINUX != 0 || self.info.linux;
+            if i > 0 && !s.ends_with('/') {
+                s.push(if prev_linux && linux { '/' } else { '\\' });
+            }
+            s.push_str(self.name(c));
+            prev_linux = linux;
+        }
+        s
+    }
+
+    pub fn find_child_ci(&self, dir: u32, name: &str) -> Option<u32> {
+        let nb = name.as_bytes();
+        self.children(dir).iter().copied().find(|&c| {
+            let cb = self.name_bytes(c);
+            cb.len() == nb.len() && cb.eq_ignore_ascii_case(nb) && self.nodes[c as usize].flags & flags::DELETED == 0
+        })
+    }
+
+    pub fn find_child_exact(&self, dir: u32, name: &str) -> Option<u32> {
+        self.children(dir).iter().copied().find(|&c| self.name_bytes(c) == name.as_bytes() && self.nodes[c as usize].flags & flags::DELETED == 0)
+    }
+
+    /// Resolves a path like `C:\Users\x` or `Users\x` relative to the root
+    /// (case-insensitive), or `\\wsl.localhost\<distro>\…` inside a grafted
+    /// distro (exact case first, as Linux names are case-sensitive).
+    pub fn resolve(&self, path: &str) -> Option<u32> {
+        self.resolve_walk(path, false)
+    }
+
+    /// Like `resolve`, but stops at the deepest folder that still exists.
+    pub fn resolve_nearest(&self, path: &str) -> u32 {
+        self.resolve_walk(path, true).unwrap_or(self.root)
+    }
+
+    fn resolve_walk(&self, path: &str, nearest: bool) -> Option<u32> {
+        let prefix_of = |p: &str| path.get(..p.len()).is_some_and(|h| h.eq_ignore_ascii_case(p));
+        // the tree's own root first ("C:\\Data" must not match "C:\\Database"),
+        // so folder scans of \\wsl.localhost\… resolve like any other folder
+        let rp = self.info.root_path.trim_end_matches(['\\', '/']);
+        let own = !rp.is_empty() && prefix_of(rp) && path[rp.len()..].chars().next().is_none_or(|c| c == '\\' || c == '/');
+        for pre in ["\\\\wsl.localhost\\", "\\\\wsl$\\", "//wsl.localhost/", "//wsl$/"] {
+            if own {
+                break;
+            }
+            if !prefix_of(pre) {
+                continue;
+            }
+            let rest = &path[pre.len()..];
+            let (distro, inner) = rest.split_once(['\\', '/']).unwrap_or((rest, ""));
+            let g = self.grafts.iter().find(|g| g.distro.eq_ignore_ascii_case(distro))?;
+            let mut cur = g.fs_root;
+            for comp in inner.split(['\\', '/']).filter(|c| !c.is_empty()) {
+                match self.find_child_exact(cur, comp).or_else(|| self.find_child_ci(cur, comp)) {
+                    Some(c) => cur = c,
+                    None if nearest => return Some(cur),
+                    None => return None,
+                }
+            }
+            return Some(cur);
+        }
+        let mut rest = path;
+        if own {
+            rest = &path[rp.len()..];
+        } else if !rp.is_empty() && (path.contains(':') || path.starts_with("\\\\") || path.starts_with('/')) {
+            // an absolute path somewhere else
+            return None;
+        }
+        let mut cur = self.root;
+        for comp in rest.split(['\\', '/']).filter(|c| !c.is_empty()) {
+            match self.find_child_exact(cur, comp).or_else(|| self.find_child_ci(cur, comp)) {
+                Some(c) => cur = c,
+                None if nearest => return Some(cur),
+                None => return None,
+            }
+        }
+        Some(cur)
+    }
+
+    /// Resolve components starting from a given node.
+    pub fn resolve_from(&self, mut cur: u32, comps: &[&str]) -> Option<u32> {
+        for comp in comps {
+            cur = self.find_child_ci(cur, comp)?;
+        }
+        Some(cur)
+    }
+
+    fn assign_exts(&mut self) {
+        // Compute extension keys in parallel, intern sequentially per chunk, merge.
+        const CH: usize = 1 << 16;
+        let names = &self.names;
+        let nodes = &self.nodes;
+        let locals: Vec<(Vec<(u32, u16)>, Vec<Box<str>>)> = nodes
+            .par_chunks(CH)
+            .enumerate()
+            .map(|(ci, chunk)| {
+                let mut map: FxHashMap<[u8; 16], u16> = FxHashMap::default();
+                let mut list: Vec<Box<str>> = Vec::new();
+                let mut out = Vec::new();
+                for (j, nd) in chunk.iter().enumerate() {
+                    if nd.flags & (flags::DIR | flags::VIRTUAL) != 0 || nd.flags & flags::IN_USE == 0 {
+                        continue;
+                    }
+                    let nm = &names[nd.name_off as usize..nd.name_off as usize + nd.name_len as usize];
+                    if let Some((a, b)) = kind::ext_range(nm) {
+                        let mut key = [0u8; 16];
+                        for (k, &ch) in nm[a..b].iter().enumerate() {
+                            key[k] = ch.to_ascii_lowercase();
+                        }
+                        let lid = *map.entry(key).or_insert_with(|| {
+                            let s = String::from_utf8_lossy(&key[..b - a]).into_owned();
+                            list.push(s.into_boxed_str());
+                            (list.len() - 1) as u16
+                        });
+                        out.push(((ci * CH + j) as u32, lid));
+                    }
+                }
+                (out, list)
+            })
+            .collect();
+        let mut global: FxHashMap<Box<str>, u16> = FxHashMap::default();
+        let mut remaps: Vec<Vec<u16>> = Vec::with_capacity(locals.len());
+        for (_, list) in &locals {
+            let mut rm = Vec::with_capacity(list.len());
+            for e in list {
+                let id = match global.get(e) {
+                    Some(&g) => g,
+                    None => {
+                        if self.exts.len() >= u16::MAX as usize {
+                            0
+                        } else {
+                            let g = self.exts.len() as u16;
+                            self.exts.push(e.clone());
+                            self.ext_kind.push(kind::kind_of_ext(e));
+                            global.insert(e.clone(), g);
+                            g
+                        }
+                    }
+                };
+                rm.push(id);
+            }
+            remaps.push(rm);
+        }
+        let ptr = SyncPtr(self.nodes.as_mut_ptr());
+        locals.par_iter().zip(remaps.par_iter()).for_each(|((out, _), rm)| {
+            for &(id, lid) in out {
+                unsafe { (*ptr.get().add(id as usize)).ext = rm[lid as usize] };
+            }
+        });
+    }
+
+    /// Ext id for a given extension string, interning if new.
+    pub fn intern_ext(&mut self, e: &str) -> u16 {
+        if let Some(p) = self.exts.iter().position(|x| &**x == e) {
+            return p as u16;
+        }
+        if self.exts.len() >= u16::MAX as usize {
+            return 0;
+        }
+        self.exts.push(e.into());
+        self.ext_kind.push(kind::kind_of_ext(e));
+        (self.exts.len() - 1) as u16
+    }
+
+    fn resolve_links(&mut self, mut keys: Vec<(u32, u64)>, windows: bool) {
+        if keys.is_empty() {
+            return;
+        }
+        keys.par_sort_unstable_by_key(|&(n, k)| (k, n));
+        let mut i = 0;
+        while i < keys.len() {
+            let mut j = i + 1;
+            while j < keys.len() && keys[j].1 == keys[i].1 {
+                j += 1;
+            }
+            if j - i > 1 {
+                let group: Vec<u32> = keys[i..j].iter().map(|x| x.0).collect();
+                // Choose primary: highest priority, ties broken by first.
+                let mut best = group[0];
+                let mut best_p = i32::MIN;
+                for &g in &group {
+                    let p = self.link_priority(g, windows);
+                    if p > best_p {
+                        best_p = p;
+                        best = g;
+                    }
+                }
+                for (k, &g) in group.iter().enumerate() {
+                    let nd = &mut self.nodes[g as usize];
+                    nd.flags |= flags::HARDLINK;
+                    if g != best {
+                        nd.flags |= flags::LINK_DUP;
+                    } else {
+                        nd.flags &= !flags::LINK_DUP;
+                    }
+                    let next = group[(k + 1) % group.len()];
+                    self.links.insert(g, next);
+                }
+            } else {
+                let g = keys[i].0;
+                self.nodes[g as usize].flags &= !(flags::HARDLINK | flags::LINK_DUP);
+            }
+            i = j;
+        }
+    }
+
+    /// Which link of a hard-linked file should own its bytes.
+    /// Package stores own shared data; WinSxS yields to the System32 copy.
+    fn link_priority(&self, id: u32, _windows: bool) -> i32 {
+        let mut prev: &[u8] = b"";
+        let mut cur = self.nodes[id as usize].parent;
+        let mut steps = 0;
+        while cur != NONE && cur != self.root && steps < 64 {
+            let nm = self.name_bytes(cur);
+            if nm.eq_ignore_ascii_case(b"winsxs") {
+                return 0;
+            }
+            if nm.eq_ignore_ascii_case(b".pnpm-store")
+                || nm.eq_ignore_ascii_case(b"pnpm-store")
+                || nm.eq_ignore_ascii_case(b"archive-v0")
+                || nm.eq_ignore_ascii_case(b"pkgs")
+                || (nm.eq_ignore_ascii_case(b"pnpm") && prev.eq_ignore_ascii_case(b"store"))
+            {
+                return 2;
+            }
+            prev = nm;
+            cur = self.nodes[cur as usize].parent;
+            steps += 1;
+        }
+        1
+    }
+
+    /// BFS order of reachable nodes starting at root.
+    pub fn bfs_order(&self) -> Vec<u32> {
+        let mut order = Vec::with_capacity(self.nodes.len());
+        order.push(self.root);
+        let mut i = 0;
+        while i < order.len() {
+            let id = order[i];
+            i += 1;
+            let nd = &self.nodes[id as usize];
+            let s = nd.first_child as usize;
+            order.extend_from_slice(&self.children[s..s + nd.child_count as usize]);
+        }
+        order
+    }
+
+    /// Adds every node's totals into its parent, bottom-up. Directories start
+    /// with their own allocation (index blocks); runs once, in finalize.
+    pub fn aggregate(&mut self) {
+        let root = self.root;
+        let nodes = &self.nodes;
+        let ordered = (0..nodes.len()).into_par_iter().all(|i| {
+            let p = nodes[i].parent;
+            i as u32 == root || p == NONE || (p as usize) < i
+        });
+        let order: Vec<u32> = if ordered { (0..self.nodes.len() as u32).collect() } else { self.bfs_order() };
+        for &id in order.iter().rev() {
+            let nd = self.nodes[id as usize];
+            if id == root || nd.parent == NONE || nd.flags & flags::DELETED != 0 || nd.flags & flags::IN_USE == 0 {
+                continue;
+            }
+            if nd.flags & flags::NO_TOTALS != 0 && nd.flags & flags::LINK_DUP == 0 {
+                continue;
+            }
+            let pn = &mut self.nodes[nd.parent as usize];
+            pn.files = pn.files.saturating_add(nd.files);
+            if nd.flags & (flags::HARDLINK | flags::LINKS_BELOW) != 0 {
+                pn.flags |= flags::LINKS_BELOW;
+            }
+            // a second name of a hard link: its time counts, its size does not
+            if nd.mtime > pn.mtime {
+                pn.mtime = nd.mtime;
+            }
+            if nd.flags & flags::LINK_DUP != 0 {
+                continue;
+            }
+            pn.size += nd.size;
+            pn.alloc += nd.alloc;
+        }
+    }
+
+    /// Renumbers live nodes in depth-first pre-order (parents before
+    /// children, each subtree contiguous at the time of the call) and drops
+    /// unreachable or deleted nodes, compacting the name arena too.
+    /// Returns the old → new id map (`NONE` for dropped nodes).
+    pub fn renumber(&mut self) -> Vec<u32> {
+        let n = self.nodes.len();
+        let mut order: Vec<u32> = Vec::with_capacity(n);
+        let mut stack: Vec<u32> = vec![self.root];
+        while let Some(id) = stack.pop() {
+            let nd = &self.nodes[id as usize];
+            if nd.flags & flags::DELETED != 0 {
+                continue;
+            }
+            order.push(id);
+            let s = nd.first_child as usize;
+            let e = s + nd.child_count as usize;
+            stack.extend(self.children[s..e].iter().rev().copied());
+        }
+        let mut new_of = vec![NONE; n];
+        {
+            let ptr = SyncPtr(new_of.as_mut_ptr());
+            order.par_iter().enumerate().for_each(|(i, &o)| unsafe { *ptr.get().add(o as usize) = i as u32 });
+        }
+        let m = order.len();
+        let old = &self.nodes;
+        let kids = &self.children;
+        // live child counts, then offsets for children and names
+        let cnt: Vec<(u32, u32)> = order
+            .par_iter()
+            .map(|&o| {
+                let nd = &old[o as usize];
+                let s = nd.first_child as usize;
+                let c = kids[s..s + nd.child_count as usize].iter().filter(|&&c| new_of[c as usize] != NONE).count() as u32;
+                (c, nd.name_len as u32)
+            })
+            .collect();
+        let mut first = Vec::with_capacity(m);
+        let mut noff = Vec::with_capacity(m);
+        let (mut ca, mut na) = (0u32, 0u32);
+        for &(c, l) in &cnt {
+            first.push(ca);
+            ca += c;
+            noff.push(na);
+            na += l;
+        }
+        let root = self.root;
+        let new_nodes: Vec<Node> = order
+            .par_iter()
+            .enumerate()
+            .map(|(i, &o)| {
+                let mut nd = old[o as usize];
+                nd.parent = if o == root || nd.parent == NONE { NONE } else { new_of[nd.parent as usize] };
+                nd.first_child = first[i];
+                nd.child_count = cnt[i].0;
+                nd.name_off = noff[i];
+                nd
+            })
+            .collect();
+        let mut new_children = vec![0u32; ca as usize];
+        let mut new_names = vec![0u8; na as usize];
+        {
+            let cp = SyncPtr(new_children.as_mut_ptr());
+            let np = SyncPtr(new_names.as_mut_ptr());
+            let names = &self.names;
+            order.par_iter().enumerate().for_each(|(i, &o)| {
+                let nd = &old[o as usize];
+                let s = nd.first_child as usize;
+                let mut k = first[i] as usize;
+                for &c in &kids[s..s + nd.child_count as usize] {
+                    let nc = new_of[c as usize];
+                    if nc != NONE {
+                        unsafe { *cp.get().add(k) = nc };
+                        k += 1;
+                    }
+                }
+                let a = nd.name_off as usize;
+                let src = &names[a..a + nd.name_len as usize];
+                unsafe { std::ptr::copy_nonoverlapping(src.as_ptr(), np.get().add(noff[i] as usize), src.len()) };
+            });
+        }
+        // hard-link rings: skip dropped members
+        let mut links = FxHashMap::default();
+        links.reserve(self.links.len());
+        for (&k, &v0) in &self.links {
+            if new_of[k as usize] == NONE {
+                continue;
+            }
+            let mut v = v0;
+            let mut guard = 0;
+            while new_of[v as usize] == NONE && v != k && guard < 1 << 16 {
+                v = *self.links.get(&v).unwrap_or(&k);
+                guard += 1;
+            }
+            if v != k && new_of[v as usize] != NONE {
+                links.insert(new_of[k as usize], new_of[v as usize]);
+            }
+        }
+        for g in &mut self.grafts {
+            g.container = new_of[g.container as usize];
+            g.fs_root = if g.fs_root == NONE { NONE } else { new_of[g.fs_root as usize] };
+            g.first_node = g.container.saturating_add(1);
+            g.prev_children = (0, 0);
+            g.prev_lens = None;
+        }
+        self.grafts.retain(|g| g.container != NONE);
+        self.nodes = new_nodes;
+        self.children = new_children;
+        self.names = new_names;
+        self.links = links;
+        self.root = new_of[root as usize];
+        new_of
+    }
+
+    pub fn sort_all_children(&mut self) {
+        let mut slices: Vec<(u32, u32)> = Vec::new();
+        for nd in &self.nodes {
+            if nd.child_count > 1 && nd.flags & flags::IN_USE != 0 {
+                slices.push((nd.first_child, nd.child_count));
+            }
+        }
+        let nodes = &self.nodes;
+        let ptr = SyncPtr(self.children.as_mut_ptr());
+        slices.par_iter().for_each(|&(s, c)| {
+            let sl = unsafe { std::slice::from_raw_parts_mut(ptr.get().add(s as usize), c as usize) };
+            sl.sort_unstable_by(|&a, &b| {
+                let na = &nodes[a as usize];
+                let nb = &nodes[b as usize];
+                nb.alloc.cmp(&na.alloc).then(nb.size.cmp(&na.size)).then(a.cmp(&b))
+            });
+        });
+    }
+
+    /// Re-sorts one directory's children (after a size change).
+    pub fn sort_children_of(&mut self, id: u32) {
+        let nd = self.nodes[id as usize];
+        let s = nd.first_child as usize;
+        let e = s + nd.child_count as usize;
+        let nodes = &self.nodes;
+        self.children[s..e].sort_by(|&a, &b| {
+            let na = &nodes[a as usize];
+            let nb = &nodes[b as usize];
+            nb.alloc.cmp(&na.alloc).then(nb.size.cmp(&na.size)).then(a.cmp(&b))
+        });
+    }
+
+    /// Appends a synthetic child (free space, slack…) to `parent`.
+    pub fn add_virtual_child(&mut self, parent: u32, name: &str, fl: u32, size: u64, alloc: u64) -> u32 {
+        self.add_child_impl(parent, name, fl, size, alloc, true)
+    }
+
+    /// Like `add_virtual_child`, for space the parent's total already
+    /// contains (the unused part of a virtual disk file).
+    pub fn add_pseudo_child(&mut self, parent: u32, name: &str, fl: u32, alloc: u64) -> u32 {
+        self.add_child_impl(parent, name, fl, 0, alloc, false)
+    }
+
+    fn add_child_impl(&mut self, parent: u32, name: &str, fl: u32, size: u64, alloc: u64, propagate: bool) -> u32 {
+        let off = self.names.len() as u32;
+        self.names.extend_from_slice(name.as_bytes());
+        let id = self.nodes.len() as u32;
+        let inherit = self.nodes[parent as usize].flags & flags::LINUX;
+        self.nodes.push(Node {
+            size,
+            alloc,
+            parent,
+            first_child: 0,
+            child_count: 0,
+            name_off: off,
+            files: 0,
+            mtime: 0,
+            flags: fl | flags::VIRTUAL | flags::IN_USE | inherit,
+            name_len: name.len() as u16,
+            ext: 0,
+        });
+        // Move parent's child slice to the end so it can grow.
+        let p = self.nodes[parent as usize];
+        let start = self.children.len() as u32;
+        let old: Vec<u32> = self.children(parent).to_vec();
+        self.children.extend_from_slice(&old);
+        self.children.push(id);
+        let pn = &mut self.nodes[parent as usize];
+        pn.first_child = start;
+        pn.child_count = p.child_count + 1;
+        if propagate && fl & flags::NO_TOTALS == 0 {
+            let mut cur = Some(parent);
+            while let Some(c) = cur {
+                let cn = &mut self.nodes[c as usize];
+                cn.size += size;
+                cn.alloc += alloc;
+                cur = self.parent(c);
+            }
+        }
+        self.sort_children_of(parent);
+        id
+    }
+
+    /// Adds `bytes` of allocation to `id` and its ancestors (space that moved
+    /// there, e.g. into the Recycle Bin or a virtual disk's unused space).
+    pub fn credit(&mut self, id: u32, bytes: u64) {
+        if bytes == 0 {
+            return;
+        }
+        self.nodes[id as usize].alloc += bytes;
+        if self.nodes[id as usize].flags & flags::NO_TOTALS == 0 {
+            let mut cur = self.parent(id);
+            while let Some(c) = cur {
+                // a virtual disk file's size does not follow its interior
+                if self.nodes[c as usize].flags & flags::CONTAINER != 0 {
+                    break;
+                }
+                self.nodes[c as usize].alloc += bytes;
+                cur = self.parent(c);
+            }
+        }
+        let mut cur = self.parent(id);
+        while let Some(c) = cur {
+            self.sort_children_of(c);
+            cur = self.parent(c);
+        }
+    }
+
+    /// Bytes that deleting `id` would actually free, honoring hard links:
+    /// a hard-linked file is only freed if all of its links are inside.
+    pub fn exclusive_alloc(&self, id: u32) -> u64 {
+        let root_nd = &self.nodes[id as usize];
+        if !root_nd.is_dir() && root_nd.child_count == 0 {
+            return self.file_freeable(id, id);
+        }
+        if root_nd.flags & flags::LINKS_BELOW == 0 {
+            return root_nd.alloc;
+        }
+        let mut total = 0u64;
+        let mut stack = vec![id];
+        while let Some(d) = stack.pop() {
+            for &c in self.children(d) {
+                let nd = &self.nodes[c as usize];
+                if nd.flags & (flags::DELETED | flags::FREE) != 0 {
+                    continue;
+                }
+                if nd.is_dir() {
+                    if nd.child_count > 0 {
+                        stack.push(c);
+                    }
+                    // own allocation of directory (index) is negligible; skip
+                } else {
+                    total += self.file_freeable(c, id);
+                }
+            }
+        }
+        total
+    }
+
+    fn file_freeable(&self, f: u32, within: u32) -> u64 {
+        let nd = &self.nodes[f as usize];
+        if nd.flags & flags::HARDLINK == 0 {
+            return nd.alloc;
+        }
+        if nd.flags & flags::LINK_DUP != 0 {
+            return 0;
+        }
+        // primary: all ring members must be inside `within`
+        let mut cur = f;
+        loop {
+            cur = match self.links.get(&cur) {
+                Some(&n) => n,
+                None => break,
+            };
+            if cur == f {
+                break;
+            }
+            if self.nodes[cur as usize].flags & flags::DELETED != 0 {
+                continue;
+            }
+            if !self.is_ancestor(within, cur) {
+                return 0;
+            }
+        }
+        nd.alloc
+    }
+
+    /// Bytes of a subtree that are hard links shared with places outside of it.
+    pub fn shared_alloc(&self, id: u32) -> u64 {
+        let nd = &self.nodes[id as usize];
+        let mut linked_in = 0u64;
+        let mut stack = vec![id];
+        if !nd.is_dir() {
+            stack.clear();
+        }
+        while let Some(d) = stack.pop() {
+            for &c in self.children(d) {
+                let cn = &self.nodes[c as usize];
+                if cn.is_dir() {
+                    stack.push(c);
+                } else if cn.flags & flags::HARDLINK != 0 {
+                    // bytes that appear here through links but are not freed with it
+                    let p = self.primary_of(c);
+                    if !self.is_ancestor(id, p) || self.file_freeable(p, id) == 0 {
+                        linked_in += self.primary_alloc(c);
+                    }
+                }
+            }
+        }
+        linked_in
+    }
+
+    fn primary_of(&self, f: u32) -> u32 {
+        let mut cur = f;
+        loop {
+            if self.nodes[cur as usize].flags & flags::LINK_DUP == 0 {
+                return cur;
+            }
+            cur = match self.links.get(&cur) {
+                Some(&n) if n != f => n,
+                _ => return f,
+            };
+        }
+    }
+
+    fn primary_alloc(&self, f: u32) -> u64 {
+        self.nodes[self.primary_of(f) as usize].alloc
+    }
+
+    /// Removes a subtree (after it was deleted on disk) and updates totals.
+    /// Returns allocated bytes removed from the tree totals.
+    pub fn remove_subtree(&mut self, id: u32) -> u64 {
+        if id == self.root || self.nodes[id as usize].flags & flags::DELETED != 0 {
+            return 0;
+        }
+        let nd = self.nodes[id as usize];
+        let (ds, da, df) = if nd.flags & flags::NO_TOTALS != 0 { (0, 0, 0) } else { (nd.size, nd.alloc, nd.files) };
+        // Mark deleted, collect hard-link primaries that need reassignment.
+        let mut reassign = Vec::new();
+        let mut stack = vec![id];
+        while let Some(c) = stack.pop() {
+            let cn = &mut self.nodes[c as usize];
+            cn.flags |= flags::DELETED;
+            if cn.flags & flags::HARDLINK != 0 && cn.flags & flags::LINK_DUP == 0 {
+                reassign.push(c);
+            }
+            let s = cn.first_child as usize;
+            let e = s + cn.child_count as usize;
+            for k in s..e {
+                stack.push(self.children[k]);
+            }
+        }
+        // Subtract from ancestors, up to the virtual disk file holding a
+        // grafted filesystem: the file keeps its size until it is compacted.
+        let mut cur = self.parent(id);
+        while let Some(c) = cur {
+            let cn = &mut self.nodes[c as usize];
+            if cn.flags & flags::CONTAINER != 0 {
+                break;
+            }
+            cn.size = cn.size.saturating_sub(ds);
+            cn.alloc = cn.alloc.saturating_sub(da);
+            cn.files = cn.files.saturating_sub(df);
+            cur = self.parent(c);
+        }
+        // Detach from parent's child slice.
+        if let Some(p) = self.parent(id) {
+            let pn = self.nodes[p as usize];
+            let s = pn.first_child as usize;
+            let e = s + pn.child_count as usize;
+            if let Some(pos) = self.children[s..e].iter().position(|&x| x == id) {
+                self.children.copy_within(s + pos + 1..e, s + pos);
+                self.nodes[p as usize].child_count -= 1;
+            }
+        }
+        // Hard links whose primary was removed: promote a surviving link.
+        let mut readd = 0u64;
+        for f in reassign {
+            let start = f;
+            let mut cur = f;
+            let mut survivor = None;
+            loop {
+                cur = match self.links.get(&cur) {
+                    Some(&n) => n,
+                    None => break,
+                };
+                if cur == start {
+                    break;
+                }
+                if self.nodes[cur as usize].flags & flags::DELETED == 0 {
+                    survivor = Some(cur);
+                    break;
+                }
+            }
+            if let Some(s) = survivor {
+                let (sz, al) = (self.nodes[f as usize].size, self.nodes[f as usize].alloc);
+                self.nodes[s as usize].flags &= !flags::LINK_DUP;
+                let mut a = self.parent(s);
+                while let Some(c) = a {
+                    let cn = &mut self.nodes[c as usize];
+                    if cn.flags & flags::CONTAINER != 0 {
+                        break;
+                    }
+                    cn.size += sz;
+                    cn.alloc += al;
+                    a = self.parent(c);
+                }
+                readd += al;
+            }
+        }
+        // Re-sort ancestors' sibling lists.
+        let mut cur = self.parent(id);
+        while let Some(c) = cur {
+            if let Some(p) = self.parent(c) {
+                self.sort_children_of(p);
+            }
+            cur = self.parent(c);
+        }
+        if let Some(p) = self.parent(id) {
+            self.sort_children_of(p);
+        }
+        da.saturating_sub(readd)
+    }
+
+    /// Visits every live node below `id` (inclusive) depth-first.
+    pub fn for_each_in<F: FnMut(u32, &Node)>(&self, id: u32, mut f: F) {
+        let mut stack = vec![id];
+        while let Some(c) = stack.pop() {
+            let nd = &self.nodes[c as usize];
+            if nd.flags & flags::DELETED != 0 {
+                continue;
+            }
+            f(c, nd);
+            let s = nd.first_child as usize;
+            stack.extend_from_slice(&self.children[s..s + nd.child_count as usize]);
+        }
+    }
+
+    /// Grafts `other` (a Linux filesystem tree whose root is a synthetic
+    /// container with children "/", metadata, slack) under `container`.
+    pub fn graft(&mut self, container: u32, other: &Tree, distro: &str) {
+        self.ungraft(container);
+        let base = self.nodes.len() as u32;
+        let cbase = self.children.len() as u32;
+        let nbase = self.names.len() as u32;
+        let prev = (self.nodes[container as usize].first_child, self.nodes[container as usize].child_count);
+        let before = (self.nodes.len(), self.children.len(), self.names.len());
+        // ext remap
+        let mut remap: Vec<u16> = Vec::with_capacity(other.exts.len());
+        for e in &other.exts {
+            remap.push(if e.is_empty() { 0 } else { self.intern_ext(e) });
+        }
+        let oroot = other.root;
+        let mut fs_root = NONE;
+        let mut files = 0u64;
+        self.nodes.reserve(other.nodes.len());
+        for (i, nd) in other.nodes.iter().enumerate() {
+            let mut n = *nd;
+            n.parent = if nd.parent == NONE { NONE } else { nd.parent + base };
+            n.first_child += cbase;
+            n.name_off += nbase;
+            n.ext = remap.get(nd.ext as usize).copied().unwrap_or(0);
+            n.flags |= flags::LINUX;
+            if nd.flags & flags::FS_ROOT != 0 && i as u32 != oroot && fs_root == NONE {
+                fs_root = base + i as u32;
+            }
+            self.nodes.push(n);
+        }
+        self.children.reserve(other.children.len());
+        self.children.extend(other.children.iter().map(|&c| c + base));
+        self.names.extend_from_slice(&other.names);
+        for (k, v) in &other.links {
+            self.links.insert(k + base, v + base);
+        }
+        // container adopts the other root's children
+        let ornd = other.nodes[oroot as usize];
+        {
+            let cn = &mut self.nodes[container as usize];
+            cn.first_child = ornd.first_child + cbase;
+            cn.child_count = ornd.child_count;
+            cn.flags |= flags::CONTAINER;
+        }
+        let kids: Vec<u32> = self.children(container).to_vec();
+        for k in kids {
+            self.nodes[k as usize].parent = container;
+        }
+        if fs_root != NONE {
+            files = self.nodes[fs_root as usize].files as u64;
+        }
+        // orphan the copied root
+        self.nodes[(base + oroot) as usize].flags &= !flags::IN_USE;
+        self.nodes[(base + oroot) as usize].flags |= flags::DELETED;
+        if !other.links.is_empty() || ornd.flags & flags::LINKS_BELOW != 0 {
+            self.nodes[container as usize].flags |= flags::LINKS_BELOW;
+            let mut cur = self.parent(container);
+            while let Some(c) = cur {
+                self.nodes[c as usize].flags |= flags::LINKS_BELOW;
+                cur = self.parent(c);
+            }
+        }
+        let after = (self.nodes.len(), self.children.len(), self.names.len());
+        // the part of the disk file Linux does not use
+        let interior: u64 = self.children(container).iter().map(|&c| self.nodes[c as usize].alloc).sum();
+        let file = self.nodes[container as usize].alloc;
+        let has_slack = self.children(container).iter().any(|&c| self.nodes[c as usize].flags & flags::SLACK != 0);
+        let after = if !has_slack && file > interior + (64 << 20) {
+            self.add_pseudo_child(container, "Unused space inside the virtual disk", flags::SLACK, file - interior);
+            None
+        } else {
+            Some(after)
+        };
+        self.grafts.push(Graft {
+            container,
+            fs_root: if fs_root == NONE { container } else { fs_root },
+            distro: distro.to_string(),
+            first_node: base,
+            prev_children: prev,
+            prev_lens: after.map(|a| (before, a)),
+            fs_used: other.info.total_bytes.saturating_sub(other.info.free_bytes),
+            fs_total: other.info.total_bytes,
+            files,
+        });
+        self.sort_children_of(container);
+    }
+
+    /// Removes a graft at `container` if present. The arrays are truncated
+    /// only when nothing was appended after the graft; otherwise the old
+    /// nodes stay behind as unreachable garbage (dropped by `renumber`).
+    pub fn ungraft(&mut self, container: u32) {
+        if let Some(pos) = self.grafts.iter().position(|g| g.container == container) {
+            let g = self.grafts.remove(pos);
+            // detach and mark the old subtree deleted
+            let kids: Vec<u32> = self.children(container).to_vec();
+            for k in kids {
+                let mut stack = vec![k];
+                while let Some(c) = stack.pop() {
+                    let cn = &mut self.nodes[c as usize];
+                    cn.flags |= flags::DELETED;
+                    let s = cn.first_child as usize;
+                    stack.extend_from_slice(&self.children[s..s + cn.child_count as usize]);
+                }
+            }
+            let cn = &mut self.nodes[container as usize];
+            cn.first_child = g.prev_children.0;
+            cn.child_count = g.prev_children.1;
+            cn.flags &= !flags::CONTAINER;
+            let now = (self.nodes.len(), self.children.len(), self.names.len());
+            if let Some((before, after)) = g.prev_lens {
+                if now == after && before.0 == g.first_node as usize {
+                    self.nodes.truncate(before.0);
+                    self.children.truncate(before.1);
+                    self.names.truncate(before.2);
+                    self.links.retain(|k, _| *k < g.first_node);
+                }
+            }
+        }
+    }
+
+    /// The file type holding the most bytes below each folder (files carry
+    /// their own), as `Kind as u8`. Children always have higher ids than their
+    /// parent (depth-first numbering, grafts and pseudo nodes appended), so one
+    /// reverse pass sees every folder's children first.
+    pub fn dominant_kinds(&self) -> Vec<u8> {
+        let n = self.nodes.len();
+        let mut dom = vec![Kind::Other as u8; n];
+        for id in (0..n).rev() {
+            let nd = &self.nodes[id];
+            if nd.flags & flags::DELETED != 0 {
+                continue;
+            }
+            if nd.child_count == 0 {
+                if nd.flags & flags::DIR == 0 && nd.flags & flags::VIRTUAL == 0 {
+                    dom[id] = self.kind(id as u32) as u8;
+                }
+                continue;
+            }
+            let mut h = [0u64; 16];
+            for &c in self.children(id as u32) {
+                let cn = &self.nodes[c as usize];
+                if cn.flags & (flags::DELETED | flags::LINK_DUP | flags::FREE) != 0 || (c as usize) <= id {
+                    continue;
+                }
+                let k = if cn.flags & flags::SLACK != 0 { Kind::DiskImage as u8 } else { dom[c as usize] };
+                h[(k as usize) & 15] += cn.alloc;
+            }
+            let mut best = (Kind::Other as usize, 0u64);
+            for (k, &b) in h.iter().enumerate() {
+                if b > best.1 {
+                    best = (k, b);
+                }
+            }
+            dom[id] = best.0 as u8;
+        }
+        dom
+    }
+
+    /// Total allocated bytes of the root.
+    pub fn used(&self) -> u64 {
+        self.nodes[self.root as usize].alloc
+    }
+}
+
+pub struct Ancestors<'a> {
+    tree: &'a Tree,
+    cur: Option<u32>,
+}
+
+impl Iterator for Ancestors<'_> {
+    type Item = u32;
+    fn next(&mut self) -> Option<u32> {
+        let c = self.cur?;
+        self.cur = self.tree.parent(c);
+        Some(c)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn sample() -> Tree {
+        let mut b = TreeBuilder::new(true);
+        let root = b.push(NONE, "C:", flags::DIR | flags::FS_ROOT, 0, 0, 0);
+        b.root = root;
+        let a = b.push(root, "a", flags::DIR, 0, 0, 0);
+        let bb = b.push(root, "b", flags::DIR, 0, 0, 0);
+        let f1 = b.push(a, "x.mp4", 0, 1000, 4096, 10);
+        let f2 = b.push(bb, "x-link.mp4", 0, 1000, 4096, 10);
+        let _f3 = b.push(bb, "big.iso", 0, 100_000, 102_400, 20);
+        b.link_keys.push((f1, 77));
+        b.link_keys.push((f2, 77));
+        b.finalize(TreeInfo { root_path: "C:\\".into(), ..Default::default() })
+    }
+
+    #[test]
+    fn aggregates_and_links() {
+        let t = sample();
+        let r = t.root;
+        // hard link counted once
+        assert_eq!(t.node(r).alloc, 4096 + 102_400);
+        assert_eq!(t.node(r).files, 3);
+        let kids = t.children(r);
+        assert_eq!(t.name(kids[0]), "b");
+        let a = t.resolve("C:\\a").unwrap();
+        let b = t.resolve("b").unwrap();
+        assert_eq!(t.exclusive_alloc(a) + t.exclusive_alloc(b), 102_400);
+        assert_eq!(t.exclusive_alloc(r), 4096 + 102_400);
+        assert_eq!(t.kind(t.resolve("b\\big.iso").unwrap()), Kind::DiskImage);
+        assert_eq!(t.path(t.resolve("b\\big.iso").unwrap()), "C:\\b\\big.iso");
+    }
+
+    #[test]
+    fn both_names_of_a_link_date_their_folders() {
+        let mut b = TreeBuilder::new(true);
+        let root = b.push(NONE, "C:", flags::DIR | flags::FS_ROOT, 0, 0, 0);
+        b.root = root;
+        let x = b.push(root, "x", flags::DIR, 0, 0, 1);
+        let y = b.push(root, "y", flags::DIR, 0, 0, 1);
+        let f1 = b.push(x, "f", 0, 1000, 4096, 50);
+        let f2 = b.push(y, "f", 0, 1000, 4096, 50);
+        b.link_keys.push((f1, 9));
+        b.link_keys.push((f2, 9));
+        let t = b.finalize(TreeInfo { root_path: "C:\\".into(), ..Default::default() });
+        for d in ["x", "y"] {
+            assert_eq!(t.node(t.resolve(d).unwrap()).mtime, 50, "{d}");
+        }
+        assert_eq!(t.node(t.root).alloc, 4096);
+    }
+
+    #[test]
+    fn remove_promotes_link() {
+        let mut t = sample();
+        let r = t.root;
+        let a = t.resolve("a").unwrap();
+        let b = t.resolve("b").unwrap();
+        let before = t.node(b).alloc;
+        let freed = t.remove_subtree(a);
+        // whichever link was primary, the surviving one must now carry the bytes
+        assert_eq!(t.node(r).alloc, 4096 + 102_400);
+        assert_eq!(t.node(b).alloc, 4096 + 102_400);
+        assert!(before <= t.node(b).alloc);
+        assert_eq!(freed, 0);
+        assert!(t.resolve("a").is_none());
+    }
+
+    fn linux_builder() -> TreeBuilder {
+        let mut b = TreeBuilder::new(false);
+        let r = b.push(NONE, "/", flags::DIR | flags::FS_ROOT, 0, 0, 0);
+        b.root = r;
+        let home = b.push(r, "home", flags::DIR, 0, 4096, 0);
+        b.push(home, "model.bin", 0, 5000, 8192, 5);
+        b
+    }
+
+    #[test]
+    fn regraft_after_virtual_child() {
+        let mut b = TreeBuilder::new(true);
+        let root = b.push(NONE, "C:", flags::DIR | flags::FS_ROOT, 0, 0, 0);
+        b.root = root;
+        let d = b.push(root, "wsl", flags::DIR, 0, 0, 0);
+        b.push(d, "ext4.vhdx", 0, 1 << 20, 1 << 20, 0);
+        let mut t = b.finalize(TreeInfo { root_path: "C:\\".into(), ..Default::default() });
+        let vhdx = t.resolve("wsl\\ext4.vhdx").unwrap();
+        let info = crate::codec::HelperInfo { total_bytes: 1 << 30, free_bytes: (1 << 30) - 20480, used_bytes: 20480, ..Default::default() };
+        t.graft(vhdx, &crate::wsl::wrap_for_graft(linux_builder(), &info, 1 << 20, "Ubuntu"), "Ubuntu");
+        t.add_virtual_child(t.root, "Free space", flags::FREE, 0, 123);
+        // re-graft (rescan) must not truncate the root's relocated child slice
+        t.graft(vhdx, &crate::wsl::wrap_for_graft(linux_builder(), &info, 1 << 20, "Ubuntu"), "Ubuntu");
+        assert!(t.resolve("Free space").is_some());
+        let model = t.resolve_from(t.grafts[0].fs_root, &["home", "model.bin"]).unwrap();
+        assert_eq!(t.path(model), "\\\\wsl.localhost\\Ubuntu\\home\\model.bin");
+        let before = t.used();
+        let map = t.renumber();
+        assert_eq!(map[0], 0);
+        assert_eq!(t.used(), before);
+        let model = t.resolve_from(t.grafts[0].fs_root, &["home", "model.bin"]).unwrap();
+        assert_eq!(t.path(model), "\\\\wsl.localhost\\Ubuntu\\home\\model.bin");
+        assert_eq!(t.graft_of(model).map(|g| g.distro.as_str()), Some("Ubuntu"));
+        for (i, nd) in t.nodes.iter().enumerate() {
+            assert!(nd.parent == NONE || (nd.parent as usize) < i, "parent order");
+        }
+    }
+
+    #[test]
+    fn deleting_inside_a_graft_keeps_windows_totals() {
+        let mut b = TreeBuilder::new(true);
+        let root = b.push(NONE, "C:", flags::DIR | flags::FS_ROOT, 0, 0, 0);
+        b.root = root;
+        let d = b.push(root, "wsl", flags::DIR, 0, 0, 0);
+        b.push(d, "ext4.vhdx", 0, 1 << 30, 1 << 30, 0);
+        let mut t = b.finalize(TreeInfo { root_path: "C:\\".into(), ..Default::default() });
+        let vhdx = t.resolve("wsl\\ext4.vhdx").unwrap();
+        let info = crate::codec::HelperInfo { total_bytes: 1 << 40, free_bytes: (1 << 40) - 20480, used_bytes: 20480, ..Default::default() };
+        t.graft(vhdx, &crate::wsl::wrap_for_graft(linux_builder(), &info, 0, "Ubuntu"), "Ubuntu");
+        let (files, used) = (t.node(t.root).files, t.used());
+        let model = t.resolve_from(t.grafts[0].fs_root, &["home", "model.bin"]).unwrap();
+        let freed = t.remove_subtree(model);
+        assert_eq!(freed, 8192);
+        assert_eq!(t.node(t.root).files, files);
+        assert_eq!(t.used(), used);
+        assert_eq!(t.node(vhdx).alloc, 1 << 30);
+        let slack = t.children(vhdx).iter().copied().find(|&c| t.node(c).flags & flags::SLACK != 0).unwrap();
+        let before = t.node(slack).alloc;
+        t.credit(slack, freed);
+        assert_eq!(t.node(slack).alloc, before + freed);
+        assert_eq!(t.used(), used);
+    }
+
+    #[test]
+    fn wsl_paths_resolve() {
+        let mut b = TreeBuilder::new(true);
+        let root = b.push(NONE, "C:", flags::DIR | flags::FS_ROOT, 0, 0, 0);
+        b.root = root;
+        let d = b.push(root, "wsl", flags::DIR, 0, 0, 0);
+        b.push(d, "ext4.vhdx", 0, 1 << 30, 1 << 30, 0);
+        let mut t = b.finalize(TreeInfo { root_path: "C:\\".into(), ..Default::default() });
+        let vhdx = t.resolve("C:\\wsl\\ext4.vhdx").unwrap();
+        let info = crate::codec::HelperInfo { total_bytes: 1 << 40, free_bytes: (1 << 40) - 20480, used_bytes: 20480, ..Default::default() };
+        t.graft(vhdx, &crate::wsl::wrap_for_graft(linux_builder(), &info, 0, "Ubuntu"), "Ubuntu");
+        let model = t.resolve_from(t.grafts[0].fs_root, &["home", "model.bin"]).unwrap();
+        assert_eq!(t.resolve(&t.path(model)), Some(model));
+        assert_eq!(t.resolve("\\\\wsl$\\ubuntu\\home\\model.bin"), Some(model));
+        assert_eq!(t.resolve("\\\\wsl.localhost\\Debian\\home"), None);
+        // a deleted file leads to the folder it was in
+        let home = t.parent(model).unwrap();
+        t.remove_subtree(model);
+        assert_eq!(t.resolve("\\\\wsl.localhost\\Ubuntu\\home\\model.bin"), None);
+        assert_eq!(t.resolve_nearest("\\\\wsl.localhost\\Ubuntu\\home\\model.bin"), home);
+        assert_eq!(t.resolve_nearest("C:\\wsl\\gone\\deeper"), t.resolve("C:\\wsl").unwrap());
+    }
+
+    #[test]
+    fn folder_roots_join_and_resolve_at_boundaries() {
+        let mut b = TreeBuilder::new(true);
+        let root = b.push(NONE, "Data", flags::DIR, 0, 0, 0);
+        b.root = root;
+        let web = b.push(root, "web", flags::DIR, 0, 0, 0);
+        b.push(web, "a.bin", 0, 10, 4096, 0);
+        let t = b.finalize(TreeInfo { root_path: "C:\\Data".into(), ..Default::default() });
+        let a = t.resolve_from(t.root, &["web", "a.bin"]).unwrap();
+        assert_eq!(t.path(a), "C:\\Data\\web\\a.bin");
+        assert_eq!(t.resolve("C:\\Data\\web\\a.bin"), Some(a));
+        assert_eq!(t.resolve("C:\\Data"), Some(t.root));
+        // a sibling folder whose name starts the same is not inside this tree
+        assert_eq!(t.resolve("C:\\Dataweb\\a.bin"), None);
+        assert_eq!(t.resolve("C:\\Database"), None);
+        assert_eq!(t.resolve("D:\\Data\\web"), None);
+        assert_eq!(t.resolve("web\\a.bin"), Some(a));
+        // a folder scan of a WSL share resolves like any folder
+        let mut b = TreeBuilder::new(true);
+        let root = b.push(NONE, "home", flags::DIR, 0, 0, 0);
+        b.root = root;
+        b.push(root, "x.txt", 0, 10, 4096, 0);
+        let w = b.finalize(TreeInfo { root_path: "\\\\wsl.localhost\\Ubuntu\\home".into(), ..Default::default() });
+        let x = w.resolve_from(w.root, &["x.txt"]).unwrap();
+        assert_eq!(w.path(x), "\\\\wsl.localhost\\Ubuntu\\home\\x.txt");
+        assert_eq!(w.resolve(&w.path(x)), Some(x));
+    }
+
+    #[test]
+    fn linux_folder_scans_keep_their_place() {
+        let mut b = TreeBuilder::new(false);
+        let root = b.push(NONE, "backup", flags::DIR | flags::FS_ROOT, 0, 0, 0);
+        b.root = root;
+        let home = b.push(root, "home", flags::DIR, 0, 0, 0);
+        b.push(home, "notes.txt", 0, 10, 4096, 0);
+        let t = b.finalize(TreeInfo { linux: true, root_path: "/mnt/backup".into(), ..Default::default() });
+        let n = t.resolve_from(t.root, &["home", "notes.txt"]).unwrap();
+        assert_eq!(t.path(n), "/mnt/backup/home/notes.txt");
+        assert_eq!(t.path(t.root), "/mnt/backup");
+        assert_eq!(t.resolve("/mnt/backup/home/notes.txt"), Some(n));
+        assert_eq!(t.resolve("/home/notes.txt"), None);
+    }
+
+    #[test]
+    fn model_blobs_and_dominant_kinds() {
+        let mut b = TreeBuilder::new(true);
+        let root = b.push(NONE, "C:", flags::DIR | flags::FS_ROOT, 0, 0, 0);
+        b.root = root;
+        let ollama = b.push(root, ".ollama", flags::DIR, 0, 0, 0);
+        let models = b.push(ollama, "models", flags::DIR, 0, 0, 0);
+        let blobs = b.push(models, "blobs", flags::DIR, 0, 0, 0);
+        b.push(blobs, "sha256-0a1b2c", 0, 9 << 30, 9 << 30, 0);
+        let hub = b.push(root, "hub", flags::DIR, 0, 0, 0);
+        let repo = b.push(hub, "models--org--name", flags::DIR, 0, 0, 0);
+        let hblobs = b.push(repo, "blobs", flags::DIR, 0, 0, 0);
+        b.push(hblobs, "deadbeef", 0, 1 << 30, 1 << 30, 0);
+        let other = b.push(root, "other", flags::DIR, 0, 0, 0);
+        let oblobs = b.push(other, "blobs", flags::DIR, 0, 0, 0);
+        b.push(oblobs, "deadbeef", 0, 1 << 20, 1 << 20, 0);
+        let vids = b.push(root, "vids", flags::DIR, 0, 0, 0);
+        b.push(vids, "a.mp4", 0, 3 << 30, 3 << 30, 0);
+        for i in 0..5 {
+            b.push(vids, &format!("n{i}.txt"), 0, 1 << 20, 1 << 20, 0);
+        }
+        let t = b.finalize(TreeInfo { root_path: "C:\\".into(), ..Default::default() });
+        assert_eq!(t.kind(t.resolve(".ollama\\models\\blobs\\sha256-0a1b2c").unwrap()), Kind::Model);
+        assert_eq!(t.kind(t.resolve("hub\\models--org--name\\blobs\\deadbeef").unwrap()), Kind::Model);
+        assert_eq!(t.kind(t.resolve("other\\blobs\\deadbeef").unwrap()), Kind::Other);
+        let dom = t.dominant_kinds();
+        assert_eq!(Kind::from_u8(dom[t.resolve("vids").unwrap() as usize]), Kind::Video);
+        assert_eq!(Kind::from_u8(dom[t.resolve(".ollama").unwrap() as usize]), Kind::Model);
+        assert_eq!(Kind::from_u8(dom[t.root as usize]), Kind::Model);
+    }
+}
