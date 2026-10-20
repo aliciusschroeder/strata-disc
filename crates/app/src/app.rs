@@ -140,8 +140,6 @@ pub struct StrataApp {
     pub(crate) scan_queue: Vec<usize>,
     pub(crate) hwnd: Option<isize>,
     pub(crate) last_theme_check: f64,
-    /// Sidebar scope kept against the selection (see `ScopeHold`).
-    pub(crate) side_hold: Option<ScopeHold>,
     /// Insight items in the sidebar scope, for the latest key asked for.
     pub(crate) scope_cache: Option<Arc<ScopeCache>>,
 }
@@ -238,7 +236,6 @@ impl StrataApp {
             scan_queue: Vec::new(),
             hwnd,
             last_theme_check: 0.0,
-            side_hold: None,
             scope_cache: None,
         };
         if let Some(h) = app.hwnd {
@@ -835,9 +832,9 @@ impl StrataApp {
                             let before = v.view.selected.unwrap_or(v.view.location);
                             carry_view(&old, &t, &mut v.view, stable);
                             // a cleanup is no selection change: the sidebar keeps the scope it held
-                            if let Some(h) = self.side_hold.filter(|h| h.vol == i) {
+                            if let Some(h) = v.view.hold {
                                 let keep = stable && h.gen == v.gen && h.target == before && t.node(h.scope).flags & flags::DELETED == 0;
-                                self.side_hold = keep.then(|| ScopeHold { gen: v.gen + 1, target: v.view.selected.unwrap_or(v.view.location), ..h });
+                                v.view.hold = keep.then(|| ScopeHold { gen: v.gen + 1, target: v.view.selected.unwrap_or(v.view.location), ..h });
                             }
                             if !stable {
                                 v.analysis = None;
@@ -1125,7 +1122,7 @@ impl StrataApp {
                         self.cur = vi;
                     }
                     // a selection made outside the sidebar moves its scope
-                    self.side_hold = self.side_hold.and_then(|h| h.after_select(vi, n));
+                    self.vols[vi].view.hold = self.vols[vi].view.hold.and_then(|h| h.after_select(n));
                     if let Some(t) = self.vols[vi].tree.clone() {
                         let v = &mut self.vols[vi].view;
                         v.selected = Some(n);

@@ -133,6 +133,8 @@ pub struct View {
     pub anchor: Option<u32>,
     pub tree_offset: f32,
     pub tree_view_h: f32,
+    /// Sidebar scope kept against the selection (see `ScopeHold`).
+    pub hold: Option<ScopeHold>,
 }
 
 pub struct WslSlot {
@@ -437,10 +439,9 @@ pub enum SideTab {
 
 /// Scope the Insights and Types tabs keep while the selection is one the
 /// sidebar made itself (clicking an insight item) or after "Whole drive";
-/// any selection change made elsewhere ends it.
+/// any selection change made elsewhere ends it. Each volume has its own.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct ScopeHold {
-    pub vol: usize,
     pub gen: u64,
     /// `selected.unwrap_or(location)` when the hold was made.
     pub target: u32,
@@ -451,15 +452,12 @@ pub struct ScopeHold {
 
 impl ScopeHold {
     /// The held scope, while the selection is still the one the hold was made for.
-    pub fn scope_for(&self, vol: usize, gen: u64, target: u32) -> Option<u32> {
-        (self.vol == vol && self.gen == gen && self.target == target).then_some(self.scope)
+    pub fn scope_for(&self, gen: u64, target: u32) -> Option<u32> {
+        (self.gen == gen && self.target == target).then_some(self.scope)
     }
 
-    /// The hold after `n` is selected on `vol`: it outlives only the select it was made for.
-    pub fn after_select(self, vol: usize, n: u32) -> Option<ScopeHold> {
-        if self.vol != vol {
-            return Some(self);
-        }
+    /// The hold after `n` is selected: it outlives only the select it was made for.
+    pub fn after_select(self, n: u32) -> Option<ScopeHold> {
         (self.fresh && self.target == n).then_some(ScopeHold { fresh: false, ..self })
     }
 }

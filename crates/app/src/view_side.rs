@@ -97,21 +97,22 @@ impl StrataApp {
     fn side_scope(&self, vi: usize) -> u32 {
         let v = &self.vols[vi];
         let target = v.view.selected.unwrap_or(v.view.location);
-        self.side_hold.and_then(|h| h.scope_for(vi, v.gen, target)).unwrap_or(target)
+        v.view.hold.and_then(|h| h.scope_for(v.gen, target)).unwrap_or(target)
     }
 
     /// Selects `n` from the sidebar without moving the sidebar's scope.
     fn select_keep_scope(&mut self, vi: usize, n: u32) {
         let scope = self.side_scope(vi);
-        self.side_hold = Some(ScopeHold { vol: vi, gen: self.vols[vi].gen, target: n, scope, fresh: true });
+        self.vols[vi].view.hold = Some(ScopeHold { gen: self.vols[vi].gen, target: n, scope, fresh: true });
         self.acts.push(Act::Select(vi, n, true));
     }
 
     /// Back to the whole volume, keeping the selection.
     fn unscope(&mut self, vi: usize, root: u32) {
-        let v = &self.vols[vi].view;
+        let gen = self.vols[vi].gen;
+        let v = &mut self.vols[vi].view;
         let target = v.selected.unwrap_or(v.location);
-        self.side_hold = Some(ScopeHold { vol: vi, gen: self.vols[vi].gen, target, scope: root, fresh: false });
+        v.hold = Some(ScopeHold { gen, target, scope: root, fresh: false });
     }
 
     /// Insight items in the current sidebar scope (cached per volume, tree, analysis and scope).
@@ -1327,17 +1328,15 @@ mod tests {
 
     #[test]
     fn scope_hold_lasts_until_the_selection_moves() {
-        let h = ScopeHold { vol: 0, gen: 3, target: 7, scope: 2, fresh: true };
-        assert_eq!(h.scope_for(0, 3, 7), Some(2));
-        // another selection, a new tree or another volume follow the selection again
-        assert_eq!(h.scope_for(0, 3, 8), None);
-        assert_eq!(h.scope_for(0, 4, 7), None);
-        assert_eq!(h.scope_for(1, 3, 7), None);
+        let h = ScopeHold { gen: 3, target: 7, scope: 2, fresh: true };
+        assert_eq!(h.scope_for(3, 7), Some(2));
+        // another selection or a new tree follow the selection again
+        assert_eq!(h.scope_for(3, 8), None);
+        assert_eq!(h.scope_for(4, 7), None);
         // the select the sidebar queued keeps it once; selecting again elsewhere ends it
-        let kept = h.after_select(0, 7).unwrap();
+        let kept = h.after_select(7).unwrap();
         assert!(!kept.fresh);
-        assert_eq!(kept.after_select(0, 7), None);
-        assert_eq!(h.after_select(0, 9), None);
-        assert_eq!(h.after_select(1, 9), Some(h));
+        assert_eq!(kept.after_select(7), None);
+        assert_eq!(h.after_select(9), None);
     }
 }
