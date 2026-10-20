@@ -208,14 +208,23 @@ impl Out {
         self.rep.removed.push(Removed { vol: t.vol, node: t.node, path: t.path.clone(), dest });
     }
     /// The parts of `t` that went although it did not go as a whole.
-    fn partly(&mut self, t: &Target, tree: &Tree, gone: Vec<u32>) {
-        for c in gone {
-            let b = tree.exclusive_alloc(c);
-            self.rep.freed += b;
-            *self.freed.entry(t.vol).or_default() += b;
+    /// `freed` is what went, when known (inside WSL); else what the gone parts were worth.
+    fn partly(&mut self, t: &Target, tree: &Tree, gone: Vec<u32>, freed: Option<u64>) {
+        let dest = if t.linux.is_some() { Dest::InsideWsl } else { Dest::Freed };
+        let b = freed.unwrap_or_else(|| gone.iter().map(|&c| tree.exclusive_alloc(c)).sum());
+        match &t.linux {
+            Some((d, _)) => self.rep.add_wsl(d, b),
+            None => {
+                self.rep.freed += b;
+                *self.freed.entry(t.vol).or_default() += b;
+            }
+        }
+        if b > 0 || !gone.is_empty() {
             let l = &mut self.log[t.entry];
-            (l.bytes, l.dest) = (l.bytes + b, Some(Dest::Freed));
-            self.rep.removed.push(Removed { vol: t.vol, node: c, path: tree.path(c), dest: Dest::Freed });
+            (l.bytes, l.dest) = (l.bytes + b, Some(dest));
+        }
+        for c in gone {
+            self.rep.removed.push(Removed { vol: t.vol, node: c, path: tree.path(c), dest });
         }
     }
     /// Entry `e` was worked on from `from` until now.
@@ -616,6 +625,50 @@ fn gone_inside(t: &Tree, n: u32, mut cap: usize, out: &mut Vec<u32>) {
     }
 }
 
+/// What a folder deleted in part inside WSL lost, from what it kept: every
+/// file and folder below `n` except those on the way to something kept, and
+/// all in a folder not looked into. Where a kept name cannot be found in the
+/// tree (or was not kept exactly), all in the folder it is in counts as kept.
+fn gone_except(t: &Tree, n: u32, left: &platform::RmLeft) -> Vec<u32> {
+    let (mut on_way, mut whole) = (FxHashSet::default(), FxHashSet::default());
+    for (p, untouched) in left.kept.iter().map(|p| (p, false)).chain(left.untouched.iter().map(|p| (p, true))) {
+        let mut x = n;
+        let mut found = true;
+        for c in p.split('/').filter(|c| !c.is_empty()) {
+            on_way.insert(x);
+            match t.find_child_exact(x, c).filter(|_| !c.contains('\u{FFFD}')) {
+                Some(y) => x = y,
+                None => {
+                    found = false;
+                    break;
+                }
+            }
+        }
+        on_way.insert(x);
+        if untouched || !found {
+            whole.insert(x);
+        }
+    }
+    let mut gone = Vec::new();
+    let mut stack = vec![n];
+    while let Some(x) = stack.pop() {
+        if whole.contains(&x) {
+            continue;
+        }
+        for &c in t.children(x) {
+            if t.node(c).flags & (flags::DELETED | flags::VIRTUAL) != 0 {
+                continue;
+            }
+            if on_way.contains(&c) {
+                stack.push(c);
+            } else {
+                gone.push(c);
+            }
+        }
+    }
+    gone
+}
+
 /// Deletes the targets on Windows and inside WSL, marking each one dealt with.
 fn delete(job: &Job, targets: &[Target], done: &mut [bool], elevated: bool, out: &mut Out) {
     let prog = &*job.progress;
@@ -666,8 +719,17 @@ fn delete(job: &Job, targets: &[Target], done: &mut [bool], elevated: bool, out:
             let t = &targets[i];
             let lp = &t.linux.as_ref().unwrap().1;
             match res.iter().find(|(p, _)| p == lp).map(|x| &x.1) {
-                Some(Ok(freed)) => out.removed(t, Dest::InsideWsl, if *freed > 0 { *freed } else { t.bytes }),
-                Some(Err(e)) => out.err(Some(t.entry), &t.path, e.clone()),
+                // as the helper counted it: a tree of hard links (pnpm, Docker layers) frees nothing
+                Some(a) if a.error.is_none() => out.removed(t, Dest::InsideWsl, a.freed),
+                Some(a) => {
+                    out.err(Some(t.entry), &t.path, a.error.clone().unwrap_or_default());
+                    // a folder deleted in part: what went leaves the tree, what it freed counts
+                    if let Some(left) = &a.left {
+                        let tree = &job.snap[&t.vol].1;
+                        let gone = if left.more { Vec::new() } else { gone_except(tree, t.node, left) };
+                        out.partly(t, tree, gone, Some(a.freed));
+                    }
+                }
                 // never handed over: stopped before
                 None => continue,
             }
@@ -762,7 +824,7 @@ fn delete(job: &Job, targets: &[Target], done: &mut [bool], elevated: bool, out:
                             let tree = &job.snap[&t.vol].1;
                             let mut gone = Vec::new();
                             gone_inside(tree, t.node, 20_000, &mut gone);
-                            out.partly(t, tree, gone);
+                            out.partly(t, tree, gone, None);
                         }
                     }
                 }
@@ -1232,6 +1294,37 @@ mod tests {
         j2.progress.cancel.store(true, Ordering::Relaxed);
         let r2 = execute(&j2).run;
         assert!(r2.cancelled && r2.entries.iter().all(|e| e.status == Status::NotRun) && r2.commands.iter().all(|c| !c.started));
+    }
+
+    #[test]
+    fn a_partial_wsl_delete_drops_what_went() {
+        let mut b = TreeBuilder::new(true);
+        let root = b.push(NONE, "/", flags::DIR | flags::FS_ROOT, 0, 0, 0);
+        b.root = root;
+        let nm = b.push(root, "node_modules", flags::DIR, 0, 0, 0);
+        for p in ["a", "b", "c"] {
+            let d = b.push(nm, p, flags::DIR, 0, 0, 0);
+            b.push(d, "index.js", 0, 100, 4096, NOW);
+            b.push(d, "lib.js", 0, 100, 4096, NOW);
+        }
+        let mnt = b.push(nm, "mnt", flags::DIR, 0, 0, 0);
+        b.push(mnt, "x", 0, 100, 4096, NOW);
+        let t = b.finalize(TreeInfo { root_path: "/".into(), ..Default::default() });
+        let nm = t.resolve_from(t.root, &["node_modules"]).unwrap();
+        let name = |v: Vec<u32>| {
+            let mut v: Vec<String> = v.iter().map(|&n| t.path(n).replace('\\', "/").trim_start_matches('/').to_string()).collect();
+            v.sort();
+            v
+        };
+        // b/lib.js could not go (so neither could b and the folder itself); mnt was not looked into
+        let left = platform::RmLeft { kept: vec!["".into(), "b".into(), "b/lib.js".into()], untouched: vec!["mnt".into()], more: false };
+        assert_eq!(name(gone_except(&t, nm, &left)), vec!["node_modules/a", "node_modules/b/index.js", "node_modules/c"]);
+        // a kept name the tree does not know (made since the scan): its folder stays whole
+        let left = platform::RmLeft { kept: vec!["".into(), "b/new.js".into()], untouched: vec![], more: false };
+        assert_eq!(name(gone_except(&t, nm, &left)), vec!["node_modules/a", "node_modules/c", "node_modules/mnt"]);
+        // nothing looked into: nothing gone
+        let left = platform::RmLeft { kept: vec![], untouched: vec!["".into()], more: false };
+        assert!(gone_except(&t, nm, &left).is_empty());
     }
 
     fn temp_tree(n: usize) -> Arc<Tree> {

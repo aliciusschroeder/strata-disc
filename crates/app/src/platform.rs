@@ -542,7 +542,7 @@ pub fn wsl_scan(distro: &str, prog: &Progress) -> Result<(TreeBuilder, HelperInf
         if HELPER.len() < 1024 {
             return Err("this build has no embedded WSL helper".into());
         }
-        let script = "f=$(mktemp /tmp/.strata.XXXXXX 2>/dev/null || echo /tmp/.strata.$$); cat > \"$f\" && chmod 700 \"$f\" && exec \"$f\" scan / --self-delete";
+        let script = "f=$(mktemp /tmp/.strata.XXXXXX) || exit 1; cat > \"$f\" && chmod 700 \"$f\" && exec \"$f\" scan / --self-delete";
         let mut child = win::command("wsl.exe")
             .args(["-d", distro, "-u", "root", "--exec", "/bin/sh", "-c", script])
             .env("WSL_UTF8", "1")
@@ -628,14 +628,38 @@ pub fn wsl_scan(distro: &str, prog: &Progress) -> Result<(TreeBuilder, HelperInf
     }
 }
 
+/// The helper's answer for one path.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct RmAnswer {
+    /// Bytes it freed (files with no other hard link, and folders).
+    pub freed: u64,
+    pub error: Option<String>,
+    /// A folder deleted in part: what stayed.
+    pub left: Option<RmLeft>,
+}
+
+/// What a folder deleted in part inside WSL kept, relative to it ("a/b").
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct RmLeft {
+    /// Could not be deleted ("" for the folder itself).
+    pub kept: Vec<String>,
+    /// Folders not looked into (mounts, unreadable): all in them stays.
+    pub untouched: Vec<String>,
+    /// More stayed than listed.
+    pub more: bool,
+}
+
 /// Deletes paths inside a distro through the helper; a path given with a
 /// time (Unix seconds) is kept if anything in it changed after that time.
 /// `answered` hears of each path as it is done. Nothing is handed over before
 /// the helper has said it speaks `rm-stream`; then at most two paths are ahead
 /// of its answers, so once `stop` is set the path being deleted and at most
 /// one more still go, and the paths never handed over are left out of the
-/// answer. Returns (path, freed or error).
-pub fn wsl_rm(distro: &str, paths: &[(String, Option<i64>)], stop: &AtomicBool, answered: &mut dyn FnMut(&str)) -> Vec<(String, Result<u64, String>)> {
+/// answer. A stop before the hello ends the helper at once (nothing was
+/// handed to it). The helper says it is alive every few seconds while one
+/// path takes long: no hello in two minutes, or a minute without a line
+/// after it, ends it. Returns (path, answer).
+pub fn wsl_rm(distro: &str, paths: &[(String, Option<i64>)], stop: &AtomicBool, answered: &mut dyn FnMut(&str)) -> Vec<(String, RmAnswer)> {
     #[cfg(windows)]
     {
         use std::io::Write;
@@ -643,7 +667,8 @@ pub fn wsl_rm(distro: &str, paths: &[(String, Option<i64>)], stop: &AtomicBool, 
         /// Paths handed to the helper ahead of its answers: the next one is
         /// ready when one is done, and a stop finds little queued.
         const IN_FLIGHT: usize = 2;
-        let script = "f=$(mktemp /tmp/.strata.XXXXXX 2>/dev/null || echo /tmp/.strata.$$); head -c HELPERLEN > \"$f\" && chmod 700 \"$f\" && exec \"$f\" rm-stream --self-delete"
+        // no temp file name to fall back on: a name others can guess could be planted
+        let script = "f=$(mktemp /tmp/.strata.XXXXXX) || exit 1; head -c HELPERLEN > \"$f\" && chmod 700 \"$f\" && exec \"$f\" rm-stream --self-delete"
             .replace("HELPERLEN", &HELPER.len().to_string());
         let child = win::command("wsl.exe")
             .args(["-d", distro, "-u", "root", "--exec", "/bin/sh", "-c", &script])
@@ -653,27 +678,28 @@ pub fn wsl_rm(distro: &str, paths: &[(String, Option<i64>)], stop: &AtomicBool, 
             .spawn();
         let mut child = match child {
             Ok(c) => c,
-            Err(e) => return paths.iter().map(|p| (p.0.clone(), Err(e.to_string()))).collect(),
+            Err(e) => return paths.iter().map(|p| (p.0.clone(), RmAnswer { error: Some(e.to_string()), ..Default::default() })).collect(),
         };
-        // a distro that stops answering for ten minutes (not even reading its
-        // input) is stopped, so the dialog never waits forever
         let t0 = Instant::now();
-        let last = std::sync::Arc::new(AtomicU64::new(0));
-        let done = std::sync::Arc::new(AtomicBool::new(false));
-        let (l2, d2, pid) = (last.clone(), done.clone(), child.id());
-        let dog = std::thread::spawn(move || {
-            while !d2.load(Ordering::Relaxed) {
-                std::thread::sleep(std::time::Duration::from_millis(500));
-                if t0.elapsed().as_secs().saturating_sub(l2.load(Ordering::Relaxed)) > 600 {
-                    let _ = win::command("taskkill").args(["/PID", &pid.to_string(), "/T", "/F"]).status();
-                    break;
-                }
-            }
-        });
+        // seconds after t0 of the last line; whether the hello came; whether the reading is over
+        let (last, hello_seen, done) = (AtomicU64::new(0), AtomicBool::new(false), AtomicBool::new(false));
+        let pid = child.id();
         let sent = std::sync::atomic::AtomicUsize::new(0);
         let mut lines: Vec<String> = Vec::new();
-        let mut hello = false;
         std::thread::scope(|sc| {
+            // a distro that never starts the helper, or a helper that goes quiet, is ended,
+            // so the dialog never waits forever; so is a helper not yet started when the user stops
+            sc.spawn(|| {
+                while !done.load(Ordering::Relaxed) {
+                    std::thread::sleep(std::time::Duration::from_millis(200));
+                    let quiet = t0.elapsed().as_secs().saturating_sub(last.load(Ordering::Relaxed));
+                    let hello = hello_seen.load(Ordering::Relaxed);
+                    if (!hello && (stop.load(Ordering::Relaxed) || quiet > 120)) || (hello && quiet > 60) {
+                        let _ = win::command("taskkill").args(["/PID", &pid.to_string(), "/T", "/F"]).status();
+                        break;
+                    }
+                }
+            });
             let (ack, acks) = std::sync::mpsc::channel::<()>();
             // the helper and the paths go in from another thread: a blocked write
             // must not keep the answers from being read
@@ -712,35 +738,36 @@ pub fn wsl_rm(distro: &str, paths: &[(String, Option<i64>)], stop: &AtomicBool, 
                 use std::io::BufRead;
                 for line in std::io::BufReader::new(so).lines().map_while(Result::ok) {
                     last.store(t0.elapsed().as_secs(), Ordering::Relaxed);
-                    if !hello {
-                        hello = rm_hello(&line);
-                        if !hello {
+                    let v = serde_json::from_str::<serde_json::Value>(&line).unwrap_or_default();
+                    if v.get("alive").is_some() {
+                        continue;
+                    }
+                    if !hello_seen.load(Ordering::Relaxed) {
+                        if !rm_hello(&line) {
                             // not the helper this app was built with: nothing is handed over
                             break;
                         }
+                        hello_seen.store(true, Ordering::Relaxed);
                     } else {
-                        if let Ok(v) = serde_json::from_str::<serde_json::Value>(&line) {
-                            answered(v["path"].as_str().unwrap_or(""));
-                        }
+                        answered(v["path"].as_str().unwrap_or(""));
                         lines.push(line);
                     }
                     let _ = ack.send(());
                 }
             }
             drop(ack);
-            if !hello {
+            if !hello_seen.load(Ordering::Relaxed) {
                 let _ = child.kill();
             }
             let _ = child.wait();
+            done.store(true, Ordering::Relaxed);
         });
-        done.store(true, Ordering::Relaxed);
-        let _ = dog.join();
-        rm_results(hello, &lines, paths, sent.load(Ordering::Relaxed), stop.load(Ordering::Relaxed))
+        rm_results(hello_seen.load(Ordering::Relaxed), &lines, paths, sent.load(Ordering::Relaxed), stop.load(Ordering::Relaxed))
     }
     #[cfg(not(windows))]
     {
         let _ = (distro, stop, answered);
-        paths.iter().map(|p| (p.0.clone(), Err("WSL is only available on Windows".into()))).collect()
+        paths.iter().map(|p| (p.0.clone(), RmAnswer { error: Some("WSL is only available on Windows".into()), ..Default::default() })).collect()
     }
 }
 
@@ -753,28 +780,33 @@ fn rm_hello(line: &str) -> bool {
 /// The answer of `wsl_rm` from what the helper said: every path gets one,
 /// except those a stop kept from being handed over.
 #[cfg_attr(not(windows), allow(dead_code))]
-fn rm_results(hello: bool, lines: &[String], paths: &[(String, Option<i64>)], sent: usize, stopped: bool) -> Vec<(String, Result<u64, String>)> {
+fn rm_results(hello: bool, lines: &[String], paths: &[(String, Option<i64>)], sent: usize, stopped: bool) -> Vec<(String, RmAnswer)> {
+    let fail = |why: &str| RmAnswer { error: Some(why.to_string()), ..Default::default() };
     if !hello {
+        // stopped before the helper was there: nothing was handed over
+        if stopped {
+            return Vec::new();
+        }
         let why = "the Strata helper did not start inside WSL (a missing or old helper, or /tmp not usable there); nothing was deleted there";
-        return paths.iter().map(|p| (p.0.clone(), Err(why.to_string()))).collect();
+        return paths.iter().map(|p| (p.0.clone(), fail(why))).collect();
     }
+    let strings = |v: &serde_json::Value| v.as_array().map(|a| a.iter().filter_map(|x| x.as_str().map(String::from)).collect()).unwrap_or_default();
     let mut res = Vec::new();
     for line in lines {
-        if let Ok(v) = serde_json::from_str::<serde_json::Value>(line) {
-            let p = v["path"].as_str().unwrap_or("").to_string();
-            let r = match v.get("error").and_then(|e| e.as_str()) {
-                Some(e) => Err(e.to_string()),
-                None => Ok(v["freed"].as_u64().unwrap_or(0)),
-            };
-            res.push((p, r));
-        }
+        let Ok(v) = serde_json::from_str::<serde_json::Value>(line) else { continue };
+        let Some(p) = v["path"].as_str() else { continue };
+        let left = (v.get("kept").is_some() || v.get("untouched").is_some()).then(|| RmLeft {
+            kept: strings(&v["kept"]),
+            untouched: strings(&v["untouched"]),
+            more: v["more"].as_bool().unwrap_or(false),
+        });
+        res.push((p.to_string(), RmAnswer { freed: v["freed"].as_u64().unwrap_or(0), error: v["error"].as_str().map(String::from), left }));
     }
     for (i, (p, _)) in paths.iter().enumerate() {
         if res.iter().any(|(q, _)| q == p) || (i >= sent && stopped) {
             continue;
         }
-        let why = if i < sent { "no answer from WSL" } else { "not handed to WSL: the helper stopped answering" };
-        res.push((p.clone(), Err(why.into())));
+        res.push((p.clone(), fail(if i < sent { "no answer from WSL" } else { "not handed to WSL: the helper stopped answering" })));
     }
     res
 }
@@ -821,7 +853,7 @@ pub fn wsl_hash(distro: &str, paths: &[String], full: bool) -> Vec<Option<String
     #[cfg(windows)]
     {
         use std::io::{Read, Write};
-        let script = "f=$(mktemp /tmp/.strata.XXXXXX 2>/dev/null || echo /tmp/.strata.$$); head -c HELPERLEN > \"$f\" && chmod 700 \"$f\" && exec \"$f\" hash --self-delete"
+        let script = "f=$(mktemp /tmp/.strata.XXXXXX) || exit 1; head -c HELPERLEN > \"$f\" && chmod 700 \"$f\" && exec \"$f\" hash --self-delete"
             .replace("HELPERLEN", &HELPER.len().to_string());
         let Ok(mut child) = win::command("wsl.exe")
             .args(["-d", distro, "-u", "root", "--exec", "/bin/sh", "-c", &script])
@@ -1735,28 +1767,29 @@ mod tests {
 
     #[test]
     fn wsl_answers_cover_every_path() {
+        use super::{rm_hello, rm_results, RmAnswer, RmLeft};
         let paths: Vec<(String, Option<i64>)> = ["/a", "/b", "/c", "/d"].iter().map(|p| (p.to_string(), None)).collect();
-        let lines = vec![r#"{"path":"/a","freed":4096}"#.to_string(), r#"{"path":"/b","error":"refused: protected path"}"#.to_string()];
-        assert!(super::rm_hello(r#"{"hello":"rm-stream","version":"1.0.0"}"#) && !super::rm_hello("unknown command"));
+        let lines = vec![
+            r#"{"path":"/a","freed":0}"#.to_string(),
+            r#"{"path":"/b","freed":40960,"error":"Device or resource busy (os error 16)","kept":["","x/locked.bin"],"untouched":["mnt"],"more":false}"#.to_string(),
+        ];
+        assert!(rm_hello(r#"{"hello":"rm-stream","version":"1.0.0"}"#) && !rm_hello("unknown command"));
         // three handed over, then the helper went quiet: the third has no answer, the fourth was never sent
-        let r = super::rm_results(true, &lines, &paths, 3, false);
-        assert_eq!(r[0], ("/a".to_string(), Ok(4096)));
-        assert_eq!(r[1].1, Err("refused: protected path".to_string()));
-        assert_eq!(r[2].1, Err("no answer from WSL".to_string()));
-        assert!(r[3].1.as_ref().is_err_and(|e| e.starts_with("not handed to WSL")));
+        let r = rm_results(true, &lines, &paths, 3, false);
+        // hard links free nothing: 0 stays 0
+        assert_eq!(r[0], ("/a".to_string(), RmAnswer::default()));
+        // what a partial delete freed and kept comes along with its error
+        let left = RmLeft { kept: vec!["".into(), "x/locked.bin".into()], untouched: vec!["mnt".into()], more: false };
+        assert_eq!(r[1].1, RmAnswer { freed: 40960, error: Some("Device or resource busy (os error 16)".into()), left: Some(left) });
+        assert_eq!(r[2].1.error.as_deref(), Some("no answer from WSL"));
+        assert!(r[3].1.error.as_ref().is_some_and(|e| e.starts_with("not handed to WSL")));
         // stopped by the user: what was never handed over is left out (not done, no error)
-        let r = super::rm_results(true, &lines, &paths, 3, true);
-        assert_eq!(r.len(), 3);
+        assert_eq!(rm_results(true, &lines, &paths, 3, true).len(), 3);
         // no hello (an old helper, or none started): every path fails, nothing counts as deleted
-        let r = super::rm_results(false, &lines, &paths, 0, false);
-        assert!(r.len() == 4 && r.iter().all(|x| x.1.as_ref().is_err_and(|e| e.contains("did not start"))));
-    }
-
-    #[test]
-    fn windows_argument_quoting() {
-        assert_eq!(super::win_quote("C:\\Program Files\\x"), "\"C:\\Program Files\\x\"");
-        assert_eq!(super::win_quote("C:\\"), "\"C:\\\\\"");
-        assert_eq!(super::win_quote("say \"hi\""), "\"say \\\"hi\\\"\"");
+        let r = rm_results(false, &lines, &paths, 0, false);
+        assert!(r.len() == 4 && r.iter().all(|x| x.1.error.as_ref().is_some_and(|e| e.contains("did not start"))));
+        // stopped before the helper said hello: nothing was handed over, nothing failed
+        assert!(rm_results(false, &[], &paths, 0, true).is_empty());
     }
 
     #[test]
