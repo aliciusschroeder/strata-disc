@@ -796,14 +796,13 @@ impl StrataApp {
         let mut seen = rustc_hash::FxHashSet::default();
         let mut cautious = false;
         for (ii, ins) in a.insights.iter().enumerate() {
+            // "Review & clean" leaves large files to their own card
+            let large = ins.category == Category::LargeFiles;
             if let Some(o) = only {
                 if &ins.id != o {
                     continue;
                 }
-            } else if !matches!(ins.safety, Safety::Safe | Safety::Rebuild) {
-                continue;
-            }
-            if ins.category == Category::LargeFiles {
+            } else if !matches!(ins.safety, Safety::Safe | Safety::Rebuild) || large {
                 continue;
             }
             for (i, it) in ins.items.iter().enumerate() {
@@ -822,7 +821,7 @@ impl StrataApp {
                 if !seen.insert(key) {
                     continue;
                 }
-                if !matches!(ins.safety, Safety::Safe | Safety::Rebuild) {
+                if !matches!(ins.safety, Safety::Safe | Safety::Rebuild) || large {
                     cautious = true;
                 }
                 let mut e = self.entry_for(vi, t, it.node, bytes, mode_label(it, m), clean, cmd, it.admin);
