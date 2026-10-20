@@ -378,8 +378,11 @@ impl StrataApp {
                 let wsl: u64 = done.wsl.iter().map(|x| x.1).sum();
                 let total = done.freed + done.recycled + wsl;
                 let removed = done.removed.iter().filter(|r| r.dest != Dest::Gone).count();
+                // items as the dialog listed them; the files and folders they came to are the detail
+                let ticked = plan.entries.iter().filter(|e| e.on).count();
                 let headline = if done.cancelled {
-                    let mut h = format!("Stopped after {} of {}", fmt::count(done.items_done as u64), fmt::count_of(done.items as u64, "item", "items"));
+                    let finished = ticked.saturating_sub(done.skipped.len());
+                    let mut h = format!("Stopped after {} of {}", fmt::count(finished as u64), fmt::count_of(ticked as u64, "item", "items"));
                     if total > 0 {
                         h.push_str(&format!(" · {} {}", if done.recycled > 0 { "cleaned" } else { "freed" }, fmt::size(total)));
                     }
@@ -404,7 +407,12 @@ impl StrataApp {
                     egui::Label::new(egui::RichText::new(headline).font(font_semi(if done.cancelled { 19.0 } else { 22.0 })).color(if ok { pal.safe } else { pal.text })).wrap(),
                 );
                 if done.items > 0 {
-                    let mut stat = vec![format!("took {}", fmt::duration_ms(done.ms)), fmt::count_of(done.items_removed as u64, "item", "items")];
+                    let files = if done.cancelled {
+                        format!("{} of {} files and folders", fmt::count(done.items_done as u64), fmt::count(done.items as u64))
+                    } else {
+                        fmt::count_of(done.items_removed as u64, "file or folder", "files and folders")
+                    };
+                    let mut stat = vec![format!("took {}", fmt::duration_ms(done.ms)), files];
                     if total > 0 {
                         stat.push(fmt::size(total));
                     }
