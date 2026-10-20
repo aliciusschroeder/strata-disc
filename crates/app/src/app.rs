@@ -355,6 +355,36 @@ impl StrataApp {
         self.install_tree(0, t, false);
     }
 
+    /// F5 on the demo: the same machine scanned again, with its WSL disk
+    /// looked inside a moment later, as on a real PC.
+    fn rescan_demo(&mut self, i: usize) {
+        if self.vols[i].scan.busy() {
+            return;
+        }
+        self.vols[i].scan = ScanState::Scanning { prog: Arc::new(Progress::default()), started: Instant::now() };
+        let distro = self.vols[i].wsl.first().map(|s| s.distro.name.clone());
+        if let Some(d) = &distro {
+            self.wsl_state.insert(d.clone(), ScanState::Scanning { prog: Arc::new(Progress::default()), started: Instant::now() });
+            self.sync_slots();
+        }
+        let tx = self.tx.clone();
+        let ctx = self.ctx.clone();
+        std::thread::spawn(move || {
+            let (mut t, inner) = strata_core::demo::scan_parts(42);
+            t.info.scan_ms = 1240;
+            t.info.records = 1_683_220;
+            t.info.bytes_read = 1_683_220 * 1024;
+            t.info.method = strata_core::tree::ScanMethod::Mft;
+            let _ = tx.send(Msg::Scanned(i, Ok(t)));
+            ctx.request_repaint();
+            std::thread::sleep(std::time::Duration::from_millis(1500));
+            if let Some(d) = distro {
+                let _ = tx.send(Msg::WslScanned(d, Ok(inner)));
+                ctx.request_repaint();
+            }
+        });
+    }
+
     pub(crate) fn vol(&self) -> Option<&Volume> {
         self.vols.get(self.cur)
     }
@@ -1307,7 +1337,7 @@ impl StrataApp {
                 }
                 Act::Rescan(i) => {
                     if self.demo {
-                        self.toast("Demo data: nothing to rescan".into(), false);
+                        self.rescan_demo(i);
                     } else {
                         self.vols[i].rescan_wsl = true;
                         self.start_scan(i);

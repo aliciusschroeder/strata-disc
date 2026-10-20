@@ -794,3 +794,30 @@ pub fn build(seed: u64) -> (Tree, Env) {
     };
     (t, env)
 }
+
+/// The demo as a fresh scan delivers it: the C: drive with the Ubuntu disk
+/// not looked inside yet, and that disk's interior as a WSL scan returns it,
+/// ready to graft (`build` is the two put together).
+pub fn scan_parts(seed: u64) -> (Tree, Tree) {
+    let (mut t, vhdx, _) = win_tree(seed);
+    let (lb, info) = linux_tree(seed);
+    let inner = crate::wsl::wrap_for_graft(lb, &info, t.node(vhdx).alloc, "Ubuntu-24.04");
+    t.info.free_bytes = t.info.total_bytes.saturating_sub(t.used());
+    t.add_virtual_child(t.root, "Free space", flags::FREE, 0, t.info.free_bytes);
+    (t, inner)
+}
+
+#[cfg(test)]
+mod tests {
+    #[test]
+    fn scan_parts_grafted_are_the_demo() {
+        let (full, env) = super::build(42);
+        let (mut t, inner) = super::scan_parts(42);
+        assert!(t.grafts.is_empty());
+        let vhdx = t.resolve(&env.wsl[0].vhdx).unwrap();
+        t.graft(vhdx, &inner, "Ubuntu-24.04");
+        assert_eq!((t.used(), t.node(t.root).files, t.info.free_bytes), (full.used(), full.node(full.root).files, full.info.free_bytes));
+        let home = "\\\\wsl.localhost\\Ubuntu-24.04\\home\\sam";
+        assert_eq!(t.resolve(home).map(|n| t.node(n).alloc), full.resolve(home).map(|n| full.node(n).alloc));
+    }
+}
