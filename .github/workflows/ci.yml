@@ -1,0 +1,54 @@
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+  workflow_dispatch:
+
+concurrency:
+  group: ci-${{ github.ref }}
+  cancel-in-progress: true
+
+env:
+  CARGO_TERM_COLOR: always
+
+jobs:
+  fmt:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v5
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          components: rustfmt
+      - run: cargo fmt --all --check
+
+  linux:
+    name: clippy + test (linux)
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v5
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          components: clippy
+      - uses: Swatinem/rust-cache@v2
+      - run: cargo clippy -p strata-core -p strata-wslhelper --all-targets -- -D warnings
+      - run: cargo test -p strata-core -p strata-wslhelper
+
+  windows-clippy:
+    name: clippy (windows-gnu)
+    runs-on: ubuntu-latest
+    env:
+      # clippy only needs some file to embed, the real helper is built in build.yml
+      STRATA_WSL_HELPER: ${{ github.workspace }}/target/dummy-helper
+    steps:
+      - uses: actions/checkout@v5
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: x86_64-pc-windows-gnu
+          components: clippy
+      - uses: Swatinem/rust-cache@v2
+      - run: sudo apt-get update && sudo apt-get install -y gcc-mingw-w64-x86-64
+      - run: mkdir -p target && head -c 2048 /dev/zero > "$STRATA_WSL_HELPER"
+      - run: cargo clippy -p strata -p strata-core --lib --bins --tests --target x86_64-pc-windows-gnu -- -D warnings
+

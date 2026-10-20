@@ -1,0 +1,48 @@
+name: Release
+
+on:
+  push:
+    tags: ["v*"]
+  workflow_dispatch:
+    inputs:
+      draft:
+        description: Create the release as a draft
+        type: boolean
+        default: true
+
+permissions:
+  contents: write
+
+jobs:
+  build:
+    uses: ./.github/workflows/build.yml
+
+  release:
+    needs: build
+    runs-on: ubuntu-latest
+    env:
+      GH_TOKEN: ${{ github.token }}
+      VERSION: ${{ needs.build.outputs.version }}
+    steps:
+      - uses: actions/checkout@v5
+      - name: Check tag matches Cargo version
+        if: github.ref_type == 'tag'
+        run: |
+          if [ "${GITHUB_REF_NAME}" != "v${VERSION}" ]; then
+            echo "tag ${GITHUB_REF_NAME} does not match workspace version ${VERSION}"
+            exit 1
+          fi
+      - uses: actions/download-artifact@v4
+        with:
+          name: strata-${{ env.VERSION }}-windows-x64
+          path: dist
+      - run: |
+          cd dist
+          mv strata.exe "strata-${VERSION}-windows-x64.exe"
+          sed -i "s/strata.exe/strata-${VERSION}-windows-x64.exe/" strata.exe.sha256
+          mv strata.exe.sha256 "strata-${VERSION}-windows-x64.exe.sha256"
+      - name: Create release
+        run: |
+          flags=(--generate-notes --target "$GITHUB_SHA" --title "Strata v${VERSION}")
+          [ "${{ inputs.draft }}" = "true" ] && flags+=(--draft)
+          gh release create "v${VERSION}" dist/* "${flags[@]}"
