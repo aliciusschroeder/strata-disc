@@ -433,6 +433,7 @@ impl StrataApp {
                                 group: String::new(),
                                 on: true,
                                 danger: None,
+                                keep: Vec::new(),
                             };
                             follow = Some(Act::Clean(CleanPlan::new("Empty the Recycle Bin".into(), PlanKind::Delete, vec![e], true)));
                         }

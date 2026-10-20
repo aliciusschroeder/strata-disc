@@ -74,53 +74,96 @@ impl StrataApp {
 
     /// What "Review & clean" would delete on volume `vi` (commands not included).
     pub(crate) fn ready_bytes(&self, vi: usize) -> u64 {
-        let Some(a) = self.vols.get(vi).and_then(|v| v.analysis.clone()) else { return 0 };
-        let mut counted: rustc_hash::FxHashSet<u32> = rustc_hash::FxHashSet::default();
-        let mut sum = 0;
-        for ins in a.insights.iter().filter(|i| i.category != Category::LargeFiles && matches!(i.safety, Safety::Safe | Safety::Rebuild)) {
-            for (i, it) in ins.items.iter().enumerate() {
-                if !matches!(it.clean, Clean::None | Clean::Command) && self.item_selected(vi, ins, i) && counted.insert(it.node) {
-                    sum += it.bytes;
-                }
-            }
-        }
-        sum
+        // the insights still shown while a rescan is analyzed
+        let Some((a, t)) = self.vols.get(vi).and_then(|v| match (&v.analysis, &v.stale) {
+            (Some(a), _) => Some((a.clone(), v.tree.clone()?)),
+            (None, Some(s)) => Some((s.analysis.clone(), s.tree.clone())),
+            _ => None,
+        }) else {
+            return 0;
+        };
+        let all: Vec<usize> = (0..a.insights.len()).collect();
+        let [win, wsl, _] = ticked_split(&t, &a, &all, None, vi, &self.item_sel, &self.item_mode);
+        win + wsl
     }
 
     fn item_selected(&self, vi: usize, ins: &Insight, i: usize) -> bool {
+        ticked(&self.item_sel, vi, ins, i)
+    }
+
+    /// Clean mode picked for item `i`: an index for `Item::mode`, 0 (its own) unless the user picked another.
+    fn mode_of(&self, vi: usize, ins: &Insight, i: usize) -> usize {
+        mode_in(&self.item_mode, vi, ins, i)
+    }
+
+    /// Picks clean mode `k` for item `i`.
+    fn set_mode(&mut self, vi: usize, ins: &Insight, i: usize, k: usize) {
+        let key = sel_key(vi, ins, i);
+        if k == 0 {
+            self.item_mode.remove(&key);
+        } else {
+            self.item_mode.insert(key, k);
+        }
+        // card sizes and totals follow the mode
+        self.scope_cache = None;
+    }
+
+    /// Chip naming the clean mode picked for item `i`, left-centered at `at`;
+    /// a click lists every mode to pick another. Returns its width.
+    fn mode_chip(&mut self, ui: &mut Ui, at: egui::Pos2, vi: usize, ins: &Insight, i: usize) -> f32 {
+        let pal = self.pal;
         let it = &ins.items[i];
-        *self.item_sel.get(&sel_key(vi, ins, i)).unwrap_or(&it.selected)
+        let m = self.mode_of(vi, ins, i);
+        let r = Rect::from_min_size(pos2(at.x, at.y - 8.0), vec2(mode_chip_w(ui, it.mode_name(m)), 16.0));
+        let resp = ui.interact(r, ui.scope_id().with(("mode", sel_key(vi, ins, i))), Sense::click());
+        let open = egui::Popup::is_id_open(ui.ctx(), egui::Popup::default_response_id(&resp));
+        ui.painter().rect_filled(r, CornerRadius::same(8), with_alpha(pal.accent, if resp.hovered() || open { 0.22 } else { 0.11 }));
+        ui.painter().text(pos2(r.min.x + 7.0, r.center().y), Align2::LEFT_CENTER, it.mode_name(m), font_semi(10.5), pal.accent);
+        icons::paint(ui.painter(), Rect::from_min_size(pos2(r.max.x - 16.0, r.center().y - 5.0), vec2(10.0, 10.0)), Icon::ChevronDown, pal.accent);
+        let resp = resp.on_hover_cursor(egui::CursorIcon::PointingHand).on_hover_text("How this is cleaned; click for the other ways");
+        let mut pick = None;
+        egui::Popup::menu(&resp).show(|ui| pick = mode_menu(ui, &pal, it, m));
+        if let Some(k) = pick.filter(|&k| k != m) {
+            self.set_mode(vi, ins, i, k);
+        }
+        r.width()
     }
 
     /// The node the Insights and Types tabs are about: the selection, or the
     /// location when nothing is selected (as in Details), unless a hold applies.
-    fn side_scope(&self, vi: usize) -> u32 {
+    pub(crate) fn side_scope(&self, vi: usize) -> u32 {
         let v = &self.vols[vi];
         let target = v.view.selected.unwrap_or(v.view.location);
-        self.side_hold.and_then(|h| h.scope_for(vi, v.gen, target)).unwrap_or(target)
+        v.view.hold.and_then(|h| h.scope_for(v.gen, target)).unwrap_or(target)
     }
 
     /// Selects `n` from the sidebar without moving the sidebar's scope.
     fn select_keep_scope(&mut self, vi: usize, n: u32) {
         let scope = self.side_scope(vi);
-        self.side_hold = Some(ScopeHold { vol: vi, gen: self.vols[vi].gen, target: n, scope, fresh: true });
+        self.vols[vi].view.hold = Some(ScopeHold { gen: self.vols[vi].gen, target: n, scope });
         self.acts.push(Act::Select(vi, n, true));
     }
 
     /// Back to the whole volume, keeping the selection.
-    fn unscope(&mut self, vi: usize, root: u32) {
-        let v = &self.vols[vi].view;
+    pub(crate) fn unscope(&mut self, vi: usize, root: u32) {
+        let gen = self.vols[vi].gen;
+        let v = &mut self.vols[vi].view;
         let target = v.selected.unwrap_or(v.location);
-        self.side_hold = Some(ScopeHold { vol: vi, gen: self.vols[vi].gen, target, scope: root, fresh: false });
+        v.hold = Some(ScopeHold { gen, target, scope: root });
     }
 
     /// Insight items in the current sidebar scope (cached per volume, tree, analysis and scope).
     fn scoped(&mut self, vi: usize, t: &Tree, a: &insights::Analysis) -> Arc<ScopeCache> {
-        let key = (vi, self.vols[vi].gen, self.vols[vi].analysis_seq, self.side_scope(vi));
+        let v = &self.vols[vi];
+        let key = match (&v.analysis, &v.stale) {
+            // the earlier insights as they were shown
+            (None, Some(s)) => (vi, s.gen, s.seq, s.scope),
+            _ => (vi, v.gen, v.analysis_seq, self.side_scope(vi)),
+        };
         if let Some(c) = self.scope_cache.as_ref().filter(|c| c.key == key) {
             return c.clone();
         }
-        let c = Arc::new(scope_items(t, a, key));
+        let c = Arc::new(scope_items(t, a, key, &self.item_mode));
         self.scope_cache = Some(c.clone());
         c
     }
@@ -169,19 +212,35 @@ impl StrataApp {
         let pal = self.pal;
         let vi = self.cur;
         let Some(v) = self.vols.get(vi) else { return };
-        let Some(a) = v.analysis.clone() else {
-            let msg = if v.tree.is_some() || v.analyzing { "Analyzing…" } else { "Insights appear after the scan." };
-            ui.add_space(30.0);
-            ui.vertical_centered(|ui| {
-                ui.label(egui::RichText::new(msg).font(font(13.0)).color(pal.text3));
-            });
-            return;
+        // after a rescan the earlier insights stay up, dimmed, until the new ones arrive
+        let (a, tree, stale) = match (v.analysis.clone(), v.tree.clone(), &v.stale) {
+            (Some(a), Some(t), _) => (a, t, false),
+            (None, Some(_), Some(s)) => (s.analysis.clone(), s.tree.clone(), true),
+            _ => {
+                let msg = if v.tree.is_some() || v.analyzing { "Analyzing…" } else { "Insights appear after the scan." };
+                ui.add_space(30.0);
+                ui.vertical_centered(|ui| {
+                    ui.label(egui::RichText::new(msg).font(font(13.0)).color(pal.text3));
+                });
+                return;
+            }
         };
-        let Some(tree) = v.tree.clone() else { return };
+        if stale {
+            // in the tab row, so nothing below moves
+            let clip = ui.clip_rect();
+            let p = ui.ctx().layer_painter(ui.layer_id());
+            let g = p.layout_no_wrap("Updating…".into(), font(12.0), pal.text3);
+            let x = clip.max.x - 14.0 - g.size().x;
+            let cy = clip.min.y - 29.0;
+            icons::spinner(&p, Rect::from_center_size(pos2(x - 12.0, cy), vec2(14.0, 14.0)), pal.accent, ui.input(|i| i.time));
+            p.galley(pos2(x, cy - g.size().y / 2.0), g, pal.text3);
+            ui.ctx().request_repaint_after(std::time::Duration::from_millis(50));
+            ui.disable();
+        }
         let sc = self.scoped(vi, &tree, &a);
         let scope = sc.key.3;
         let scoped = scope != tree.root;
-        top_on_change(ui, "insights", (vi, scope));
+        top_on_change(ui, "insights", (vi, path_key(&tree, scope)));
         // below the root, cards with nothing in scope stay out
         let cards: Vec<usize> = (0..a.insights.len()).filter(|&ii| !scoped || !sc.items[ii].is_empty()).collect();
         let inside = if tree.is_dir(scope) { "inside" } else { "for" };
@@ -224,29 +283,7 @@ impl StrataApp {
             }
         }
         // ---- summary: what the selection frees, and where
-        let mut sel_win = 0u64;
-        let mut sel_wsl = 0u64;
-        let mut sel_cmd = 0u64;
-        let mut counted: rustc_hash::FxHashSet<(u32, bool)> = rustc_hash::FxHashSet::default();
-        for &ii in &cards {
-            let ins = &a.insights[ii];
-            if ins.category == Category::LargeFiles || !matches!(ins.safety, Safety::Safe | Safety::Rebuild) {
-                continue;
-            }
-            for &i in &sc.items[ii] {
-                let it = &ins.items[i as usize];
-                // the same folder in two cards counts once
-                if it.clean != Clean::None && self.item_selected(vi, ins, i as usize) && counted.insert((it.node, it.clean == Clean::Command)) {
-                    if it.clean == Clean::Command {
-                        sel_cmd += it.bytes;
-                    } else if tree.node(it.node).flags & flags::LINUX != 0 {
-                        sel_wsl += it.bytes;
-                    } else {
-                        sel_win += it.bytes;
-                    }
-                }
-            }
-        }
+        let [sel_win, sel_wsl, sel_cmd] = ticked_split(&tree, &a, &cards, Some(&sc), vi, &self.item_sel, &self.item_mode);
         let totals = sc.totals;
         let review = totals[2];
         let safe_now = sel_win + sel_wsl + sel_cmd;
@@ -357,26 +394,36 @@ impl StrataApp {
                 }
             });
         }
-        // ---- growth
-        // nothing worth a card when the drive barely changed; it is about the whole drive
-        if let Some(g) = self.vols[vi].growth.clone().filter(|g| !scoped && (!g.changes.is_empty() || (g.used_after as i64 - g.used_before as i64).unsigned_abs() >= 64 << 20)) {
+        // ---- growth: the drive's, or what grew or shrank inside the scope
+        let growth = self.vols[vi].growth.clone().and_then(|mut g| {
+            if scoped {
+                g.changes = changes_in(&g.changes, &tree.path(scope));
+                return (!g.changes.is_empty()).then_some(g);
+            }
+            // nothing worth a card when the drive barely changed
+            (!g.changes.is_empty() || (g.used_after as i64 - g.used_before as i64).unsigned_abs() >= 64 << 20).then_some(g)
+        });
+        if let Some(g) = growth {
             ui.add_space(10.0);
-            self.growth_card(ui, &g, vi);
+            self.growth_card(ui, &g, vi, scoped.then(|| display_name(&tree, scope)));
         }
         ui.add_space(12.0);
         // ---- filters, when there is more than one group to choose from
-        let groups = [Safety::Safe, Safety::Rebuild, Safety::Review, Safety::Info].iter().filter(|s| cards.iter().any(|&ii| a.insights[ii].safety == **s)).count();
-        if groups < 2 {
+        let kinds = |m: u8, ii: usize| m | 1 << a.insights[ii].safety as u8;
+        let groups = cards.iter().fold(0, |m, &ii| kinds(m, ii)).count_ones();
+        // the filter is about the whole drive: a part of it with one kind of card keeps it
+        if (0..a.insights.len()).fold(0, kinds).count_ones() < 2 {
             self.filter = None;
         }
+        let chips = groups >= 2 || self.filter.is_some();
         let any_open = cards.iter().any(|&ii| self.open_cards.contains(&a.insights[ii].id));
-        if groups >= 2 || any_open {
+        if chips || any_open {
             ui.horizontal_wrapped(|ui| {
                 ui.spacing_mut().item_spacing.x = 6.0;
                 // click a chip to show only that kind of card, again to show all
                 let opts: [(Option<Safety>, &str); 4] =
                     [(Some(Safety::Safe), "Safe to clean"), (Some(Safety::Rebuild), "Rebuildable"), (Some(Safety::Review), "Review first"), (Some(Safety::Info), "Good to know")];
-                for (f, label) in opts.into_iter().filter(|_| groups >= 2) {
+                for (f, label) in opts.into_iter().filter(|_| chips) {
                     let on = self.filter == f;
                     let g = ui.fonts_mut(|fo| fo.layout_no_wrap(label.to_string(), font_semi(11.5), Color32::PLACEHOLDER));
                     let (r, resp) = ui.allocate_exact_size(vec2(g.size().x + 16.0, 24.0), Sense::click());
@@ -405,6 +452,16 @@ impl StrataApp {
                     if widgets::link(ui, &pal, None, "Collapse all", 12.0).on_hover_text("Close every open card").clicked() {
                         self.open_cards.clear();
                     }
+                }
+            });
+        }
+        if self.filter.is_some_and(|f| !cards.iter().any(|&ii| a.insights[ii].safety == f)) {
+            ui.add_space(10.0);
+            let what = if scoped { format!("Nothing of this kind {inside} {}.", display_name(&tree, scope)) } else { "Nothing of this kind here.".into() };
+            ui.horizontal_wrapped(|ui| {
+                ui.label(egui::RichText::new(what).font(font(12.0)).color(pal.text3));
+                if widgets::link(ui, &pal, None, "Show all", 12.0).clicked() {
+                    self.filter = None;
                 }
             });
         }
@@ -457,9 +514,13 @@ impl StrataApp {
         }
     }
 
-    fn growth_card(&mut self, ui: &mut Ui, g: &strata_core::history::Growth, vi: usize) {
+    /// How the drive changed since the last scan, or with `scope` (its name) the rows of `g` inside it.
+    fn growth_card(&mut self, ui: &mut Ui, g: &strata_core::history::Growth, vi: usize, scope: Option<String>) {
         let pal = self.pal;
-        let delta = g.used_after as i64 - g.used_before as i64;
+        let delta = match scope {
+            Some(_) => g.changes.iter().map(|c| c.delta()).sum(),
+            None => g.used_after as i64 - g.used_before as i64,
+        };
         let age = (strata_core::fmt::now_secs() - g.since).max(0);
         // how far back the comparison goes, as it is
         let since = if age < 3600 {
@@ -475,9 +536,16 @@ impl StrataApp {
             ui.horizontal(|ui| {
                 let (r, _) = ui.allocate_exact_size(vec2(18.0, 18.0), Sense::hover());
                 icons::paint(ui.painter(), r, Icon::History, pal.accent);
-                ui.label(egui::RichText::new(format!("{} {}", fmt::delta(delta), since)).font(font_semi(13.5)).color(if delta > 0 { pal.text } else { pal.safe }));
+                let head = match &scope {
+                    Some(n) => format!("{} in {n} {since}", fmt::delta(delta)),
+                    None => format!("{} {since}", fmt::delta(delta)),
+                };
+                let w = ui.available_width();
+                let (r, _) = ui.allocate_exact_size(vec2(w, 18.0), Sense::hover());
+                widgets::text_trunc(ui, r.left_center(), Align2::LEFT_CENTER, &head, font_semi(13.5), if delta > 0 { pal.text } else { pal.safe }, w);
             });
-            if g.series.len() >= 3 {
+            // the line is the whole drive's
+            if scope.is_none() && g.series.len() >= 3 {
                 let (r, _) = ui.allocate_exact_size(vec2(ui.available_width(), 34.0), Sense::hover());
                 let mn = g.series.iter().map(|x| x.1).min().unwrap_or(0) as f64;
                 let mx = g.series.iter().map(|x| x.1).max().unwrap_or(1) as f64;
@@ -573,8 +641,16 @@ impl StrataApp {
             let sw = sg.size().x;
             p.galley(pos2(hr.max.x - sw - 18.0, hr.min.y + 4.0), sg, pal.text);
             icons::paint(&p, Rect::from_min_size(pos2(hr.max.x - 14.0, hr.min.y + 6.0), vec2(14.0, 14.0)), if open { Icon::ChevronDown } else { Icon::ChevronRight }, pal.text3);
-            let tw = hr.width() - 44.0 - sw - 24.0;
-            widgets::text_trunc(ui, pos2(ic.max.x + 10.0, hr.min.y + 3.0), Align2::LEFT_TOP, &ins.title, font_semi(13.5), pal.text, tw);
+            let mut tw = hr.width() - 44.0 - sw - 24.0;
+            // a card about one WSL distro is tagged like its items, so a cut title still tells it from the Windows one
+            if let Some(d) = ins.distro.as_deref().filter(|d| !ins.plain_title().contains(d)) {
+                // the distro's name when the title fits beside it or other distros have cards too
+                let title_w = ui.fonts_mut(|f| f.layout_no_wrap(ins.plain_title().to_string(), font_semi(13.5), Color32::PLACEHOLDER)).size().x;
+                let several = a.insights.iter().any(|x| x.distro.as_deref().is_some_and(|x| x != d));
+                let text = if several || title_w + wsl_tag_w(ui, d) + 6.0 <= tw { d } else { "WSL" };
+                tw -= paint_wsl_tag(ui, &pal, pos2(ic.max.x + 10.0 + tw, hr.min.y + 3.0), text);
+            }
+            widgets::text_trunc(ui, pos2(ic.max.x + 10.0, hr.min.y + 3.0), Align2::LEFT_TOP, ins.plain_title(), font_semi(13.5), pal.text, tw);
             let summary = if idx.len() < ins.items.len() {
                 // the card's own summary names items that are not here
                 let names: Vec<&str> = idx.iter().take(3).map(|&i| ins.items[i as usize].label.as_str()).collect();
@@ -640,7 +716,12 @@ impl StrataApp {
                 let i = i as usize;
                 let it = &ins.items[i];
                 let sel = self.item_selected(vi, ins, i);
-                let row_h = if it.note.is_empty() { 26.0 } else { 36.0 };
+                let m = self.mode_of(vi, ins, i);
+                let (clean, bytes) = how(it, m);
+                // items with other clean modes show the one picked on the second line
+                let modes = !it.alts.is_empty();
+                let one_line = it.note.is_empty() && !modes;
+                let row_h = if one_line { 26.0 } else { 36.0 };
                 let (r, resp) = ui.allocate_exact_size(vec2(ui.available_width(), row_h), Sense::click());
                 if resp.hovered() {
                     ui.painter().rect_filled(r, CornerRadius::same(5), pal.hover);
@@ -649,7 +730,7 @@ impl StrataApp {
                 let mut x = r.min.x + 4.0;
                 if selectable && it.clean != Clean::None {
                     let cb = Rect::from_min_size(pos2(x, r.center().y - 9.0), vec2(18.0, 18.0));
-                    let cresp = ui.interact(cb, ui.scope_id().with(("cb", &ins.id, it.node)), Sense::click());
+                    let cresp = ui.interact(cb, ui.scope_id().with(("cb", &ins.id, it.node)), Sense::click()).on_hover_cursor(egui::CursorIcon::PointingHand);
                     widgets::check(ui, &pal, sel, cb, cresp.hovered());
                     if cresp.clicked() {
                         self.item_sel.insert(sel_key(vi, ins, i), !sel);
@@ -658,19 +739,31 @@ impl StrataApp {
                 }
                 let size_w = 74.0;
                 let mut label_w = r.max.x - x - size_w - 6.0;
-                let ty = if it.note.is_empty() { r.center().y - 8.0 } else { r.min.y + 3.0 };
+                let ty = if one_line { r.center().y - 8.0 } else { r.min.y + 3.0 };
                 // items inside a WSL distro say so, whatever card they are in
                 let distro = t.graft_of(it.node).map(|g| g.distro.clone());
                 if let Some(d) = &distro {
                     label_w -= wsl_tag(ui, &pal, pos2(x + label_w, ty - 0.5), d, &it.label, label_w);
                 }
                 widgets::text_trunc(ui, pos2(x, ty), Align2::LEFT_TOP, &it.label, font(12.5), pal.text, label_w);
-                if !it.note.is_empty() {
-                    widgets::text_trunc(ui, pos2(x, r.min.y + 19.0), Align2::LEFT_TOP, &it.note, font(11.0), pal.text3, r.max.x - x - size_w - 6.0);
+                let mut nx = x;
+                if modes {
+                    nx += self.mode_chip(ui, pos2(x, r.min.y + 26.0), vi, ins, i) + 6.0;
                 }
-                let shown = if it.bytes > 0 || it.size == 0 { it.bytes } else { it.size };
+                if !it.note.is_empty() {
+                    widgets::text_trunc(ui, pos2(nx, r.min.y + 19.0), Align2::LEFT_TOP, &it.note, font(11.0), pal.text3, r.max.x - nx - size_w - 6.0);
+                }
+                let shown = if bytes > 0 || it.size == 0 { bytes } else { it.size };
                 ui.painter().text(pos2(r.max.x - 4.0, ty), Align2::RIGHT_TOP, if shown > 0 { fmt::size(shown) } else { String::new() }, font_semi(12.0), pal.text);
-                if it.shared > (64 << 20) {
+                // hard links the deletion leaves behind (`shared` is about the item's own mode)
+                let shared = if m == 0 {
+                    it.shared
+                } else if matches!(clean, Clean::Delete | Clean::Contents) {
+                    it.size.saturating_sub(bytes)
+                } else {
+                    0
+                };
+                if shared > (64 << 20) {
                     ui.painter().text(pos2(r.max.x - 4.0, r.min.y + 19.0), Align2::RIGHT_TOP, format!("of {}", fmt::size(it.size)), font(10.5), pal.text3);
                 }
                 let node = it.node;
@@ -720,8 +813,13 @@ impl StrataApp {
             ui.add_space(8.0);
             // actions
             ui.horizontal_wrapped(|ui| {
-                let picked = || idx.iter().map(|&i| i as usize).filter(|&i| self.item_selected(vi, ins, i) && !matches!(ins.items[i].clean, Clean::None));
-                let sel_bytes: u64 = picked().map(|i| ins.items[i].bytes).sum();
+                let picked = || {
+                    idx.iter()
+                        .map(|&i| i as usize)
+                        .map(|i| (i, how(&ins.items[i], self.mode_of(vi, ins, i))))
+                        .filter(|(i, h)| self.item_selected(vi, ins, *i) && *h.0 != Clean::None)
+                };
+                let sel_bytes: u64 = picked().map(|(_, h)| h.1).sum();
                 let any_sel = picked().next().is_some();
                 if selectable {
                     let label = if sel_bytes > 0 { format!("Clean selected · {}", fmt::size(sel_bytes)) } else { "Clean selected".into() };
@@ -758,32 +856,35 @@ impl StrataApp {
         let mut seen = rustc_hash::FxHashSet::default();
         let mut cautious = false;
         for (ii, ins) in a.insights.iter().enumerate() {
+            // "Review & clean" leaves large files to their own card
+            let large = ins.category == Category::LargeFiles;
             if let Some(o) = only {
                 if &ins.id != o {
                     continue;
                 }
-            } else if !matches!(ins.safety, Safety::Safe | Safety::Rebuild) {
-                continue;
-            }
-            if ins.category == Category::LargeFiles {
+            } else if !matches!(ins.safety, Safety::Safe | Safety::Rebuild) || large {
                 continue;
             }
             for (i, it) in ins.items.iter().enumerate() {
-                if !self.item_selected(vi, ins, i) || matches!(it.clean, Clean::None) || !sc.has(ii, i) {
+                if !self.item_selected(vi, ins, i) || !sc.has(ii, i) {
                     continue;
                 }
-                let cmd = it.cmd.clone().or_else(|| if it.clean == Clean::Command { ins.cmd.clone() } else { None });
-                if it.clean == Clean::Command && cmd.is_none() {
+                // in the clean mode picked for the item
+                let m = self.mode_of(vi, ins, i);
+                let (clean, cmd, bytes) = it.mode(m);
+                let cmd = if clean == Clean::Command { cmd.or_else(|| ins.cmd.clone()) } else { None };
+                if clean == Clean::None || (clean == Clean::Command && cmd.is_none()) {
                     continue;
                 }
+                // each folder once per way of cleaning it
                 let key = (it.node, cmd.as_ref().map(|c| c.text.clone()).unwrap_or_default());
                 if !seen.insert(key) {
                     continue;
                 }
-                if !matches!(ins.safety, Safety::Safe | Safety::Rebuild) {
+                if !matches!(ins.safety, Safety::Safe | Safety::Rebuild) || large {
                     cautious = true;
                 }
-                let mut e = self.entry_for(vi, t, it.node, it.bytes, it.label.clone(), it.clean.clone(), if it.clean == Clean::Command { cmd } else { None }, it.admin);
+                let mut e = self.entry_for(vi, t, it.node, bytes, mode_label(it, m), clean, cmd, it.admin);
                 e.group = ins.title.clone();
                 entries.push(e);
             }
@@ -944,23 +1045,34 @@ impl StrataApp {
             if let Some((_, ii, k)) = best {
                 let ins = &a.insights[ii];
                 let it = &ins.items[k];
+                let m = self.mode_of(vi, ins, k);
+                let (clean, cmd, bytes) = it.mode(m);
                 let col = pal.safety(ins.safety);
                 ui.add_space(10.0);
                 egui::Frame::new().fill(pal.card).stroke(Stroke::new(1.0, pal.border_soft)).corner_radius(CornerRadius::same(10)).inner_margin(Margin::same(10)).show(ui, |ui| {
                     ui.set_width(ui.available_width());
-                    ui.horizontal(|ui| {
+                    ui.horizontal_wrapped(|ui| {
                         let (r, _) = ui.allocate_exact_size(vec2(8.0, 8.0), Sense::hover());
                         ui.painter().circle_filled(r.center(), 4.0, col);
-                        ui.label(egui::RichText::new(format!("Part of \u{201c}{}\u{201d}", ins.title)).font(font_semi(12.5)).color(pal.text));
+                        ui.label(egui::RichText::new(format!("Part of \u{201c}{}\u{201d}", ins.plain_title())).font(font_semi(12.5)).color(pal.text));
+                        if let Some(d) = &ins.distro {
+                            let (r, _) = ui.allocate_exact_size(vec2(wsl_tag_w(ui, d), 17.0), Sense::hover());
+                            paint_wsl_tag(ui, &pal, r.right_top(), d);
+                        }
                     });
                     let what = if it.node == n { it.label.clone() } else { format!("inside {}", it.label) };
-                    ui.label(egui::RichText::new(format!("{} · {} · {}", ins.safety.label(), what, fmt::size(it.bytes))).font(font(12.0)).color(pal.text3));
+                    ui.horizontal_wrapped(|ui| {
+                        ui.label(egui::RichText::new(format!("{} · {} · {}", ins.safety.label(), what, fmt::size(bytes))).font(font(12.0)).color(pal.text3));
+                        if !it.alts.is_empty() {
+                            let (r, _) = ui.allocate_exact_size(vec2(mode_chip_w(ui, it.mode_name(m)), 18.0), Sense::hover());
+                            self.mode_chip(ui, r.left_center(), vi, ins, k);
+                        }
+                    });
                     ui.add_space(4.0);
                     ui.horizontal(|ui| {
-                        if it.clean != Clean::None && widgets::button(ui, &pal, Some(Icon::Broom), "Clean this…", 0, true).clicked() {
-                            let cmd = it.cmd.clone().or_else(|| if it.clean == Clean::Command { ins.cmd.clone() } else { None });
-                            let mut e =
-                                self.entry_for(vi, &t, it.node, it.bytes, it.label.clone(), it.clean.clone(), if it.clean == Clean::Command { cmd } else { None }, it.admin);
+                        if clean != Clean::None && widgets::button(ui, &pal, Some(Icon::Broom), "Clean this…", 0, true).clicked() {
+                            let cmd = if clean == Clean::Command { cmd.or_else(|| ins.cmd.clone()) } else { None };
+                            let mut e = self.entry_for(vi, &t, it.node, bytes, mode_label(it, m), clean, cmd, it.admin);
                             e.group = ins.title.clone();
                             let permanent = self.settings.permanent_default || matches!(ins.safety, Safety::Safe | Safety::Rebuild);
                             let mut plan = CleanPlan::new(ins.title.clone(), PlanKind::Insights, vec![e], permanent);
@@ -1051,17 +1163,23 @@ impl StrataApp {
         let sel = self.side_scope(vi);
         let loc = if t.is_dir(sel) || t.node(sel).child_count > 0 { sel } else { t.parent(sel).unwrap_or(t.root) };
         let key = (vi, self.vols[vi].gen, loc);
-        top_on_change(ui, "types", (vi, loc));
+        top_on_change(ui, "types", (vi, path_key(&t, loc)));
         if self.types_cache.as_ref().map(|c| c.0) != Some(key) && self.types_pending != Some(key) {
-            self.types_pending = Some(key);
-            let t2 = t.clone();
-            let tx = self.tx.clone();
-            let ctx = ui.ctx().clone();
-            rayon::spawn(move || {
-                let (kinds, exts) = type_stats(&t2, loc);
-                let _ = tx.send(crate::app::Msg::TypeStats(key, kinds, exts));
-                ctx.request_repaint();
-            });
+            // walk the folder once the scope settles, not for every folder arrowed past
+            let wait = settle(ui, "types", key, 0.15);
+            if wait > 0.0 {
+                ui.ctx().request_repaint_after(std::time::Duration::from_secs_f64(wait));
+            } else {
+                self.types_pending = Some(key);
+                let t2 = t.clone();
+                let tx = self.tx.clone();
+                let ctx = ui.ctx().clone();
+                rayon::spawn(move || {
+                    let (kinds, exts) = type_stats(&t2, loc);
+                    let _ = tx.send(crate::app::Msg::TypeStats(key, kinds, exts));
+                    ctx.request_repaint();
+                });
+            }
         }
         let Some((ckey, kinds, exts)) = self.types_cache.clone() else {
             ui.label(egui::RichText::new("Counting file types…").font(font(12.5)).color(pal.text3));
@@ -1141,16 +1259,184 @@ pub(crate) fn sel_key(vi: usize, ins: &Insight, i: usize) -> (usize, u64, u32, u
     use std::hash::{Hash, Hasher};
     let it = &ins.items[i];
     let mut a = rustc_hash::FxHasher::default();
-    ins.id.hash(&mut a);
+    // the card without its distro: ticks stay when WSL items move between separate and merged cards
+    ins.id.split("@wsl:").next().unwrap_or_default().hash(&mut a);
     let mut b = rustc_hash::FxHasher::default();
     it.label.hash(&mut b);
     (vi, a.finish(), it.node, b.finish())
 }
 
+/// A node by path, the same across rescans.
+fn path_key(t: &Tree, n: u32) -> u64 {
+    use std::hash::{Hash, Hasher};
+    let mut h = rustc_hash::FxHasher::default();
+    t.path(n).hash(&mut h);
+    h.finish()
+}
+
+/// Whether item `i` is ticked: the user's choice in `sel`, else the analysis default.
+fn ticked(sel: &FxHashMap<(usize, u64, u32, u64), bool>, vi: usize, ins: &Insight, i: usize) -> bool {
+    sel.get(&sel_key(vi, ins, i)).copied().unwrap_or(ins.items[i].selected)
+}
+
+/// Clean mode of item `i` picked in `modes` (see `StrataApp::item_mode`).
+fn mode_in(modes: &FxHashMap<(usize, u64, u32, u64), usize>, vi: usize, ins: &Insight, i: usize) -> usize {
+    if ins.items[i].alts.is_empty() {
+        0
+    } else {
+        modes.get(&sel_key(vi, ins, i)).copied().unwrap_or(0)
+    }
+}
+
+/// How clean mode `m` of an item cleans and what it frees (`Item::mode` without the clones).
+fn how(it: &insights::Item, m: usize) -> (&Clean, u64) {
+    match m.checked_sub(1).and_then(|k| it.alts.get(k)) {
+        Some(a) => (&a.clean, a.bytes),
+        None => (&it.clean, it.bytes),
+    }
+}
+
+/// An item's label for a cleanup plan: with the clean mode when it has others ("pnpm store · delete entire store").
+fn mode_label(it: &insights::Item, m: usize) -> String {
+    if it.alts.is_empty() {
+        it.label.clone()
+    } else {
+        format!("{} · {}", it.label, it.mode_name(m))
+    }
+}
+
+/// Width of the chip `StrataApp::mode_chip` draws for a mode called `name`.
+fn mode_chip_w(ui: &Ui, name: &str) -> f32 {
+    ui.fonts_mut(|f| f.layout_no_wrap(name.to_string(), font_semi(10.5), Color32::PLACEHOLDER)).size().x + 26.0
+}
+
+/// Every clean mode of an item with what it frees and does, `cur` marked;
+/// returns the one clicked.
+fn mode_menu(ui: &mut Ui, pal: &Pal, it: &insights::Item, cur: usize) -> Option<usize> {
+    ui.set_width(300.0);
+    let w = ui.available_width();
+    let mut out = None;
+    for k in 0..=it.alts.len() {
+        let (clean, bytes) = how(it, k);
+        let alt = k.checked_sub(1).map(|a| &it.alts[a]);
+        let cmd = if *clean == Clean::Command { alt.map_or(it.cmd.as_ref(), |a| a.cmd.as_ref()) } else { None };
+        let note = match (alt, clean) {
+            (Some(a), _) => a.note.clone(),
+            (None, Clean::Delete) => "deletes the whole folder".into(),
+            (None, Clean::Contents) => "deletes everything inside, keeps the folder".into(),
+            (None, Clean::OlderThan(d)) => format!("deletes what is older than {d} days"),
+            _ => String::new(),
+        };
+        let size = match clean {
+            Clean::Command if bytes > 0 => format!("up to {}", fmt::size(bytes)),
+            Clean::Command => "via command".into(),
+            _ => fmt::size(bytes),
+        };
+        let ng = (!note.is_empty()).then(|| ui.fonts_mut(|f| f.layout(note, font(11.5), pal.text3, w - 34.0)));
+        let cg = cmd.map(|c| ui.fonts_mut(|f| f.layout(c.text.clone(), font_mono(11.0), pal.text3, w - 34.0)));
+        let h = 30.0 + ng.as_ref().map_or(0.0, |g| g.size().y) + cg.as_ref().map_or(0.0, |g| g.size().y + 2.0);
+        let (r, resp) = ui.allocate_exact_size(vec2(w, h), Sense::click());
+        if resp.hovered() {
+            ui.painter().rect_filled(r, CornerRadius::same(6), pal.hover);
+        }
+        let c = pos2(r.min.x + 14.0, r.min.y + 15.0);
+        if k == cur {
+            ui.painter().circle_filled(c, 7.0, pal.accent);
+            ui.painter().circle_filled(c, 2.8, pal.accent_text);
+        } else {
+            ui.painter().circle_stroke(c, 6.4, Stroke::new(1.2, pal.text3));
+        }
+        let sg = ui.fonts_mut(|f| f.layout_no_wrap(size, font_semi(12.0), Color32::PLACEHOLDER));
+        ui.painter().galley(pos2(r.max.x - 8.0 - sg.size().x, r.min.y + 15.0 - sg.size().y / 2.0), sg.clone(), pal.text2);
+        widgets::text_trunc(ui, pos2(r.min.x + 28.0, r.min.y + 15.0), Align2::LEFT_CENTER, it.mode_name(k), font_semi(12.5), pal.text, w - 44.0 - sg.size().x);
+        let mut y = r.min.y + 25.0;
+        if let Some(g) = ng {
+            y += g.size().y;
+            ui.painter().galley(pos2(r.min.x + 28.0, y - g.size().y), g, pal.text3);
+        }
+        if let Some(g) = cg {
+            ui.painter().galley(pos2(r.min.x + 28.0, y + 2.0), g, pal.text3);
+        }
+        if resp.clicked() {
+            out = Some(k);
+        }
+    }
+    out
+}
+
+/// What the ticked items of `cards` free in their picked clean modes, each
+/// folder counted once: [on the volume, inside WSL, up to via commands].
+/// Only safe and rebuildable cards count; `sc` None means every item.
+fn ticked_split(
+    t: &Tree,
+    a: &insights::Analysis,
+    cards: &[usize],
+    sc: Option<&ScopeCache>,
+    vi: usize,
+    sel: &FxHashMap<(usize, u64, u32, u64), bool>,
+    modes: &FxHashMap<(usize, u64, u32, u64), usize>,
+) -> [u64; 3] {
+    let mut out = [0u64; 3];
+    let mut counted: rustc_hash::FxHashSet<(u32, bool)> = rustc_hash::FxHashSet::default();
+    for &ii in cards {
+        let ins = &a.insights[ii];
+        if ins.category == Category::LargeFiles || !matches!(ins.safety, Safety::Safe | Safety::Rebuild) {
+            continue;
+        }
+        let all: Vec<u32>;
+        let idx = match sc {
+            Some(sc) => &sc.items[ii],
+            None => {
+                all = (0..ins.items.len() as u32).collect();
+                &all
+            }
+        };
+        for &i in idx {
+            let it = &ins.items[i as usize];
+            let (clean, bytes) = how(it, mode_in(modes, vi, ins, i as usize));
+            let cmd = *clean == Clean::Command;
+            // the same folder in two cards counts once
+            if *clean != Clean::None && ticked(sel, vi, ins, i as usize) && counted.insert((it.node, cmd)) {
+                let linux = t.node(it.node).flags & flags::LINUX != 0;
+                out[if cmd { 2 } else { linux as usize }] += bytes;
+            }
+        }
+    }
+    out
+}
+
+/// Seconds until `key` has been asked for `secs` in a row, 0 once it has; a
+/// different key starts the wait again.
+fn settle(ui: &Ui, what: &str, key: (usize, u64, u32), secs: f64) -> f64 {
+    let id = egui::Id::unique(("settle", what));
+    let now = ui.input(|i| i.time);
+    let since = ui.ctx().data_mut(|d| {
+        let w = d.get_temp_mut_or_insert_with(id, || (key, now));
+        if w.0 != key {
+            *w = (key, now);
+        }
+        w.1
+    });
+    (secs - (now - since)).max(0.0)
+}
+
+/// The growth rows about folder `path` or inside it (paths compare case-insensitively).
+fn changes_in(changes: &[strata_core::history::Change], path: &str) -> Vec<strata_core::history::Change> {
+    let p = path.trim_end_matches('\\').to_ascii_lowercase();
+    changes
+        .iter()
+        .filter(|c| {
+            let l = c.path.to_ascii_lowercase();
+            l.strip_prefix(&p).is_some_and(|rest| rest.is_empty() || rest.starts_with('\\'))
+        })
+        .cloned()
+        .collect()
+}
+
 /// Scrolls a sidebar tab back to the top when the part of the volume it covers changes.
-fn top_on_change(ui: &mut Ui, tab: &str, key: (usize, u32)) {
+fn top_on_change(ui: &mut Ui, tab: &str, key: (usize, u64)) {
     let id = egui::Id::unique(("side-scope-seen", tab));
-    let seen = ui.ctx().data(|d| d.get_temp::<(usize, u32)>(id));
+    let seen = ui.ctx().data(|d| d.get_temp::<(usize, u64)>(id));
     if seen != Some(key) {
         ui.ctx().data_mut(|d| d.insert_temp(id, key));
         if seen.is_some() {
@@ -1161,8 +1447,9 @@ fn top_on_change(ui: &mut Ui, tab: &str, key: (usize, u32)) {
 
 /// Splits an analysis by the sidebar scope `key.3` (see `ScopeCache`). Items
 /// count when their node is the scope, inside it, or around it: a folder
-/// picked inside a `node_modules` still shows that `node_modules`.
-fn scope_items(t: &Tree, a: &insights::Analysis, key: (usize, u64, u64, u32)) -> ScopeCache {
+/// picked inside a `node_modules` still shows that `node_modules`. Sizes are
+/// in the clean modes picked in `modes`.
+fn scope_items(t: &Tree, a: &insights::Analysis, key: (usize, u64, u64, u32), modes: &FxHashMap<(usize, u64, u32, u64), usize>) -> ScopeCache {
     let scope = key.3;
     let all = scope == t.root;
     let mut items = Vec::with_capacity(a.insights.len());
@@ -1175,13 +1462,15 @@ fn scope_items(t: &Tree, a: &insights::Analysis, key: (usize, u64, u64, u32)) ->
                 all || t.is_ancestor(scope, n) || t.is_ancestor(n, scope)
             })
             .collect();
+        let freed = |i: u32| how(&ins.items[i as usize], mode_in(modes, key.0, ins, i as usize)).1;
         let large = ins.category == Category::LargeFiles;
         bytes.push(if large {
             idx.iter().map(|&i| ins.items[i as usize].size).sum()
         } else if idx.len() == ins.items.len() {
-            ins.bytes
+            // the card's own figure, moved by the items cleaned another way
+            idx.iter().filter(|&&i| !ins.items[i as usize].alts.is_empty()).fold(ins.bytes, |b, &i| b.saturating_sub(ins.items[i as usize].bytes) + freed(i))
         } else {
-            idx.iter().map(|&i| ins.items[i as usize].bytes).sum()
+            idx.iter().map(|&i| freed(i)).sum()
         });
         let k = match ins.safety {
             Safety::Safe => 0,
@@ -1190,7 +1479,7 @@ fn scope_items(t: &Tree, a: &insights::Analysis, key: (usize, u64, u64, u32)) ->
             Safety::Info => 3,
         };
         if k < 3 && !large {
-            by_safety[k].extend(idx.iter().map(|&i| &ins.items[i as usize]).filter(|it| it.bytes > 0).map(|it| (it.node, it.bytes)));
+            by_safety[k].extend(idx.iter().map(|&i| (ins.items[i as usize].node, freed(i))).filter(|x| x.1 > 0));
         }
         items.push(idx);
     }
@@ -1208,15 +1497,24 @@ fn scope_items(t: &Tree, a: &insights::Analysis, key: (usize, u64, u64, u32)) ->
 /// label line: penguin and distro name, or just "WSL" when the label needs the
 /// room (or names the distro already). Returns the width taken from the label.
 fn wsl_tag(ui: &Ui, pal: &Pal, right: egui::Pos2, distro: &str, label: &str, room: f32) -> f32 {
-    let f = font_semi(10.5);
-    let w_of = |s: &str| ui.fonts_mut(|fo| fo.layout_no_wrap(s.to_string(), f.clone(), Color32::PLACEHOLDER)).size().x + 26.0;
-    let text = if room - w_of(distro) >= 120.0 && !label.contains(distro) { distro } else { "WSL" };
-    let g = ui.fonts_mut(|fo| fo.layout_no_wrap(text.to_string(), f.clone(), Color32::PLACEHOLDER));
+    let text = if room - wsl_tag_w(ui, distro) >= 120.0 && !label.contains(distro) { distro } else { "WSL" };
+    paint_wsl_tag(ui, pal, right, text)
+}
+
+/// The pill of `wsl_tag` reading `text`, its right edge at `right.x` and top
+/// at `right.y`. Returns the width it takes, gap included.
+fn paint_wsl_tag(ui: &Ui, pal: &Pal, right: egui::Pos2, text: &str) -> f32 {
+    let g = ui.fonts_mut(|fo| fo.layout_no_wrap(text.to_string(), font_semi(10.5), Color32::PLACEHOLDER));
     let r = Rect::from_min_size(pos2(right.x - g.size().x - 26.0, right.y), vec2(g.size().x + 26.0, 17.0));
     ui.painter().rect_filled(r, CornerRadius::same(9), with_alpha(pal.text, 0.08));
     icons::paint(ui.painter(), Rect::from_min_size(pos2(r.min.x + 5.0, r.center().y - 7.0), vec2(14.0, 14.0)), Icon::Penguin, pal.text2);
     ui.painter().galley(pos2(r.min.x + 20.0, r.center().y - g.size().y / 2.0), g, pal.text2);
     r.width() + 6.0
+}
+
+/// Width of a `wsl_tag` that reads `text`.
+fn wsl_tag_w(ui: &Ui, text: &str) -> f32 {
+    ui.fonts_mut(|fo| fo.layout_no_wrap(text.to_string(), font_semi(10.5), Color32::PLACEHOLDER)).size().x + 26.0
 }
 
 fn note(ui: &mut Ui, pal: &Pal, icon: Icon, text: &str) {
@@ -1291,7 +1589,7 @@ mod tests {
     fn scope_keeps_items_on_inside_and_around_it() {
         let (t, env) = strata_core::demo::build(42);
         let a = insights::analyze(&t, &env);
-        let all = scope_items(&t, &a, (0, 1, 1, t.root));
+        let all = scope_items(&t, &a, (0, 1, 1, t.root), &FxHashMap::default());
         // the whole volume: every item, cards sized as the analysis says
         for (ii, ins) in a.insights.iter().enumerate() {
             assert_eq!(all.items[ii].len(), ins.items.len());
@@ -1301,7 +1599,7 @@ mod tests {
         }
         let total: usize = a.insights.iter().map(|i| i.items.len()).sum();
         let proj = t.resolve("Users\\sam\\code\\trace2sdk").unwrap();
-        let sc = scope_items(&t, &a, (0, 1, 1, proj));
+        let sc = scope_items(&t, &a, (0, 1, 1, proj), &FxHashMap::default());
         let mut n = 0;
         for (ii, ins) in a.insights.iter().enumerate() {
             for (i, it) in ins.items.iter().enumerate() {
@@ -1321,23 +1619,81 @@ mod tests {
         // a folder picked inside an item still shows that item
         let target = t.resolve("Users\\sam\\code\\trace2sdk\\target").unwrap();
         let inner = t.children(target)[0];
-        let sc = scope_items(&t, &a, (0, 1, 1, inner));
+        let sc = scope_items(&t, &a, (0, 1, 1, inner), &FxHashMap::default());
         assert!(a.insights.iter().enumerate().any(|(ii, ins)| ins.items.iter().enumerate().any(|(i, it)| it.node == target && sc.has(ii, i))));
     }
 
     #[test]
+    fn picked_clean_modes_move_sizes_and_totals() {
+        let (t, env) = strata_core::demo::build(42);
+        let mut a = insights::analyze(&t, &env);
+        let sel = FxHashMap::default();
+        let mut modes = FxHashMap::default();
+        let all: Vec<usize> = (0..a.insights.len()).collect();
+        let find = |a: &insights::Analysis, label: &str, linux: bool| -> (usize, usize) {
+            a.insights
+                .iter()
+                .enumerate()
+                .find_map(|(ii, ins)| ins.items.iter().position(|it| it.label == label && (t.node(it.node).flags & flags::LINUX != 0) == linux).map(|i| (ii, i)))
+                .unwrap()
+        };
+        let before = ticked_split(&t, &a, &all, None, 0, &sel, &modes);
+        // the Windows pnpm store prunes by default (a command); deleting it instead counts as ready
+        let (ii, i) = find(&a, "pnpm store", false);
+        let it = a.insights[ii].items[i].clone();
+        assert!(it.selected && it.clean == Clean::Command && it.alts[0].clean == Clean::Delete);
+        assert_eq!(mode_label(&it, 1), "pnpm store · delete entire store");
+        modes.insert(sel_key(0, &a.insights[ii], i), 1);
+        let after = ticked_split(&t, &a, &all, None, 0, &sel, &modes);
+        assert_eq!(after, [before[0] + it.alts[0].bytes, before[1], before[2] - it.bytes]);
+        // uv inside WSL deletes by default; pruning moves it to the commands
+        let (uj, u) = find(&a, "uv cache", true);
+        let uv = a.insights[uj].items[u].clone();
+        assert_eq!(uv.alts[0].clean, Clean::Command);
+        modes.insert(sel_key(0, &a.insights[uj], u), 1);
+        let after2 = ticked_split(&t, &a, &all, None, 0, &sel, &modes);
+        assert_eq!(after2, [after[0], after[1] - uv.bytes, after[2] + uv.alts[0].bytes]);
+        // only ticked items count, in their picked mode
+        let mut sel = FxHashMap::default();
+        sel.insert(sel_key(0, &a.insights[ii], i), false);
+        assert_eq!(ticked_split(&t, &a, &all, None, 0, &sel, &modes)[0], before[0]);
+        // card sizes and safety totals follow the mode (an alternative made smaller to tell them apart)
+        a.insights[ii].items[i].alts[0].bytes = it.bytes / 4;
+        let none = FxHashMap::default();
+        let modes = FxHashMap::from_iter([(sel_key(0, &a.insights[ii], i), 1)]);
+        let own = scope_items(&t, &a, (0, 1, 1, t.root), &none);
+        let picked = scope_items(&t, &a, (0, 1, 1, t.root), &modes);
+        let less = it.bytes - it.bytes / 4;
+        assert_eq!(picked.bytes[ii], own.bytes[ii] - less);
+        let k = if a.insights[ii].safety == Safety::Safe { 0 } else { 1 };
+        assert_eq!(picked.totals[k], own.totals[k] - less);
+        // and below the root a card is what its items there free
+        let sc = scope_items(&t, &a, (0, 1, 1, it.node), &modes);
+        assert_eq!(sc.bytes[ii], it.bytes / 4);
+    }
+
+    #[test]
+    fn growth_rows_inside_a_folder() {
+        let ch = |p: &str| strata_core::history::Change { path: p.into(), node: None, before: 0, after: 1, own: 1, label: None };
+        let rows = [ch("C:\\Users\\sam\\Downloads"), ch("C:\\Users\\sam\\code\\x\\target"), ch("C:\\Users\\samuel"), ch("\\\\wsl.localhost\\Ubuntu\\home\\sam\\.cache")];
+        let paths = |p: &str| changes_in(&rows, p).into_iter().map(|c| c.path).collect::<Vec<_>>();
+        assert_eq!(paths("c:\\users\\SAM"), ["C:\\Users\\sam\\Downloads", "C:\\Users\\sam\\code\\x\\target"]);
+        assert_eq!(paths("C:\\Users\\sam\\Downloads"), ["C:\\Users\\sam\\Downloads"]);
+        assert!(paths("C:\\Users\\sam\\Down").is_empty());
+        assert_eq!(paths("C:\\").len(), 3);
+        assert_eq!(paths("\\\\wsl.localhost\\Ubuntu\\home"), ["\\\\wsl.localhost\\Ubuntu\\home\\sam\\.cache"]);
+    }
+
+    #[test]
     fn scope_hold_lasts_until_the_selection_moves() {
-        let h = ScopeHold { vol: 0, gen: 3, target: 7, scope: 2, fresh: true };
-        assert_eq!(h.scope_for(0, 3, 7), Some(2));
-        // another selection, a new tree or another volume follow the selection again
-        assert_eq!(h.scope_for(0, 3, 8), None);
-        assert_eq!(h.scope_for(0, 4, 7), None);
-        assert_eq!(h.scope_for(1, 3, 7), None);
-        // the select the sidebar queued keeps it once; selecting again elsewhere ends it
-        let kept = h.after_select(0, 7).unwrap();
-        assert!(!kept.fresh);
-        assert_eq!(kept.after_select(0, 7), None);
-        assert_eq!(h.after_select(0, 9), None);
-        assert_eq!(h.after_select(1, 9), Some(h));
+        let h = ScopeHold { gen: 3, target: 7, scope: 2 };
+        assert_eq!(h.scope_for(3, 7), Some(2));
+        // another selection or a new tree follow the selection again
+        assert_eq!(h.scope_for(3, 8), None);
+        assert_eq!(h.scope_for(4, 7), None);
+        // picking the held node again keeps it; moving anywhere else ends it
+        assert_eq!(h.kept_for(7), Some(h));
+        assert_eq!(h.kept_for(7).and_then(|h| h.kept_for(7)), Some(h));
+        assert_eq!(h.kept_for(9), None);
     }
 }

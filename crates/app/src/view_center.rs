@@ -69,7 +69,7 @@ impl StrataApp {
             ui.painter().rect(cr, CornerRadius::same(11), with_alpha(kind_color(k), 0.22), Stroke::new(1.0, with_alpha(kind_color(k), 0.7)), StrokeKind::Inside);
             ui.painter().galley(pos2(cr.min.x + 10.0, cy - g.size().y / 2.0), g, pal.text);
             icons::paint(ui.painter(), Rect::from_min_size(pos2(cr.max.x - 22.0, cy - 6.0), vec2(12.0, 12.0)), Icon::Close, pal.text2);
-            if resp.on_hover_text("Show all file types (Esc)").clicked() {
+            if resp.on_hover_text("Show all file types (Esc)").on_hover_cursor(egui::CursorIcon::PointingHand).clicked() {
                 self.tm.kind_filter = None;
             }
             x = cr.max.x + 12.0;
@@ -122,7 +122,7 @@ impl StrataApp {
             ui.painter().rect_filled(Rect::from_min_size(pos2(x, cy - 5.0), vec2(10.0, 10.0)), CornerRadius::same(3), c);
             ui.painter().galley(pos2(x + 16.0, cy - g.size().y / 2.0), g, pal.text2);
             if let Some(k) = k {
-                if resp.on_hover_text("Click to highlight only this type").clicked() {
+                if resp.on_hover_text("Click to highlight only this type").on_hover_cursor(egui::CursorIcon::PointingHand).clicked() {
                     self.tm.kind_filter = if self.tm.kind_filter == Some(k) { None } else { Some(k) };
                 }
             }
@@ -208,6 +208,7 @@ impl StrataApp {
             let resp = ui.interact(r, ui.scope_id().with(("nav", act)), if enabled { Sense::click() } else { Sense::hover() });
             if resp.hovered() && enabled {
                 ui.painter().rect_filled(r, CornerRadius::same(6), pal.hover);
+                ui.ctx().set_cursor_icon(egui::CursorIcon::PointingHand);
             }
             icons::paint(ui.painter(), r.shrink(8.0), icon, if enabled { pal.text2 } else { with_alpha(pal.text3, 0.5) });
             if resp.on_hover_text(tip).clicked() {
@@ -267,7 +268,7 @@ impl StrataApp {
             if k > 0 && k <= skip {
                 if !drawn_ellipsis {
                     let er = Rect::from_min_size(pos2(cx, cy - 12.0), vec2(22.0, 24.0));
-                    let eresp = ui.interact(er, ui.scope_id().with("crumb-more"), Sense::click());
+                    let eresp = ui.interact(er, ui.scope_id().with("crumb-more"), Sense::click()).on_hover_cursor(egui::CursorIcon::PointingHand);
                     if eresp.hovered() {
                         ui.painter().rect_filled(er, CornerRadius::same(5), pal.hover);
                     }
@@ -295,7 +296,7 @@ impl StrataApp {
             let col = if k == last { pal.text } else { pal.text2 };
             let f = if k == last { font_semi(13.0) } else { font(13.0) };
             ui.painter().text(pos2(cx + 6.0, cy), Align2::LEFT_CENTER, &name, f, col);
-            if resp.clicked() && n != loc {
+            if n != loc && resp.on_hover_cursor(egui::CursorIcon::PointingHand).clicked() {
                 self.acts.push(Act::Zoom(vi, n, None));
             }
             cx += w;
@@ -377,6 +378,7 @@ impl StrataApp {
         let cresp = ui.interact(cr, ui.scope_id().with("collapse-all"), if can { Sense::click() } else { Sense::hover() });
         if cresp.hovered() && can {
             ui.painter().rect_filled(cr, CornerRadius::same(5), pal.hover);
+            ui.ctx().set_cursor_icon(egui::CursorIcon::PointingHand);
         }
         let ccol = if !can {
             with_alpha(pal.text3, 0.5)
@@ -401,7 +403,7 @@ impl StrataApp {
                 return;
             }
             let r = Rect::from_min_max(pos2(x0, rect.min.y), pos2(x1, rect.max.y));
-            let resp = ui.interact(r, ui.scope_id().with(("hdr", label)), Sense::click());
+            let resp = ui.interact(r, ui.scope_id().with(("hdr", label)), Sense::click()).on_hover_cursor(egui::CursorIcon::PointingHand);
             let on = sort == s;
             let col = if on {
                 pal.text
@@ -457,12 +459,24 @@ impl StrataApp {
         if rebuilt && self.vols[vi].view.scroll_to.is_some() {
             ui.ctx().request_repaint();
         } else if let Some(target) = self.vols[vi].view.scroll_to.take() {
+            self.vols[vi].view.keep_top = None;
             if let Some(idx) = self.vols[vi].view.rows.iter().position(|r| r.0 == target) {
                 let v = &self.vols[vi].view;
                 let y = idx as f32 * ROW_H;
                 if y < v.tree_offset || y + ROW_H > v.tree_offset + v.tree_view_h {
                     force_offset = Some((y - v.tree_view_h * 0.4).max(0.0));
                 }
+            }
+        } else if let Some((n, frac)) = self.vols[vi].view.keep_top {
+            // the tree changed under the table: the same rows stay in view; set
+            // again a frame later, as egui bounds the offset by last frame's rows
+            if let Some(idx) = self.vols[vi].view.rows.iter().position(|r| r.0 == n) {
+                force_offset = Some(idx as f32 * ROW_H + frac);
+            }
+            if rebuilt {
+                ui.ctx().request_repaint();
+            } else {
+                self.vols[vi].view.keep_top = None;
             }
         }
         let mut sa = egui::ScrollArea::vertical().id_salt(("tree", vi)).auto_shrink([false, false]);
@@ -479,6 +493,7 @@ impl StrataApp {
         let v = &mut self.vols[vi].view;
         v.tree_offset = out.state.clamped_offset().y;
         v.tree_view_h = out.inner_rect.height();
+        v.top = v.rows.get((v.tree_offset / ROW_H) as usize).map(|r| (r.0, v.tree_offset % ROW_H));
     }
 
     fn tree_row(&mut self, ui: &mut Ui, t: &Arc<Tree>, n: u32, depth: u16, cols: &Cols) {
@@ -799,7 +814,9 @@ impl StrataApp {
         widgets::text_trunc(ui, pos2(hrect.min.x + 14.0, hrect.center().y), Align2::LEFT_CENTER, &head, font_semi(12.5), head_col, hrect.width() - 220.0);
         // nested matches toggle
         let cb = Rect::from_min_size(pos2(hrect.max.x - 190.0, hrect.center().y - 9.0), vec2(18.0, 18.0));
-        let cresp = ui.interact(Rect::from_min_max(cb.min, pos2(hrect.max.x - 10.0, cb.max.y)), ui.scope_id().with("nested"), Sense::click());
+        let cresp = ui
+            .interact(Rect::from_min_max(cb.min, pos2(hrect.max.x - 10.0, cb.max.y)), ui.scope_id().with("nested"), Sense::click())
+            .on_hover_cursor(egui::CursorIcon::PointingHand);
         widgets::check(ui, &pal, self.search.nested, cb, cresp.hovered());
         ui.painter().text(pos2(cb.max.x + 6.0, hrect.center().y), Align2::LEFT_CENTER, "Include nested matches", font(12.0), pal.text3);
         if cresp.clicked() {
