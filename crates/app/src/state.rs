@@ -135,6 +135,13 @@ pub struct View {
     pub tree_view_h: f32,
     /// Sidebar scope kept against the selection (see `ScopeHold`).
     pub hold: Option<ScopeHold>,
+    /// First row of the tree table in view and how far it is scrolled past.
+    pub top: Option<(u32, f32)>,
+    /// Row to put back at the top of the table once the rows are built again
+    /// (the tree changed under it).
+    pub keep_top: Option<(u32, f32)>,
+    /// What the last tree change could not put back yet (see `carry::Restore`).
+    pub restore: Option<Box<crate::carry::Restore>>,
 }
 
 pub struct WslSlot {
@@ -242,6 +249,12 @@ impl Volume {
             history_pending: false,
             rescan_wsl: false,
         }
+    }
+
+    /// More changes to the tree are on their way: a scan, grafts queued or
+    /// running, WSL distros being looked inside.
+    pub fn awaits_changes(&self) -> bool {
+        self.scan.busy() || self.mutating || !self.queue.is_empty() || self.wsl.iter().any(|s| s.state.busy())
     }
 }
 
