@@ -3047,6 +3047,30 @@ mod tests {
     }
 
     #[test]
+    fn a_nested_item_counts_out_of_the_modes_that_sweep_it() {
+        let (mut b, r) = win_tree();
+        let store = mkdirs(&mut b, r, "store");
+        file(&mut b, store, "blob", 300 * MB);
+        let inner = dir(&mut b, store, "inner");
+        file(&mut b, inner, "x", 100 * MB);
+        let t = b.finalize(TreeInfo { root_path: "C:\\".into(), ..Default::default() });
+        let (store, inner) = (t.resolve("store").unwrap(), t.resolve("store\\inner").unwrap());
+        let e = env();
+        let mut cx = Ctx::new(&t, &e);
+        // pruned by a command by default, deleted as a whole as the alternative
+        let mut outer = cx.item(store, Clean::Command, "store".into(), String::new(), true);
+        let alt = |clean: Clean| Alt { label: String::new(), note: String::new(), bytes: t.exclusive_alloc(store), clean, cmd: None };
+        outer.alts = vec![alt(Clean::Delete), alt(Clean::Command)];
+        cx.groups.insert("js-caches", vec![outer]);
+        cx.groups.insert("node_modules", vec![cx.item(inner, Clean::Delete, "inner".into(), String::new(), true)]);
+        cx.dedupe_nested();
+        let o = &cx.groups["js-caches"][0];
+        assert_eq!(o.mode(0).2, 400 * MB);
+        assert_eq!(o.mode(1).2, 300 * MB);
+        assert_eq!(o.mode(2).2, 400 * MB);
+    }
+
+    #[test]
     fn placeholders_are_quoted_and_filled_once() {
         // a folder name that is a command, and a path that looks like a placeholder
         let vals = [("name", "x; rm -rf ~"), ("path", "{name}")];
