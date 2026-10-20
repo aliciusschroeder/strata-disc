@@ -1,0 +1,2395 @@
+//! Main application: state, background jobs, layout.
+
+use crate::icons::{self, Icon};
+use crate::platform::{self, DriveKind};
+use crate::state::*;
+use crate::theme::{self, font, font_semi, with_alpha, Pal};
+use crate::treemap::Rendered;
+use crate::widgets;
+use crossbeam_channel::{unbounded, Receiver, Sender};
+use egui::{pos2, vec2, Align2, Color32, CornerRadius, Frame, Margin, Rect, Sense, Stroke, StrokeKind, Ui};
+use rustc_hash::{FxHashMap, FxHashSet};
+use std::sync::atomic::Ordering;
+use std::sync::Arc;
+use std::time::Instant;
+use strata_core::fmt;
+use strata_core::history::{self, Growth};
+use strata_core::insights::{self, Analysis, Clean, Cmd, DockerDf, Env, Safety, WslDistro};
+use strata_core::query::{self, Query, Results};
+use strata_core::tree::{flags, Tree};
+use strata_core::walk::Progress;
+
+pub enum Msg {
+    Scanned(usize, Result<Tree, String>),
+    WslScanned(String, Result<Tree, String>),
+    /// A mutation batch finished: (volume, gen it started from, new tree,
+    /// whether an existing graft was replaced (which can hand out old ids
+    /// again), whether it applied a cleanup).
+    Mutated(usize, u64, Tree, bool, bool),
+    Analyzed(usize, u64, Analysis),
+    Treemap(TmKey, Rendered),
+    Search(u64, Vec<(usize, Results)>),
+    Cleaned(CleanReport),
+    Distros(Vec<WslDistro>),
+    Docker(Option<DockerDf>),
+    Games(Vec<insights::Game>),
+    /// (volume, growth, its baseline snapshot, request number: only the latest counts)
+    Growth(usize, Option<Growth>, Option<Arc<history::Snapshot>>, u64),
+    Dupes(usize, u64, Vec<strata_core::dupes::DupGroup>),
+    Picked(String),
+    /// File-type totals for the Types tab: (vol, gen, location), per kind, per extension.
+    TypeStats((usize, u64, u32), Vec<(strata_core::kind::Kind, u64, u64)>, Vec<(String, u64, u64)>),
+    /// Freed-if-deleted and age buckets for the Details tab.
+    DetailStats((usize, u64, u32), Option<u64>, [u64; 6]),
+}
+
+/// Deferred UI actions, applied after drawing.
+pub enum Act {
+    Select(usize, u32, bool),
+    /// Ctrl-click: add or remove a node from the multi-selection.
+    MultiToggle(usize, u32),
+    /// Shift-click: select the rows between the anchor and this node.
+    MultiRange(usize, u32),
+    Zoom(usize, u32, Option<Rect>),
+    ZoomOut,
+    Back,
+    Forward,
+    Toggle(usize, u32),
+    SetVolume(usize),
+    Rescan(usize),
+    Cancel(usize),
+    ScanWsl(String),
+    Clean(CleanPlan),
+    /// Asks before running an insight's command: (title, command).
+    RunCmd(String, Cmd),
+    Copy(String),
+    Explorer(String),
+    Open(String),
+    Terminal(String),
+    WslShell(String, String),
+    Properties(String),
+    Exclude(String),
+    Delete(usize, Vec<u32>, bool),
+    ScanFolder,
+    ScanPath(String),
+    CloseVolume(usize),
+    RestartAdmin,
+    /// Leave search mode, keeping the selection (Enter on a result).
+    EndSearch,
+}
+
+pub struct Opts {
+    pub demo: bool,
+    pub scan_paths: Vec<String>,
+    pub no_autoscan: bool,
+}
+
+pub struct StrataApp {
+    pub(crate) settings: Settings,
+    pub(crate) pal: Pal,
+    pub(crate) dark: bool,
+    pub(crate) vols: Vec<Volume>,
+    pub(crate) cur: usize,
+    pub(crate) tx: Sender<Msg>,
+    rx: Receiver<Msg>,
+    pub(crate) tm: TreemapState,
+    pub(crate) search: SearchState,
+    pub(crate) tab: SideTab,
+    pub(crate) plan: Option<CleanPlan>,
+    pub(crate) toasts: Vec<Toast>,
+    pub(crate) elevated: bool,
+    pub(crate) distros: Vec<WslDistro>,
+    pub(crate) docker: Option<DockerDf>,
+    /// Installed Steam games from the library manifests.
+    pub(crate) games: Vec<insights::Game>,
+    pub(crate) show_settings: bool,
+    pub(crate) open_cards: FxHashSet<String>,
+    pub(crate) show_all_items: FxHashSet<String>,
+    pub(crate) filter: Option<Safety>,
+    pub(crate) hover_node: Option<(usize, u32)>,
+    pub(crate) acts: Vec<Act>,
+    pub(crate) ctx: egui::Context,
+    pub(crate) fonts: theme::FontReport,
+    pub(crate) demo: bool,
+    pub(crate) ram: u64,
+    pub(crate) search_cancel: Arc<std::sync::atomic::AtomicU64>,
+    pub(crate) item_sel: FxHashMap<(usize, u64, u32, u64), bool>,
+    pub(crate) types_cache: Option<((usize, u64, u32), Vec<(strata_core::kind::Kind, u64, u64)>, Vec<(String, u64, u64)>)>,
+    /// Freed-if-deleted size and age buckets of the node shown in Details.
+    pub(crate) details_cache: Option<((usize, u64, u32), Option<u64>, [u64; 6])>,
+    /// Stats jobs in flight, so each is requested once.
+    pub(crate) types_pending: Option<(usize, u64, u32)>,
+    pub(crate) details_pending: Option<(usize, u64, u32)>,
+    pub(crate) user_sid: Option<String>,
+    /// Scan state per WSL distro (independent of the Windows volume scans).
+    pub(crate) wsl_state: FxHashMap<String, ScanState>,
+    /// Latest scanned interior of each distro, ready to graft.
+    pub(crate) wsl_trees: FxHashMap<String, Arc<Tree>>,
+    /// Sidebar shown/hidden by the user this session (overrides auto-hide).
+    pub(crate) side_forced: Option<bool>,
+    /// Insight card to scroll into view on the next frame ("Show card").
+    pub(crate) scroll_card: Option<String>,
+    pub(crate) show_keys: bool,
+    pub(crate) window_fixed: bool,
+    /// Volumes waiting to be scanned after the current one.
+    pub(crate) scan_queue: Vec<usize>,
+    pub(crate) hwnd: Option<isize>,
+    pub(crate) last_theme_check: f64,
+}
+
+/// Normalized rect of `n` (or its closest ancestor drawn) in a layout.
+pub(crate) fn node_uv(l: &crate::treemap::Layout, t: &Tree, n: u32) -> Option<Rect> {
+    let mut x = Some(n);
+    while let Some(c) = x {
+        if c == l.root_node {
+            return None;
+        }
+        if let Some(i) = l.find_node(c).filter(|&i| i != 0) {
+            let r = &l.items[i].r;
+            let (w, h) = (l.w as f32, l.h as f32);
+            return Some(Rect::from_min_max(pos2(r.x0 / w, r.y0 / h), pos2(r.x1 / w, r.y1 / h)));
+        }
+        x = t.parent(c);
+    }
+    None
+}
+
+pub fn now_min() -> u32 {
+    fmt::now_minutes()
+}
+
+impl StrataApp {
+    pub fn new(cc: &eframe::CreationContext<'_>, opts: Opts) -> Self {
+        let ctx = cc.egui_ctx.clone();
+        let settings = Settings::load();
+        let fonts = theme::install_fonts(&ctx);
+        let dark = match settings.theme {
+            ThemeChoice::Dark => true,
+            ThemeChoice::Light => false,
+            ThemeChoice::System => platform::prefers_dark().unwrap_or(true),
+        };
+        let pal = Pal::new(dark, theme::system_accent());
+        theme::apply_style(&ctx, &pal);
+        ctx.set_theme(if dark { egui::Theme::Dark } else { egui::Theme::Light });
+        let (tx, rx) = unbounded();
+        let mut hwnd = None;
+        #[cfg(windows)]
+        {
+            use raw_window_handle::HasWindowHandle;
+            if let Ok(h) = cc.window_handle() {
+                if let raw_window_handle::RawWindowHandle::Win32(w) = h.as_raw() {
+                    hwnd = Some(w.hwnd.get());
+                }
+            }
+        }
+        let mut app = StrataApp {
+            settings,
+            pal,
+            dark,
+            vols: Vec::new(),
+            cur: 0,
+            tx,
+            rx,
+            tm: TreemapState::default(),
+            search: SearchState::default(),
+            tab: SideTab::Insights,
+            plan: None,
+            toasts: Vec::new(),
+            elevated: platform::is_elevated(),
+            distros: Vec::new(),
+            docker: None,
+            games: Vec::new(),
+            show_settings: false,
+            open_cards: FxHashSet::default(),
+            show_all_items: FxHashSet::default(),
+            filter: None,
+            hover_node: None,
+            acts: Vec::new(),
+            ctx: ctx.clone(),
+            fonts,
+            demo: opts.demo,
+            ram: platform::ram_bytes(),
+            search_cancel: Arc::new(std::sync::atomic::AtomicU64::new(0)),
+            item_sel: FxHashMap::default(),
+            types_cache: None,
+            details_cache: None,
+            types_pending: None,
+            details_pending: None,
+            user_sid: platform::user_sid(),
+            wsl_state: FxHashMap::default(),
+            wsl_trees: FxHashMap::default(),
+            side_forced: None,
+            scroll_card: None,
+            show_keys: false,
+            window_fixed: false,
+            scan_queue: Vec::new(),
+            hwnd,
+            last_theme_check: 0.0,
+        };
+        if let Some(h) = app.hwnd {
+            platform::set_dark_titlebar(h, dark);
+        }
+        if app.elevated {
+            platform::enable_backup_privilege();
+        }
+        if opts.demo {
+            app.load_demo();
+        } else {
+            for d in platform::drives() {
+                let title = if d.label.is_empty() {
+                    match d.kind {
+                        DriveKind::Fixed => "Local Disk".to_string(),
+                        DriveKind::Removable => "Removable".to_string(),
+                        DriveKind::Network => "Network".to_string(),
+                        DriveKind::Other => "Drive".to_string(),
+                    }
+                } else {
+                    d.label.clone()
+                };
+                let name = d.name();
+                let root = d.root.clone();
+                app.vols.push(Volume::new(name, title, Some(d), VolKind::Drive, root));
+            }
+            // system drive first
+            let sys = std::env::var("SystemDrive").unwrap_or_else(|_| "C:".into());
+            if let Some(i) = app.vols.iter().position(|v| v.name.eq_ignore_ascii_case(&sys)) {
+                app.cur = i;
+            }
+            for p in &opts.scan_paths {
+                // "C:\\Data\\" and "C:\\Data" are one folder (one tab, one history)
+                let p = &normalize_folder(p);
+                if !std::path::Path::new(p).is_dir() {
+                    app.toast(format!("Folder not found: {p}"), false);
+                    continue;
+                }
+                let label = p.trim_end_matches(['\\', '/']).rsplit(['\\', '/']).next().unwrap_or(p).to_string();
+                app.vols.push(Volume::new(label, p.clone(), None, VolKind::Folder, p.clone()));
+                app.cur = app.vols.len() - 1;
+            }
+            // the drive on screen first; other fixed drives one after another,
+            // so they don't compete with it for the disk and the CPU
+            // a folder given on the command line is all that gets scanned
+            let autoscan = app.settings.scan_on_start && !opts.no_autoscan && opts.scan_paths.is_empty();
+            let first = app.cur;
+            if autoscan || app.vols.get(first).is_some_and(|v| v.kind == VolKind::Folder) {
+                app.start_scan(first);
+            }
+            for i in 0..app.vols.len() {
+                if i == first {
+                    continue;
+                }
+                let fixed = app.vols[i].drive.as_ref().map(|d| d.kind == DriveKind::Fixed).unwrap_or(true);
+                if (autoscan && fixed) || app.vols[i].kind == VolKind::Folder {
+                    app.scan_queue.push(i);
+                }
+            }
+            let tx = app.tx.clone();
+            let c2 = ctx.clone();
+            std::thread::spawn(move || {
+                let d = platform::wsl_distros();
+                let _ = tx.send(Msg::Distros(d));
+                c2.request_repaint();
+                let df = platform::docker_df();
+                let _ = tx.send(Msg::Docker(df));
+                let games = platform::steam_games();
+                if !games.is_empty() {
+                    let _ = tx.send(Msg::Games(games));
+                }
+                c2.request_repaint();
+            });
+        }
+        app
+    }
+
+    fn load_demo(&mut self) {
+        let (tree, env) = strata_core::demo::build(42);
+        let mut v = Volume::new("C:".into(), "Demo PC".into(), None, VolKind::Demo, "C:\\".into());
+        v.env = env.clone();
+        self.distros = env.wsl.clone();
+        self.docker = env.docker.clone();
+        // a consistent "three days ago": every folder on the way to a change was smaller by it
+        let snap_now = history::take(&tree, "demo", 0, 32 << 20);
+        let mut old = snap_now.clone();
+        old.ts = fmt::now_secs() - 3 * 86400;
+        const GB: u64 = 1 << 30;
+        let changes: [(&str, u64); 5] = [
+            ("c:\\users\\sam\\.cache\\huggingface\\hub", 16 * GB),
+            ("c:\\users\\sam\\appdata\\local\\packages\\canonicalgrouplimited.ubuntu24.04lts_79rhkp1fndgsc\\localstate", 9 * GB),
+            ("c:\\users\\sam\\code\\trace2sdk\\target", 5 * GB),
+            ("c:\\users\\sam\\appdata\\local\\temp", 3 * GB),
+            ("c:\\users\\sam\\downloads", 2 * GB),
+        ];
+        for (p, a, _) in old.dirs.iter_mut() {
+            let lp = p.to_ascii_lowercase();
+            for (c, d) in changes {
+                let lpt = lp.trim_end_matches('\\');
+                if c == lpt || (c.starts_with(lpt) && c.as_bytes().get(lpt.len()) == Some(&b'\\')) {
+                    *a = a.saturating_sub(d);
+                }
+            }
+        }
+        old.used = old.used.saturating_sub(changes.iter().map(|c| c.1).sum());
+        let mut g = history::diff(&tree, &old, 32 << 20, 512 << 20);
+        g.series = (0..12).map(|i| (fmt::now_secs() - (11 - i) * 86400 * 3, tree.used() - (35u64 << 30) + (i as u64 * 35 / 11) * (1 << 30))).collect();
+        v.growth = Some(g);
+        v.baseline = Some(Arc::new(old));
+        v.last_scan_ms = 1240;
+        let mut t = tree;
+        t.info.scan_ms = 1240;
+        t.info.records = 1_683_220;
+        t.info.bytes_read = 1_683_220 * 1024;
+        t.info.method = strata_core::tree::ScanMethod::Mft;
+        self.vols.push(v);
+        self.install_tree(0, t, false);
+    }
+
+    pub(crate) fn vol(&self) -> Option<&Volume> {
+        self.vols.get(self.cur)
+    }
+
+    pub(crate) fn tree(&self) -> Option<Arc<Tree>> {
+        self.vols.get(self.cur).and_then(|v| v.tree.clone())
+    }
+
+    // ------------------------------------------------------------------
+    // Jobs
+
+    pub(crate) fn start_scan(&mut self, i: usize) {
+        if self.vols[i].scan.busy() || self.vols[i].kind == VolKind::Demo {
+            return;
+        }
+        let prog = Arc::new(Progress::default());
+        self.vols[i].scan = ScanState::Scanning { prog: prog.clone(), started: Instant::now() };
+        let tx = self.tx.clone();
+        let ctx = self.ctx.clone();
+        let drive = self.vols[i].drive.clone();
+        let path = self.vols[i].root_path.clone();
+        let elevated = self.elevated;
+        std::thread::Builder::new()
+            .name(format!("scan-{i}"))
+            .spawn(move || {
+                let r = match drive {
+                    Some(d) => platform::scan_drive(&d, elevated, &prog),
+                    None => platform::scan_folder(&path, &prog),
+                };
+                let _ = tx.send(Msg::Scanned(i, r));
+                ctx.request_repaint();
+            })
+            .ok();
+    }
+
+    /// Scans inside a distro. Independent of the Windows scans: it starts as
+    /// soon as the distros are known, and the result is grafted into whichever
+    /// volume holds the distro's disk.
+    fn start_wsl_scan(&mut self, distro: String) {
+        if self.wsl_state.get(&distro).is_some_and(|s| s.busy()) || self.demo {
+            return;
+        }
+        let prog = Arc::new(Progress::default());
+        self.wsl_state.insert(distro.clone(), ScanState::Scanning { prog: prog.clone(), started: Instant::now() });
+        self.sync_slots();
+        let tx = self.tx.clone();
+        let ctx = self.ctx.clone();
+        std::thread::Builder::new()
+            .name(format!("wsl-{distro}"))
+            .spawn(move || {
+                // the unused part of the disk file is added when grafting, against the file size in the tree
+                let r = platform::wsl_scan(&distro, &prog).map(|(b, info)| strata_core::wsl::wrap_for_graft(b, &info, 0, &distro));
+                let _ = tx.send(Msg::WslScanned(distro, r));
+                ctx.request_repaint();
+            })
+            .ok();
+    }
+
+    /// Copies the per-distro scan state into the volumes' slots.
+    fn sync_slots(&mut self) {
+        for v in self.vols.iter_mut() {
+            let tree = v.tree.clone();
+            for slot in v.wsl.iter_mut() {
+                let grafted = tree.as_ref().zip(slot.container).is_some_and(|(t, c)| t.grafts.iter().any(|g| g.container == c));
+                slot.state = match self.wsl_state.get(&slot.distro.name) {
+                    Some(st @ (ScanState::Scanning { .. } | ScanState::Failed(_))) => st.clone(),
+                    _ if grafted => ScanState::Done,
+                    _ => ScanState::Idle,
+                };
+            }
+        }
+    }
+
+    /// Distros whose disks live on volume `i`, with grafts queued for the
+    /// interiors already scanned.
+    fn attach_distros(&mut self, i: usize) {
+        let Some(tree) = self.vols[i].tree.clone() else {
+            return;
+        };
+        let mut slots = Vec::new();
+        for d in &self.distros {
+            if d.vhdx.is_empty() {
+                continue;
+            }
+            if let Some(n) = tree.resolve(&d.vhdx) {
+                slots.push(WslSlot { distro: d.clone(), container: Some(n), state: ScanState::Idle });
+            }
+        }
+        for s in &slots {
+            let grafted = s.container.is_some_and(|c| tree.grafts.iter().any(|g| g.container == c));
+            if let (false, Some(inner)) = (grafted, self.wsl_trees.get(&s.distro.name)) {
+                self.vols[i].queue.push_back(Mutation::Graft { distro: s.distro.name.clone(), vhdx: s.distro.vhdx.clone(), inner: inner.clone() });
+            }
+        }
+        self.vols[i].wsl = slots;
+        self.sync_slots();
+        self.pump(i);
+    }
+
+    /// Distros worth looking inside automatically: running WSL 2 distros
+    /// (or all of them when the setting allows starting stopped ones).
+    fn auto_wsl(&self) -> Vec<String> {
+        if !self.settings.wsl_auto || self.demo {
+            return Vec::new();
+        }
+        self.distros
+            .iter()
+            .filter(|d| d.version == 2 && !d.vhdx.is_empty() && (d.running || self.settings.wsl_start_stopped) && !is_internal_distro(&d.name))
+            .map(|d| d.name.clone())
+            .collect()
+    }
+
+    /// Applies queued tree changes for volume `vi` on a worker thread, so a
+    /// 2M-node clone and graft never stalls a frame.
+    fn pump(&mut self, vi: usize) {
+        let v = &mut self.vols[vi];
+        if v.mutating || v.queue.is_empty() {
+            return;
+        }
+        let Some(tree) = v.tree.clone() else {
+            v.queue.clear();
+            return;
+        };
+        let batch: Vec<Mutation> = v.queue.drain(..).collect();
+        v.mutating = true;
+        let gen = v.gen;
+        let tx = self.tx.clone();
+        let ctx = self.ctx.clone();
+        std::thread::Builder::new()
+            .name(format!("mutate-{vi}"))
+            .spawn(move || {
+                let work = std::panic::AssertUnwindSafe(move || {
+                    let mut t = Arc::try_unwrap(tree).unwrap_or_else(|a| (*a).clone());
+                    // a re-graft can hand out the ids of the old interior again
+                    let mut regrafted = false;
+                    let mut cleaned = false;
+                    for m in batch {
+                        match m {
+                            Mutation::Graft { distro, vhdx, inner } => {
+                                if let Some(c) = t.resolve(&vhdx) {
+                                    regrafted |= t.grafts.iter().any(|g| g.container == c);
+                                    t.graft(c, &inner, &distro);
+                                }
+                            }
+                            Mutation::Clean { removed, gen: from, sid, free } => {
+                                cleaned = true;
+                                // ids hold only for the tree the plan ran against; a newer one is matched by path
+                                let removed: Vec<(u32, Dest)> = if from == gen && !regrafted {
+                                    removed.into_iter().map(|(n, _, d)| (n, d)).collect()
+                                } else {
+                                    removed.into_iter().filter_map(|(_, p, d)| t.resolve(&p).map(|n| (n, d))).collect()
+                                };
+                                apply_clean(&mut t, &removed, sid.as_deref(), free)
+                            }
+                        }
+                    }
+                    (t, regrafted, cleaned)
+                });
+                // a batch that fails leaves the shown tree as it is and frees the queue
+                let msg = match std::panic::catch_unwind(work) {
+                    Ok((t, regrafted, cleaned)) => Msg::Mutated(vi, gen, t, regrafted, cleaned),
+                    Err(_) => Msg::Mutated(vi, u64::MAX, Tree::default(), true, false),
+                };
+                let _ = tx.send(msg);
+                ctx.request_repaint();
+            })
+            .ok();
+    }
+
+    pub(crate) fn run_analysis(&mut self, i: usize) {
+        let Some(tree) = self.vols[i].tree.clone() else {
+            return;
+        };
+        // one analysis in flight per volume; later requests coalesce
+        if self.vols[i].analyzing {
+            self.vols[i].analysis_dirty = true;
+            return;
+        }
+        let mut env = if self.vols[i].kind == VolKind::Demo { self.vols[i].env.clone() } else { Env::default() };
+        if self.vols[i].kind != VolKind::Demo {
+            env.now = now_min();
+            env.ram_bytes = self.ram;
+            env.wsl = self.distros.clone();
+            env.docker = self.docker.clone();
+            env.games = self.games.clone();
+            env.user = platform::user_name();
+            env.user_sid = self.user_sid.clone();
+            env.large_file = 1 << 30;
+        }
+        env.min_bytes = self.settings.min_insight_mb << 20;
+        env.excluded = self.settings.excluded.iter().map(|s| s.to_ascii_lowercase()).collect();
+        self.vols[i].analyzing = true;
+        let gen = self.vols[i].gen;
+        let tx = self.tx.clone();
+        let ctx = self.ctx.clone();
+        rayon::spawn(move || {
+            let a = insights::analyze(&tree, &env);
+            let _ = tx.send(Msg::Analyzed(i, gen, a));
+            ctx.request_repaint();
+        });
+    }
+
+    fn start_dupes(&mut self, i: usize) {
+        let Some(tree) = self.vols[i].tree.clone() else {
+            return;
+        };
+        let gen = self.vols[i].gen;
+        self.vols[i].dupes_running = true;
+        // a newer tree makes this run pointless; it stops reading when told
+        let cancel = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        self.vols[i].dupes_cancel = cancel.clone();
+        let demo = self.demo;
+        let tx = self.tx.clone();
+        let ctx = self.ctx.clone();
+        std::thread::Builder::new()
+            .name("dupes".into())
+            .spawn(move || {
+                let groups = strata_core::dupes::size_groups(&tree, 32 << 20, 6000);
+                let out = if demo { strata_core::dupes::by_name_and_size(&tree, &groups) } else { crate::cleanup::find_duplicates(&tree, &groups, &cancel) };
+                let _ = tx.send(Msg::Dupes(i, gen, out));
+                ctx.request_repaint();
+            })
+            .ok();
+    }
+
+    fn install_tree(&mut self, i: usize, tree: Tree, from_scan: bool) {
+        let v = &mut self.vols[i];
+        v.last_scan_ms = tree.info.scan_ms;
+        // keep view state across rescans when paths still resolve
+        match v.tree.take() {
+            Some(old) => carry_view(&old, &tree, &mut v.view, false),
+            None => {
+                v.view.location = tree.root;
+                v.view.selected = None;
+                v.view.anchor = None;
+                v.view.multi.clear();
+                v.view.expanded.clear();
+                v.view.expanded.insert(tree.root);
+                v.view.back.clear();
+                v.view.fwd.clear();
+            }
+        }
+        let tree = Arc::new(tree);
+        v.view.expand_gen += 1;
+        v.gen += 1;
+        v.tree = Some(tree.clone());
+        v.scan = ScanState::Done;
+        v.analysis = None;
+        v.cleanup = Arc::new(FxHashMap::default());
+        v.dupes = None;
+        v.dupes_gen = 0;
+        // changes queued for the previous tree no longer apply
+        v.queue.clear();
+        v.dupes_cancel.store(true, Ordering::Relaxed);
+        self.forget_ids(i);
+        let v = &mut self.vols[i];
+        let rescan_wsl = std::mem::take(&mut v.rescan_wsl);
+        // WSL distros hosted on this volume; interiors scanned already are grafted right away
+        self.attach_distros(i);
+        if rescan_wsl {
+            let names: Vec<String> = self.vols[i].wsl.iter().map(|s| s.distro.name.clone()).filter(|n| self.auto_wsl().contains(n)).collect();
+            for n in names {
+                self.start_wsl_scan(n);
+            }
+        }
+        if self.vols[i].queue.is_empty() && !self.vols[i].mutating {
+            self.run_analysis(i);
+        }
+        if from_scan {
+            // snapshot once the WSL interiors are in, so their growth is attributed inside them
+            let waiting = self.vols[i].mutating || self.vols[i].wsl.iter().any(|s| s.state.busy());
+            if waiting {
+                self.vols[i].history_pending = true;
+            } else {
+                self.save_history(i);
+            }
+        }
+    }
+
+    fn maybe_save_history(&mut self, i: usize) {
+        let v = &self.vols[i];
+        if v.history_pending && !v.mutating && v.queue.is_empty() && !v.wsl.iter().any(|s| s.state.busy()) {
+            self.vols[i].history_pending = false;
+            self.save_history(i);
+        }
+    }
+
+    /// Search hits and treemap state that hold node ids of volume `i`'s
+    /// previous tree; the search runs again on the new one.
+    fn forget_ids(&mut self, i: usize) {
+        self.search.results.retain(|r| r.0 != i);
+        self.search.per_vol.retain(|r| r.0 != i);
+        self.search.selected = 0;
+        if i == self.cur && self.search.hl.is_some() {
+            self.search.hl = None;
+            self.search.hl_gen += 1;
+        }
+        if !self.search.text.trim().is_empty() {
+            self.request_search();
+        }
+        if self.tm.pending_zoom_out.is_some_and(|(v, _)| v == i) {
+            self.tm.pending_zoom_out = None;
+        }
+        self.tm.hover = None;
+    }
+
+    /// Compares the current tree with the growth card's snapshot again (after a cleanup).
+    fn refresh_growth(&mut self, i: usize) {
+        let (Some(tree), Some(base)) = (self.vols[i].tree.clone(), self.vols[i].baseline.clone()) else {
+            return;
+        };
+        let series = self.vols[i].growth.as_ref().map(|g| g.series.clone()).unwrap_or_default();
+        self.vols[i].growth_seq += 1;
+        let seq = self.vols[i].growth_seq;
+        let tx = self.tx.clone();
+        let ctx = self.ctx.clone();
+        std::thread::spawn(move || {
+            let mut g = history::diff(&tree, &base, 32 << 20, 256 << 20);
+            g.series = series;
+            if let Some(last) = g.series.last_mut() {
+                last.1 = tree.used();
+            }
+            let _ = tx.send(Msg::Growth(i, Some(g), None, seq));
+            ctx.request_repaint();
+        });
+    }
+
+    fn history_key(&self, i: usize) -> Option<String> {
+        let v = &self.vols[i];
+        match (&v.kind, &v.drive) {
+            (VolKind::Drive, Some(d)) => Some(format!("{}-{:08x}", d.letter, d.serial & 0xFFFF_FFFF)),
+            (VolKind::Folder, _) => Some(format!("folder-{:016x}", xxh(&v.root_path.to_ascii_lowercase()))),
+            _ => None,
+        }
+    }
+
+    fn save_history(&mut self, i: usize) {
+        let Some(key) = self.history_key(i) else {
+            return;
+        };
+        let Some(tree) = self.vols[i].tree.clone() else {
+            return;
+        };
+        // an empty or failed scan would make the next comparison meaningless
+        if tree.node(tree.root).files == 0 {
+            return;
+        }
+        let keep = self.settings.keep_history;
+        self.vols[i].growth_seq += 1;
+        let seq = self.vols[i].growth_seq;
+        let tx = self.tx.clone();
+        let ctx = self.ctx.clone();
+        std::thread::spawn(move || {
+            let base = platform::data_dir().join("history");
+            let now = fmt::now_secs();
+            let old = history::baseline(&base, &key, now, 6 * 3600).map(Arc::new);
+            let growth = old.as_ref().map(|old| {
+                let mut g = history::diff(&tree, old, 32 << 20, 256 << 20);
+                g.series = history::series(&base, &key);
+                g.series.push((now, tree.used()));
+                g
+            });
+            let snap = history::take(&tree, &key, now, 32 << 20);
+            let _ = history::save(&base, &snap, keep);
+            let _ = tx.send(Msg::Growth(i, growth, old, seq));
+            ctx.request_repaint();
+        });
+    }
+
+    pub(crate) fn request_search(&mut self) {
+        self.search.gen += 1;
+        self.search.dirty = true;
+        self.search.last_change = self.ctx.input(|i| i.time);
+    }
+
+    fn run_search(&mut self) {
+        let q = Query::parse(&self.search.text);
+        self.search.errors = q.errors.clone();
+        if q.is_empty() {
+            self.search.results.clear();
+            self.search.per_vol.clear();
+            self.search.hl = None;
+            self.search.hl_gen += 1;
+            self.search.running = false;
+            return;
+        }
+        let gen = self.search.gen;
+        self.search_cancel.store(gen, Ordering::Relaxed);
+        let trees: Vec<(usize, Arc<Tree>)> = self.vols.iter().enumerate().filter_map(|(i, v)| v.tree.clone().map(|t| (i, t))).collect();
+        let tx = self.tx.clone();
+        let ctx = self.ctx.clone();
+        let cancel = self.search_cancel.clone();
+        let now = if self.demo { strata_core::demo::NOW } else { now_min() };
+        self.search.running = true;
+        rayon::spawn(move || {
+            let mut out = Vec::new();
+            for (i, t) in trees {
+                if cancel.load(Ordering::Relaxed) != gen {
+                    return;
+                }
+                out.push((i, query::search(&t, &q, now, 5000, &cancel, gen)));
+            }
+            let _ = tx.send(Msg::Search(gen, out));
+            ctx.request_repaint();
+        });
+    }
+
+    // ------------------------------------------------------------------
+    // Messages
+
+    fn process_msgs(&mut self) {
+        while let Ok(m) = self.rx.try_recv() {
+            match m {
+                Msg::Scanned(i, r) => {
+                    // next queued volume
+                    if !self.scan_queue.is_empty() {
+                        let next = self.scan_queue.remove(0);
+                        if self.vols[next].tree.is_none() {
+                            self.start_scan(next);
+                        }
+                    }
+                    match r {
+                        Ok(t) => {
+                            let ms = t.info.scan_ms;
+                            let n = t.info.records;
+                            self.install_tree(i, t, true);
+                            if i == self.cur {
+                                self.toast(format!("Scanned {} in {} · {} entries", self.vols[i].name, fmt::duration_ms(ms), fmt::count(n)), true);
+                            }
+                        }
+                        Err(e) if e == "cancelled" => {
+                            self.vols[i].scan = if self.vols[i].tree.is_some() { ScanState::Done } else { ScanState::Idle };
+                            self.toast(format!("Scan of {} cancelled", self.vols[i].name), false);
+                        }
+                        Err(e) => self.vols[i].scan = ScanState::Failed(e),
+                    }
+                }
+                Msg::WslScanned(distro, r) => match r {
+                    Ok(inner) => {
+                        let files = inner.node(inner.root).files;
+                        let ms = inner.info.scan_ms;
+                        let inner = Arc::new(inner);
+                        self.wsl_trees.insert(distro.clone(), inner.clone());
+                        self.wsl_state.insert(distro.clone(), ScanState::Done);
+                        for i in 0..self.vols.len() {
+                            let slot = self.vols[i].wsl.iter().find(|s| s.distro.name == distro).map(|s| s.distro.vhdx.clone());
+                            if let Some(vhdx) = slot {
+                                self.vols[i].queue.push_back(Mutation::Graft { distro: distro.clone(), vhdx, inner: inner.clone() });
+                                self.pump(i);
+                            }
+                        }
+                        self.sync_slots();
+                        self.toast(format!("Looked inside WSL {distro} · {} in {}", fmt::count_of(files as u64, "file", "files"), fmt::duration_ms(ms)), true);
+                    }
+                    Err(e) => {
+                        self.wsl_state.insert(distro.clone(), if e == "cancelled" { ScanState::Idle } else { ScanState::Failed(e.clone()) });
+                        self.sync_slots();
+                        for i in 0..self.vols.len() {
+                            self.maybe_save_history(i);
+                        }
+                        self.toast(format!("WSL {distro}: {e}"), false);
+                    }
+                },
+                Msg::Mutated(i, gen, t, regrafted, cleaned) => {
+                    self.vols[i].mutating = false;
+                    let applied = self.vols[i].gen == gen && self.vols[i].tree.is_some();
+                    if applied {
+                        let v = &mut self.vols[i];
+                        if let Some(old) = v.tree.take() {
+                            // grafts append and cleaning only marks nodes; a re-graft can reuse ids
+                            let stable = !regrafted
+                                && t.nodes.len() >= old.nodes.len()
+                                && old.grafts.iter().all(|g| t.grafts.iter().any(|h| h.container == g.container && h.first_node == g.first_node));
+                            carry_view(&old, &t, &mut v.view, stable);
+                            if !stable {
+                                v.analysis = None;
+                                v.cleanup = Arc::new(FxHashMap::default());
+                                v.dupes = None;
+                            }
+                        }
+                        v.tree = Some(Arc::new(t));
+                        v.gen += 1;
+                        v.view.expand_gen += 1;
+                        self.sync_slots();
+                        self.forget_ids(i);
+                        if cleaned {
+                            self.refresh_growth(i);
+                        }
+                    }
+                    let v = &self.vols[i];
+                    if v.queue.is_empty() && v.tree.is_some() {
+                        // a stale batch still owes the current tree its analysis
+                        if applied || (v.analysis.is_none() && !v.analyzing) {
+                            self.run_analysis(i);
+                        }
+                        self.maybe_save_history(i);
+                    }
+                    self.pump(i);
+                }
+                Msg::Analyzed(i, gen, mut a) => {
+                    if let (Some(d), Some(t)) = (&self.vols[i].dupes, &self.vols[i].tree) {
+                        if let Some(ins) = strata_core::dupes::insight(t, d, self.now_m()) {
+                            a.insights.push(ins);
+                        }
+                    }
+                    let start_dupes = {
+                        let v = &self.vols[i];
+                        v.gen == gen
+                            && v.dupes_gen != gen
+                            && !v.dupes_running
+                            && !v.wsl.iter().any(|s| s.state.busy())
+                            && !v.scan.busy()
+                            && !v.mutating
+                            && v.queue.is_empty()
+                            && !v.analysis_dirty
+                    };
+                    let rerun = std::mem::take(&mut self.vols[i].analysis_dirty);
+                    let v = &mut self.vols[i];
+                    v.analyzing = false;
+                    if v.gen == gen {
+                        let mut map: FxHashMap<u32, Safety> = FxHashMap::default();
+                        for ins in &a.insights {
+                            if ins.category == insights::Category::LargeFiles {
+                                continue;
+                            }
+                            for it in &ins.items {
+                                if it.clean != Clean::None {
+                                    map.entry(it.node).or_insert(ins.safety);
+                                }
+                            }
+                        }
+                        v.cleanup = Arc::new(map);
+                        v.analysis = Some(Arc::new(a));
+                        v.analysis_gen = gen;
+                        v.analysis_seq += 1;
+                    }
+                    if start_dupes {
+                        self.start_dupes(i);
+                    }
+                    if rerun {
+                        self.run_analysis(i);
+                    }
+                }
+                Msg::Picked(p) => self.scan_path(p),
+                Msg::TypeStats(key, kinds, exts) => {
+                    if self.types_pending == Some(key) {
+                        self.types_pending = None;
+                    }
+                    self.types_cache = Some((key, kinds, exts));
+                }
+                Msg::DetailStats(key, excl, ages) => {
+                    if self.details_pending == Some(key) {
+                        self.details_pending = None;
+                    }
+                    self.details_cache = Some((key, excl, ages));
+                }
+                Msg::Dupes(i, gen, groups) => {
+                    let v = &mut self.vols[i];
+                    v.dupes_running = false;
+                    if v.gen == gen {
+                        v.dupes = Some(groups);
+                        v.dupes_gen = gen;
+                        self.run_analysis(i);
+                    }
+                }
+                Msg::Treemap(key, r) => {
+                    self.tm.pending = None;
+                    let opts = egui::TextureOptions::LINEAR;
+                    let tex = self.ctx.load_texture("treemap", r.image, opts);
+                    // keep the previous picture for instant back / zoom out
+                    if let (Some(ok), Some(otex), Some(ol)) = (self.tm.key, self.tm.tex.take(), self.tm.layout.take()) {
+                        if ok.w == key.w && ok.h == key.h && ok.gen == key.gen && ok.root != key.root {
+                            self.tm.cache.retain(|c| c.0 != ok);
+                            self.tm.cache.push((ok, otex, ol));
+                            while self.tm.cache.len() > 4 {
+                                drop(self.tm.cache.remove(0));
+                            }
+                        }
+                    }
+                    self.tm.cache.retain(|c| c.0.gen == key.gen && c.0.w == key.w && c.0.h == key.h);
+                    if let Some((pvi, old)) = self.tm.pending_zoom_out {
+                        if let Some(t) = self.vols.get(pvi).and_then(|v| v.tree.clone()).filter(|_| key.vol == pvi) {
+                            if key.root != old && t.is_ancestor(key.root, old) {
+                                self.tm.pending_zoom_out = None;
+                                if let Some(uv) = node_uv(&r.layout, &t, old) {
+                                    let now = self.ctx.input(|i| i.time);
+                                    let full = Rect::from_min_max(pos2(0.0, 0.0), pos2(1.0, 1.0));
+                                    self.tm.anim = Some(Anim { start: now, dur: 0.24, from_uv: uv, to_uv: full, tex: tex.clone() });
+                                }
+                            }
+                        }
+                    }
+                    self.tm.tex = Some(tex);
+                    self.tm.layout = Some(Arc::new(r.layout));
+                    self.tm.dom = Some((key.vol, key.gen, r.dom));
+                    self.tm.key = Some(key);
+                    self.tm.hover = None;
+                }
+                Msg::Search(gen, res) => {
+                    if gen != self.search.gen {
+                        continue;
+                    }
+                    self.search.running = false;
+                    let mut all: Vec<(usize, u32, u64)> = Vec::new();
+                    let mut set = FxHashSet::default();
+                    for (vi, r) in &res {
+                        if let Some(t) = &self.vols[*vi].tree {
+                            for &h in &r.hits {
+                                if *vi == self.cur {
+                                    set.insert(h);
+                                }
+                            }
+                            for &h in if self.search.nested { &r.hits } else { &r.top } {
+                                all.push((*vi, h, t.node(h).alloc));
+                            }
+                        }
+                    }
+                    all.sort_by(|a, b| b.2.cmp(&a.2));
+                    self.search.results = all.into_iter().map(|(v, n, _)| (v, n)).collect();
+                    self.search.per_vol = res;
+                    self.search.selected = 0;
+                    self.search.hl = Some(Arc::new(set));
+                    self.search.hl_gen += 1;
+                }
+                Msg::Cleaned(rep) => self.finish_clean(rep),
+                Msg::Distros(d) => {
+                    self.distros = d;
+                    // look inside the distros right away, in parallel with the Windows scans
+                    for n in self.auto_wsl() {
+                        self.start_wsl_scan(n);
+                    }
+                    for i in 0..self.vols.len() {
+                        if self.vols[i].tree.is_some() {
+                            self.attach_distros(i);
+                            if self.vols[i].queue.is_empty() && !self.vols[i].mutating {
+                                self.run_analysis(i);
+                            }
+                        }
+                    }
+                }
+                Msg::Docker(df) => {
+                    self.docker = df;
+                    if self.docker.is_some() {
+                        for i in 0..self.vols.len() {
+                            if self.vols[i].tree.is_some() {
+                                self.run_analysis(i);
+                            }
+                        }
+                    }
+                }
+                Msg::Games(g) => {
+                    self.games = g;
+                    for i in 0..self.vols.len() {
+                        if self.vols[i].tree.is_some() {
+                            self.run_analysis(i);
+                        }
+                    }
+                }
+                Msg::Growth(i, g, base, seq) => {
+                    if let Some(v) = self.vols.get_mut(i).filter(|v| v.growth_seq == seq) {
+                        v.growth = g;
+                        if base.is_some() {
+                            v.baseline = base;
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    /// The insights panel hides on narrow windows unless asked for (Ctrl+B).
+    pub(crate) fn side_visible(&self, ctx: &egui::Context) -> bool {
+        match self.side_forced {
+            Some(v) => v,
+            None => !self.settings.sidebar_hidden && ctx.content_rect().width() >= 1000.0,
+        }
+    }
+
+    /// Keeps the window inside the monitor's work area on first show and
+    /// remembers its size, position and maximized state.
+    fn track_window(&mut self, ctx: &egui::Context) {
+        let (outer, inner, monitor, maximized) = ctx.input(|i| (i.viewport().outer_rect, i.viewport().inner_rect, i.viewport().monitor_size, i.viewport().maximized));
+        if !self.window_fixed {
+            if let (Some(o), Some(m)) = (outer, monitor) {
+                self.window_fixed = true;
+                if self.settings.maximized {
+                    ctx.send_viewport_cmd(egui::ViewportCommand::Maximized(true));
+                } else if o.width() > m.x * 0.95 || o.height() > m.y * 0.92 {
+                    let w = (m.x * 0.9).max(760.0);
+                    let h = (m.y * 0.86).max(560.0);
+                    ctx.send_viewport_cmd(egui::ViewportCommand::InnerSize(vec2(w, h)));
+                    ctx.send_viewport_cmd(egui::ViewportCommand::OuterPosition(pos2((m.x - w) / 2.0, ((m.y - h) / 2.0 - 10.0).max(0.0))));
+                }
+            }
+            return;
+        }
+        if let Some(m) = maximized {
+            self.settings.maximized = m;
+            if !m {
+                if let (Some(o), Some(inn)) = (outer, inner) {
+                    self.settings.window = Some([o.min.x, o.min.y, inn.width(), inn.height()]);
+                }
+            }
+        }
+    }
+
+    pub(crate) fn toggle_side(&mut self) {
+        let now = self.side_visible(&self.ctx.clone());
+        self.side_forced = Some(!now);
+        self.settings.sidebar_hidden = now;
+    }
+
+    pub(crate) fn toast(&mut self, text: String, good: bool) {
+        let t = self.ctx.input(|i| i.time);
+        // problems stay up longer than confirmations
+        self.toasts.push(Toast { text, until: t + if good { 4.5 } else { 9.0 }, good });
+    }
+
+    // ------------------------------------------------------------------
+    // Actions
+
+    fn apply_acts(&mut self) {
+        let acts = std::mem::take(&mut self.acts);
+        for a in acts {
+            match a {
+                Act::MultiToggle(vi, n) => {
+                    // free space and other virtual rows can't be picked
+                    if self.vols[vi].tree.as_ref().is_some_and(|t| t.node(n).flags & flags::VIRTUAL != 0) {
+                        continue;
+                    }
+                    let v = &mut self.vols[vi].view;
+                    if v.multi.is_empty() {
+                        if let Some(s) = v.selected {
+                            v.multi.insert(s);
+                        }
+                    }
+                    if !v.multi.remove(&n) {
+                        v.multi.insert(n);
+                    }
+                    v.selected = Some(n);
+                    v.anchor = Some(n);
+                }
+                Act::MultiRange(vi, n) => {
+                    let v = &mut self.vols[vi].view;
+                    let a = v.anchor.or(v.selected).unwrap_or(n);
+                    let ia = v.rows.iter().position(|r| r.0 == a);
+                    let ib = v.rows.iter().position(|r| r.0 == n);
+                    if let (Some(ia), Some(ib), Some(t)) = (ia, ib, self.vols[vi].tree.clone()) {
+                        let (lo, hi) = if ia <= ib { (ia, ib) } else { (ib, ia) };
+                        let v = &mut self.vols[vi].view;
+                        v.multi = v.rows[lo..=hi].iter().map(|r| r.0).filter(|&x| t.node(x).flags & flags::VIRTUAL == 0).collect();
+                    }
+                    let v = &mut self.vols[vi].view;
+                    v.selected = Some(n);
+                }
+                Act::Select(vi, n, reveal) => {
+                    if vi != self.cur {
+                        self.cur = vi;
+                    }
+                    if let Some(t) = self.vols[vi].tree.clone() {
+                        let v = &mut self.vols[vi].view;
+                        v.selected = Some(n);
+                        v.multi.clear();
+                        v.anchor = Some(n);
+                        if reveal {
+                            let mut anc: Vec<u32> = t.ancestors(n).collect();
+                            anc.reverse();
+                            for x in anc {
+                                v.expanded.insert(x);
+                            }
+                            v.expand_gen += 1;
+                            v.scroll_to = Some(n);
+                            // keep the selection visible in the treemap
+                            if !t.is_ancestor(v.location, n) {
+                                v.location = t.root;
+                            }
+                        }
+                    }
+                    self.tab = if self.tab == SideTab::Types { SideTab::Types } else { self.tab };
+                }
+                Act::Zoom(vi, n, from) => {
+                    if let Some(t) = self.vols[vi].tree.clone() {
+                        let n = if t.is_dir(n) || t.node(n).child_count > 0 { n } else { t.parent(n).unwrap_or(t.root) };
+                        let v = &mut self.vols[vi].view;
+                        if v.location != n {
+                            let old = v.location;
+                            v.back.push(old);
+                            v.fwd.clear();
+                            v.location = n;
+                            // show the new location in the tree too
+                            v.expanded.insert(n);
+                            for a in t.ancestors(n) {
+                                v.expanded.insert(a);
+                            }
+                            v.expand_gen += 1;
+                            v.scroll_to = Some(n);
+                            match from {
+                                Some(r) => self.start_zoom_in_anim(r),
+                                None => self.nav_anim(vi, &t, old, n),
+                            }
+                        }
+                    }
+                }
+                Act::ZoomOut => {
+                    if let Some(t) = self.tree() {
+                        let vi = self.cur;
+                        let v = &mut self.vols[vi].view;
+                        if let Some(p) = t.parent(v.location) {
+                            let old = v.location;
+                            v.back.push(old);
+                            v.fwd.clear();
+                            v.location = p;
+                            self.nav_anim(vi, &t, old, p);
+                        }
+                    }
+                }
+                Act::Back | Act::Forward => {
+                    let vi = self.cur;
+                    let back = matches!(a, Act::Back);
+                    let v = &mut self.vols[vi].view;
+                    let next = if back { v.back.pop() } else { v.fwd.pop() };
+                    if let Some(b) = next {
+                        let cur = v.location;
+                        if back {
+                            v.fwd.push(cur);
+                        } else {
+                            v.back.push(cur);
+                        }
+                        v.location = b;
+                        if let Some(t) = self.vols[vi].tree.clone() {
+                            self.nav_anim(vi, &t, cur, b);
+                        }
+                    }
+                }
+                Act::Toggle(vi, n) => {
+                    let v = &mut self.vols[vi].view;
+                    if !v.expanded.remove(&n) {
+                        v.expanded.insert(n);
+                    }
+                    v.expand_gen += 1;
+                }
+                Act::SetVolume(i) => {
+                    self.cur = i;
+                    self.scan_queue.retain(|&q| q != i);
+                    if self.vols[i].tree.is_none() && !self.vols[i].scan.busy() {
+                        self.start_scan(i);
+                    }
+                }
+                Act::Rescan(i) => {
+                    if self.demo {
+                        self.toast("Demo data: nothing to rescan".into(), false);
+                    } else {
+                        self.vols[i].rescan_wsl = true;
+                        self.start_scan(i);
+                    }
+                }
+                Act::Cancel(i) => {
+                    if let ScanState::Scanning { prog, .. } = &self.vols[i].scan {
+                        prog.cancel.store(true, Ordering::Relaxed);
+                    }
+                }
+                Act::ScanWsl(d) => self.start_wsl_scan(d),
+                Act::Clean(plan) => self.open_plan(plan),
+                Act::RunCmd(title, c) => {
+                    let mut e = self.entry_for(self.cur, &Tree::default(), u32::MAX, 0, title.clone(), Clean::Command, Some(c.clone()), c.admin);
+                    e.path = String::new();
+                    self.open_plan(CleanPlan::new(title, PlanKind::Command, vec![e], false));
+                }
+                Act::Copy(s) => {
+                    self.ctx.copy_text(s);
+                    self.toast("Copied to clipboard".into(), true);
+                }
+                Act::Explorer(_) | Act::Open(_) | Act::Terminal(_) | Act::WslShell(..) | Act::Properties(_) if self.demo => {
+                    self.toast("Demo data: nothing on this PC to open".into(), false);
+                }
+                Act::Explorer(p) => platform::show_in_explorer(&p),
+                Act::Open(p) => platform::open_path(&p),
+                Act::Terminal(p) => platform::terminal_at(&p),
+                Act::WslShell(d, p) => platform::wsl_shell(&d, &p),
+                Act::Properties(p) => {
+                    #[cfg(windows)]
+                    platform::properties(&p);
+                    #[cfg(not(windows))]
+                    let _ = p;
+                }
+                Act::Exclude(p) => {
+                    if !self.settings.excluded.iter().any(|e| e.eq_ignore_ascii_case(&p)) {
+                        self.settings.excluded.push(p.clone());
+                        self.settings.save();
+                    }
+                    for i in 0..self.vols.len() {
+                        if self.vols[i].tree.is_some() {
+                            self.run_analysis(i);
+                        }
+                    }
+                    self.toast(format!("Excluded from insights: {p}"), true);
+                }
+                Act::Delete(vi, nodes, permanent) => match self.plan_for_nodes(vi, &nodes, permanent) {
+                    Ok(plan) => self.open_plan(plan),
+                    Err(e) => self.toast(e, false),
+                },
+                Act::ScanFolder => self.pick_folder(),
+                Act::ScanPath(p) => self.scan_path(p),
+                Act::CloseVolume(i) => {
+                    if self.vols[i].kind != VolKind::Drive || self.vols.iter().filter(|v| !v.hidden).count() > 1 {
+                        if let ScanState::Scanning { prog, .. } = &self.vols[i].scan {
+                            prog.cancel.store(true, std::sync::atomic::Ordering::Relaxed);
+                        }
+                        let v = &mut self.vols[i];
+                        v.hidden = true;
+                        v.dupes_cancel.store(true, Ordering::Relaxed);
+                        v.tree = None;
+                        v.analysis = None;
+                        v.dupes = None;
+                        v.gen += 1;
+                        v.scan = ScanState::Idle;
+                        if self.cur == i {
+                            self.cur = self.vols.iter().position(|v| !v.hidden).unwrap_or(0);
+                        }
+                    }
+                }
+                Act::RestartAdmin => {
+                    if platform::relaunch_elevated() {
+                        self.settings.admin_declined = false;
+                        self.settings.save();
+                        self.ctx.send_viewport_cmd(egui::ViewportCommand::Close);
+                    } else {
+                        self.toast("Elevation was cancelled".into(), false);
+                    }
+                }
+                Act::EndSearch => {
+                    self.search.text.clear();
+                    self.search.active = false;
+                    self.request_search();
+                }
+            }
+        }
+    }
+
+    fn pick_folder(&mut self) {
+        #[cfg(windows)]
+        {
+            let tx = self.tx.clone();
+            let ctx = self.ctx.clone();
+            let owner = self.hwnd;
+            std::thread::spawn(move || {
+                if let Some(p) = crate::dialogs::pick_folder(owner) {
+                    let _ = tx.send(Msg::Picked(p));
+                    ctx.request_repaint();
+                }
+            });
+        }
+    }
+
+    /// Scans a folder as its own volume tab (reusing the tab if it is open).
+    fn scan_path(&mut self, p: String) {
+        let p = normalize_folder(&p);
+        if !std::path::Path::new(&p).is_dir() {
+            self.toast(format!("Folder not found: {p}"), false);
+            return;
+        }
+        if let Some(i) = self.vols.iter().position(|v| v.root_path.trim_end_matches(['\\', '/']).eq_ignore_ascii_case(p.trim_end_matches(['\\', '/']))) {
+            self.vols[i].hidden = false;
+            self.cur = i;
+            if !self.vols[i].scan.busy() {
+                self.start_scan(i);
+            }
+            return;
+        }
+        let label = p.trim_end_matches(['\\', '/']).rsplit(['\\', '/']).next().unwrap_or(&p).to_string();
+        self.vols.push(Volume::new(label, p.clone(), None, VolKind::Folder, p));
+        let i = self.vols.len() - 1;
+        self.cur = i;
+        self.start_scan(i);
+    }
+
+    pub(crate) fn plan_for_nodes(&self, vi: usize, nodes: &[u32], permanent: bool) -> Result<CleanPlan, String> {
+        let t = self.vols[vi].tree.clone().ok_or_else(|| "nothing scanned yet".to_string())?;
+        let picked: FxHashSet<u32> = nodes.iter().copied().collect();
+        let mut entries = Vec::new();
+        let mut refused = None;
+        for &n in nodes {
+            if let Some(why) = self.refuse_reason(&t, n) {
+                refused = Some(why);
+                continue;
+            }
+            if t.ancestors(n).any(|a| picked.contains(&a)) {
+                continue;
+            }
+            let mut e = self.entry_for(vi, &t, n, t.exclusive_alloc(n), t.name(n).to_string(), Clean::Delete, None, false);
+            e.danger = self.danger_of(&t, n);
+            entries.push(e);
+        }
+        if entries.is_empty() {
+            return Err(refused.unwrap_or_else(|| "nothing to delete".into()));
+        }
+        let title = if entries.len() == 1 { format!("Delete \u{201c}{}\u{201d}", entries[0].label) } else { format!("Delete {} items", entries.len()) };
+        let mut plan = CleanPlan::new(title, PlanKind::Delete, entries, permanent);
+        plan.compact = self.compact_opts(&plan.entries);
+        Ok(plan)
+    }
+
+    /// Offers compaction for every WSL disk the plan deletes inside of
+    /// (sparse disks give space back on their own after a trim).
+    pub(crate) fn compact_opts(&self, entries: &[CleanEntry]) -> Vec<CompactOpt> {
+        let mut v: Vec<CompactOpt> = Vec::new();
+        for e in entries {
+            let Some((d, _)) = &e.linux else { continue };
+            if v.iter().any(|c| &c.distro == d) {
+                continue;
+            }
+            if let Some(wd) = self.distros.iter().find(|x| &x.name == d) {
+                if wd.sparse != Some(true) && !wd.vhdx.is_empty() {
+                    v.push(CompactOpt { distro: d.clone(), vhdx: wd.vhdx.clone(), on: false });
+                }
+            }
+        }
+        v
+    }
+
+    /// Virtual disks Strata never deletes: registered WSL distros and Docker
+    /// Desktop's data disk, with a name for each.
+    pub(crate) fn protected_disks(&self) -> Vec<(String, String)> {
+        let mut v: Vec<(String, String)> = self.distros.iter().filter(|d| !d.vhdx.is_empty()).map(|d| (d.vhdx.clone(), format!("the disk of WSL distro {}", d.name))).collect();
+        let local = if self.demo { "C:\\Users\\sam\\AppData\\Local".to_string() } else { std::env::var("LOCALAPPDATA").unwrap_or_default() };
+        if !local.is_empty() {
+            for p in ["Docker\\wsl\\disk\\docker_data.vhdx", "Docker\\wsl\\data\\ext4.vhdx"] {
+                v.push((format!("{local}\\{p}"), "Docker Desktop's data disk".into()));
+            }
+        }
+        v
+    }
+
+    /// Things Strata does not delete by hand, with what to do instead.
+    pub(crate) fn refuse_reason(&self, t: &Tree, n: u32) -> Option<String> {
+        let nd = t.node(n);
+        let name = t.name(n);
+        if n == t.root || nd.flags & (flags::VIRTUAL | flags::FS_ROOT) != 0 {
+            return Some(format!("{} is not a file or folder", crate::view_center::display_name(t, n)));
+        }
+        let path = t.path(n);
+        let low = path.to_ascii_lowercase();
+        for (disk, what) in self.protected_disks() {
+            if disk.eq_ignore_ascii_case(&path) {
+                return Some(if what.starts_with("Docker") {
+                    format!("{name} is {what}; clean it up from Docker Desktop (Troubleshoot → Clean / Purge data)")
+                } else {
+                    format!("{name} is {what}; remove the distro with wsl --unregister")
+                });
+            }
+        }
+        if nd.flags & flags::CONTAINER != 0 {
+            return Some(format!("{name} is a WSL disk in use; remove the distro with wsl --unregister"));
+        }
+        let comps: Vec<&str> = low.split('\\').filter(|c| !c.is_empty()).collect();
+        if comps.len() == 2 && comps[0].len() == 2 && comps[0].ends_with(':') {
+            return match comps[1] {
+                "hiberfil.sys" => Some(
+                    "Windows keeps hiberfil.sys in use. Details → Clean this… shrinks it (powercfg /h /type reduced); powercfg /h off removes it and turns off hibernation and Fast Startup"
+                        .into(),
+                ),
+                "pagefile.sys" | "swapfile.sys" => {
+                    Some(format!("Windows keeps {name} in use. Change its size under Settings → System → About → Advanced system settings → Performance → Virtual memory"))
+                }
+                "system volume information" => Some("Windows keeps restore points there. Manage them under System Protection, or with vssadmin".into()),
+                "$recycle.bin" => Some("Empty the Recycle Bin from its card in Insights".into()),
+                _ => None,
+            };
+        }
+        None
+    }
+
+    /// Why deleting `n` by hand would hurt: Windows and program folders,
+    /// profile roots, Linux system directories, folders holding a WSL disk.
+    /// Judged by the real path, so folder scans are covered too.
+    pub(crate) fn danger_of(&self, t: &Tree, n: u32) -> Option<String> {
+        let name = t.name(n).to_string();
+        let path = t.path(n);
+        let low = path.to_ascii_lowercase();
+        // Linux paths: a grafted distro, a Linux tree, or a \\wsl.localhost folder scan
+        let linux: Option<String> = if t.info.linux || t.graft_of(n).is_some() {
+            Some(t.linux_path(n).unwrap_or_default())
+        } else {
+            ["\\\\wsl.localhost\\", "\\\\wsl$\\"].iter().find_map(|pre| {
+                low.starts_with(pre).then(|| {
+                    let inner = path[pre.len()..].split_once('\\').map(|x| x.1).unwrap_or("");
+                    format!("/{}", inner.replace('\\', "/").trim_end_matches('/'))
+                })
+            })
+        };
+        if let Some(lp) = linux {
+            const SYS: &[&str] = &[
+                "/", "/usr", "/bin", "/sbin", "/lib", "/lib32", "/lib64", "/etc", "/boot", "/var", "/var/lib", "/home", "/root", "/opt", "/snap", "/srv", "/proc", "/sys", "/dev",
+                "/run", "/mnt",
+            ];
+            if SYS.contains(&lp.as_str()) {
+                return Some(format!("{lp} is part of the Linux system; deleting it breaks the distro"));
+            }
+            if lp.starts_with("/home/") && lp.matches('/').count() == 2 {
+                return Some(format!("{lp} is a whole Linux home folder"));
+            }
+            if ["/usr/", "/etc/", "/var/lib/dpkg", "/var/lib/apt", "/boot/", "/lib/", "/bin/", "/sbin/"].iter().any(|p| lp.starts_with(p)) {
+                return Some(format!("{lp} holds installed system files of the distro"));
+            }
+            return None;
+        }
+        let comps: Vec<&str> = low.split('\\').filter(|c| !c.is_empty()).collect();
+        if comps.first().is_some_and(|c| c.len() == 2 && c.ends_with(':')) {
+            let orig: Vec<&str> = path.split('\\').filter(|c| !c.is_empty()).collect();
+            match comps.len() {
+                1 => return Some(format!("{path} is a whole drive")),
+                2 => {
+                    if matches!(
+                        comps[1],
+                        "windows"
+                            | "program files"
+                            | "program files (x86)"
+                            | "programdata"
+                            | "users"
+                            | "recovery"
+                            | "system volume information"
+                            | "boot"
+                            | "efi"
+                            | "bootmgr"
+                            | "pagefile.sys"
+                            | "hiberfil.sys"
+                            | "swapfile.sys"
+                    ) || comps[1].starts_with('$')
+                    {
+                        return Some(format!("{name} belongs to Windows; deleting it can stop the PC from working"));
+                    }
+                }
+                _ => {
+                    if comps[1] == "windows" {
+                        return Some(format!("{name} is part of Windows; deleting it can stop the PC from working"));
+                    }
+                    if matches!(comps[1], "program files" | "program files (x86)") {
+                        return Some(format!("{name} is part of {}; uninstall the program instead", orig.get(1).copied().unwrap_or("Program Files")));
+                    }
+                    if comps[1] == "users" && comps.len() == 3 {
+                        return Some(format!("{name} is a whole user profile"));
+                    }
+                }
+            }
+        }
+        if name.eq_ignore_ascii_case("appdata") {
+            return Some("AppData holds the settings and data of every app for this account".into());
+        }
+        for (disk, what) in self.protected_disks() {
+            let d = disk.to_ascii_lowercase();
+            if d.len() > low.len() && d.starts_with(&low) && d.as_bytes()[low.len()] == b'\\' {
+                return Some(format!("{name} holds {what}"));
+            }
+        }
+        None
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn entry_for(&self, vi: usize, t: &Tree, n: u32, bytes: u64, label: String, mode: Clean, cmd: Option<Cmd>, admin: bool) -> CleanEntry {
+        let (linux, path) =
+            if (n as usize) < t.nodes.len() { (t.graft_of(n).map(|g| (g.distro.clone(), t.linux_path(n).unwrap_or_default())), t.path(n)) } else { (None, String::new()) };
+        CleanEntry { vol: vi, node: n, path, linux, bytes, label, mode, cmd, admin, group: String::new(), on: true, danger: None }
+    }
+
+    /// The account whose Recycle Bin is "yours" on volume `vi` (the demo has its own).
+    pub(crate) fn sid_for(&self, vi: usize) -> Option<String> {
+        match self.vols.get(vi) {
+            Some(v) if v.kind == VolKind::Demo => v.env.user_sid.clone(),
+            _ => self.user_sid.clone(),
+        }
+    }
+
+    /// Shows a plan for confirmation, pinned to the trees its entries come from.
+    pub(crate) fn open_plan(&mut self, mut plan: CleanPlan) {
+        for e in &plan.entries {
+            if e.mode == Clean::Command || plan.snap.contains_key(&e.vol) {
+                continue;
+            }
+            if let Some(v) = self.vols.get(e.vol) {
+                if let Some(t) = &v.tree {
+                    plan.snap.insert(e.vol, (v.gen, t.clone()));
+                }
+            }
+        }
+        // entries already gone (cleaned before the insights caught up)
+        let snap = &plan.snap;
+        plan.entries.retain(|e| e.mode == Clean::Command || snap.get(&e.vol).is_some_and(|(_, t)| (e.node as usize) < t.nodes.len() && t.node(e.node).flags & flags::DELETED == 0));
+        if plan.kind == PlanKind::Insights {
+            for &vi in plan.snap.keys() {
+                if let Some(a) = &self.vols[vi].analysis {
+                    // the items whose sizes were taken out of the folders around them
+                    // (duplicates and large files are listed on top of everything else)
+                    let nodes: FxHashSet<u32> = a
+                        .insights
+                        .iter()
+                        .filter(|i| !matches!(i.category, insights::Category::LargeFiles | insights::Category::Duplicates))
+                        .flat_map(|i| i.items.iter().map(|it| it.node))
+                        .collect();
+                    plan.keep.insert(vi, Arc::new(nodes));
+                }
+            }
+        }
+        if plan.entries.is_empty() {
+            self.toast("Those items are already gone".into(), false);
+            return;
+        }
+        self.plan = Some(plan);
+    }
+
+    /// Executes the confirmed plan on a worker thread.
+    pub(crate) fn execute_plan(&mut self) {
+        let disks: Vec<String> = self.protected_disks().into_iter().map(|d| d.0).collect();
+        let user_sid = self.sid_for(self.cur);
+        let Some(plan) = self.plan.as_mut() else {
+            return;
+        };
+        if plan.running {
+            return;
+        }
+        plan.running = true;
+        let job = crate::cleanup::Job {
+            entries: plan.entries.clone(),
+            permanent: plan.permanent,
+            compact: plan.compact.clone(),
+            snap: plan.snap.clone(),
+            keep: plan.keep.clone(),
+            disks,
+            user_sid,
+            now: if self.demo { strata_core::demo::NOW } else { now_min() },
+            demo: self.demo,
+        };
+        let tx = self.tx.clone();
+        let ctx = self.ctx.clone();
+        std::thread::spawn(move || {
+            // whatever happens, the dialog gets an answer and unlocks
+            let rep = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| crate::cleanup::execute(&job))).unwrap_or_else(|_| CleanReport {
+                errors: vec![("cleanup".into(), "stopped by an internal error; rescan (F5) to see what was removed".into())],
+                ..Default::default()
+            });
+            let _ = tx.send(Msg::Cleaned(rep));
+            ctx.request_repaint();
+        });
+    }
+
+    fn finish_clean(&mut self, rep: CleanReport) {
+        let mut per_vol: FxHashMap<usize, Vec<(u32, String, Dest)>> = FxHashMap::default();
+        for r in &rep.removed {
+            per_vol.entry(r.vol).or_default().push((r.node, r.path.clone(), r.dest));
+        }
+        for (vi, removed) in per_vol {
+            let gen = rep.gens.get(&vi).copied().unwrap_or(u64::MAX);
+            // the volume's real free space after deleting
+            let mut free = None;
+            #[cfg(windows)]
+            if let Some(d) = self.vols[vi].drive.as_mut() {
+                if let Some(info) = strata_core::win::volume_info(&d.root) {
+                    d.free = info.free;
+                    d.total = info.total;
+                    free = Some(info.free);
+                }
+            }
+            let sid = self.sid_for(vi);
+            self.vols[vi].queue.push_back(Mutation::Clean { removed, gen, sid, free });
+            self.pump(vi);
+        }
+        if let Some(p) = self.plan.as_mut() {
+            p.running = false;
+            p.done = Some(rep.clone());
+        }
+        let mut parts = Vec::new();
+        if rep.freed > 0 {
+            parts.push(format!("Freed {}", fmt::size(rep.freed)));
+        }
+        if rep.recycled > 0 {
+            parts.push(format!("{} moved to the Recycle Bin", fmt::size(rep.recycled)));
+        }
+        let wsl: u64 = rep.wsl.iter().map(|x| x.1).sum();
+        if wsl > 0 {
+            parts.push(format!("{} freed inside WSL", fmt::size(wsl)));
+        }
+        if !rep.errors.is_empty() {
+            parts.push(format!("{} could not be removed", rep.errors.len()));
+        }
+        if parts.is_empty() && rep.commands > 0 {
+            parts.push(format!("{} command{} started", rep.commands, if rep.commands == 1 { "" } else { "s" }));
+        }
+        if !parts.is_empty() {
+            self.toast(parts.join(" · "), rep.errors.is_empty());
+        }
+    }
+
+    // ------------------------------------------------------------------
+    // Treemap animation helpers
+
+    fn start_zoom_in_anim(&mut self, from_rect_uv: Rect) {
+        if let Some(tex) = &self.tm.tex {
+            let now = self.ctx.input(|i| i.time);
+            let full = Rect::from_min_max(pos2(0.0, 0.0), pos2(1.0, 1.0));
+            self.tm.anim = Some(Anim { start: now, dur: 0.22, from_uv: full, to_uv: from_rect_uv, tex: tex.clone() });
+        }
+    }
+
+    /// Animates a location change: zooming into a descendant scales the
+    /// current picture up; going to an ancestor scales the next one down.
+    fn nav_anim(&mut self, vi: usize, t: &Tree, old: u32, new: u32) {
+        if old == new {
+            return;
+        }
+        if t.is_ancestor(old, new) {
+            let shown = self.tm.key.map(|k| k.vol == vi && k.root == old && k.gen == self.vols[vi].gen).unwrap_or(false);
+            if let (true, Some(l)) = (shown, self.tm.layout.clone()) {
+                if let Some(uv) = node_uv(&l, t, new) {
+                    self.start_zoom_in_anim(uv);
+                }
+            }
+        } else if t.is_ancestor(new, old) {
+            self.tm.pending_zoom_out = Some((vi, old));
+        }
+    }
+
+    // ------------------------------------------------------------------
+    // Layout
+
+    fn top_bar(&mut self, ui: &mut Ui) {
+        let pal = self.pal;
+        let h = 52.0;
+        let (rect, _) = ui.allocate_exact_size(vec2(ui.available_width(), h), Sense::hover());
+        let p = ui.painter().clone();
+        p.rect_filled(rect, CornerRadius::ZERO, pal.panel);
+        p.hline(rect.x_range(), rect.max.y - 0.5, Stroke::new(1.0, pal.border_soft));
+        let mut x = rect.min.x + 16.0;
+        widgets::logo(&p, Rect::from_min_size(pos2(x, rect.center().y - 11.0), vec2(22.0, 22.0)));
+        x += 30.0;
+        p.text(pos2(x, rect.center().y), Align2::LEFT_CENTER, "Strata", font_semi(16.0), pal.text);
+        x += 74.0;
+        // volume and WSL chips; whatever does not fit goes into a "…" menu
+        let t_now = ui.input(|i| i.time);
+        let limit = rect.max.x - (240.0 + 3.0 * 34.0 + 30.0) - 40.0;
+        let mut overflow: Vec<(String, Act)> = Vec::new();
+        for i in 0..self.vols.len() {
+            if self.vols[i].hidden {
+                continue;
+            }
+            let v = &self.vols[i];
+            let name = if v.kind == VolKind::Drive { format!("{}  {}", v.name, v.title) } else { v.title.clone() };
+            let tw = ui.fonts_mut(|f| f.layout_no_wrap(name.clone(), font_semi(12.5), Color32::PLACEHOLDER).size().x);
+            let chip_w = (tw + 64.0).clamp(120.0, 200.0);
+            if x + chip_w > limit && i != self.cur {
+                overflow.push((name, Act::SetVolume(i)));
+                continue;
+            }
+            let r = Rect::from_min_size(pos2(x, rect.min.y + 8.0), vec2(chip_w, h - 16.0));
+            let resp = ui.interact(r, ui.scope_id().with(("vol", i)), Sense::click());
+            let active = i == self.cur;
+            let fill = if active {
+                pal.card
+            } else if resp.hovered() {
+                pal.hover
+            } else {
+                Color32::TRANSPARENT
+            };
+            p.rect(r, CornerRadius::same(8), fill, if active { Stroke::new(1.0, pal.border) } else { Stroke::NONE }, StrokeKind::Inside);
+            let icon = match v.kind {
+                VolKind::Folder => Icon::Folder,
+                _ => Icon::Drive,
+            };
+            icons::paint(&p, Rect::from_min_size(pos2(r.min.x + 9.0, r.min.y + 7.0), vec2(20.0, 20.0)), icon, if active { pal.accent } else { pal.text2 });
+            let has_bar = v.drive.is_some() || v.scan.busy();
+            widgets::text_trunc(ui, pos2(r.min.x + 36.0, r.min.y + if has_bar { 6.0 } else { 4.0 }), Align2::LEFT_TOP, &name, font_semi(12.5), pal.text, chip_w - 44.0);
+            let bar = Rect::from_min_size(pos2(r.min.x + 36.0, r.max.y - 10.0), vec2(chip_w - 48.0, 4.0));
+            match &v.scan {
+                ScanState::Scanning { prog, started } => {
+                    let total = prog.total.load(Ordering::Relaxed);
+                    let done = prog.done.load(Ordering::Relaxed);
+                    let frac = if total > 0 { done as f32 / total as f32 } else { ((t_now * 0.8) % 1.0) as f32 };
+                    widgets::bar(&p, bar, frac, pal.accent, pal.bar_bg);
+                    icons::spinner(&p, Rect::from_min_size(pos2(r.max.x - 22.0, r.min.y + 8.0), vec2(14.0, 14.0)), pal.accent, started.elapsed().as_secs_f64());
+                }
+                ScanState::Failed(_) => {
+                    icons::paint(&p, Rect::from_min_size(pos2(r.max.x - 24.0, r.min.y + 7.0), vec2(16.0, 16.0)), Icon::Warning, pal.danger);
+                }
+                _ => match (&v.drive, &v.tree) {
+                    (Some(d), _) => {
+                        let frac = (d.total - d.free) as f32 / d.total.max(1) as f32;
+                        let col = if frac > 0.9 {
+                            pal.danger
+                        } else if frac > 0.75 {
+                            pal.review
+                        } else {
+                            pal.accent
+                        };
+                        widgets::bar(&p, bar, frac, col, pal.bar_bg);
+                    }
+                    (None, Some(t)) => {
+                        p.text(pos2(r.min.x + 36.0, r.max.y - 3.0), Align2::LEFT_BOTTOM, fmt::size(t.used()), font(10.5), pal.text3);
+                    }
+                    _ => {}
+                },
+            }
+            let tip = match &v.scan {
+                ScanState::Failed(e) => format!("Scan failed: {e}"),
+                _ => match &v.drive {
+                    Some(d) => format!("{} {} · {} free of {} · {}", v.name, v.title, fmt::size(d.free), fmt::size(d.total), d.fs),
+                    None => v.root_path.clone(),
+                },
+            };
+            let resp = resp.on_hover_text(tip);
+            if resp.clicked() {
+                self.acts.push(Act::SetVolume(i));
+            }
+            resp.context_menu(|ui| {
+                if ui.button("Rescan").clicked() {
+                    self.acts.push(Act::Rescan(i));
+                    ui.close();
+                }
+                if self.vols[i].scan.busy() && ui.button("Cancel scan").clicked() {
+                    self.acts.push(Act::Cancel(i));
+                    ui.close();
+                }
+                if self.vols[i].kind == VolKind::Folder && ui.button("Close").clicked() {
+                    self.acts.push(Act::CloseVolume(i));
+                    ui.close();
+                }
+            });
+            x += chip_w + 6.0;
+        }
+        // WSL distros on this volume
+        let cur = self.cur;
+        struct Chip {
+            name: String,
+            container: Option<u32>,
+            busy: bool,
+            err: Option<String>,
+            running: bool,
+            scanned: bool,
+            disk: u64,
+            used: u64,
+        }
+        let chips: Vec<Chip> = self
+            .vols
+            .get(cur)
+            .map(|v| {
+                v.wsl
+                    .iter()
+                    .filter(|s| !is_internal_distro(&s.distro.name))
+                    .map(|s| {
+                        let t = v.tree.as_ref();
+                        let disk = s.container.and_then(|c| t.map(|t| t.node(c).alloc)).unwrap_or(0);
+                        let graft = s.container.and_then(|c| t.and_then(|t| t.grafts.iter().find(|g| g.container == c)));
+                        Chip {
+                            name: s.distro.name.clone(),
+                            container: s.container,
+                            busy: s.state.busy(),
+                            err: if let ScanState::Failed(e) = &s.state { Some(e.clone()) } else { None },
+                            running: s.distro.running,
+                            scanned: graft.is_some(),
+                            disk,
+                            used: graft.map(|g| g.fs_used).unwrap_or(0),
+                        }
+                    })
+                    .collect()
+            })
+            .unwrap_or_default();
+        for c in chips {
+            let size = if c.disk > 0 { fmt::size(c.disk) } else { String::new() };
+            let g = ui.fonts_mut(|f| f.layout_no_wrap(c.name.clone(), font_semi(12.5), Color32::PLACEHOLDER));
+            let sg = ui.fonts_mut(|f| f.layout_no_wrap(size.clone(), font(11.5), Color32::PLACEHOLDER));
+            let w = g.size().x + sg.size().x + 58.0;
+            if x + w > limit {
+                overflow.push((format!("{} (WSL)", c.name), Act::ScanWsl(c.name.clone())));
+                continue;
+            }
+            let r = Rect::from_min_size(pos2(x, rect.min.y + 10.0), vec2(w, h - 20.0));
+            let resp = ui.interact(r, ui.scope_id().with(("wsl", &c.name)), Sense::click());
+            p.rect(r, CornerRadius::same(8), if resp.hovered() { pal.hover } else { Color32::TRANSPARENT }, Stroke::new(1.0, pal.border_soft), StrokeKind::Inside);
+            icons::paint(&p, Rect::from_min_size(pos2(r.min.x + 8.0, r.center().y - 9.0), vec2(18.0, 18.0)), Icon::Penguin, pal.text);
+            // running dot on the penguin
+            p.circle_filled(pos2(r.min.x + 24.0, r.center().y + 7.0), 3.0, if c.running { pal.safe } else { pal.text3 });
+            p.galley(pos2(r.min.x + 32.0, r.center().y - g.size().y / 2.0), g.clone(), pal.text);
+            p.galley(pos2(r.min.x + 38.0 + g.size().x, r.center().y - sg.size().y / 2.0), sg, pal.text3);
+            if c.busy {
+                icons::spinner(&p, Rect::from_min_size(pos2(r.max.x - 14.0, r.min.y + 3.0), vec2(10.0, 10.0)), pal.accent, t_now);
+            }
+            let state = if c.running { "running" } else { "stopped" };
+            let tip = match &c.err {
+                Some(e) => format!("Looking inside {} failed: {e}", c.name),
+                None if c.scanned => format!("{} · {state} · {} disk file, {} used inside · click to open", c.name, fmt::size(c.disk), fmt::size(c.used)),
+                None if c.busy => format!("{} · scanning inside…", c.name),
+                None => format!("{} · {state} · {} disk file · not scanned inside yet", c.name, fmt::size(c.disk)),
+            };
+            let resp = resp.on_hover_text(tip);
+            let needs_start = !c.running && !c.scanned && !c.busy;
+            resp.context_menu(|ui| {
+                if c.busy {
+                    if ui.button("Cancel").clicked() {
+                        if let Some(ScanState::Scanning { prog, .. }) = self.wsl_state.get(&c.name) {
+                            prog.cancel.store(true, Ordering::Relaxed);
+                        }
+                        ui.close();
+                    }
+                } else if ui.button(if c.scanned { "Look inside again" } else { "Look inside" }).clicked() {
+                    self.acts.push(Act::ScanWsl(c.name.clone()));
+                    ui.close();
+                }
+                if ui.button("Open a shell").clicked() {
+                    self.acts.push(Act::WslShell(c.name.clone(), "~".into()));
+                    ui.close();
+                }
+            });
+            if resp.clicked() && !needs_start {
+                if let Some(cn) = c.container {
+                    self.acts.push(Act::Select(cur, cn, true));
+                    if c.scanned {
+                        self.acts.push(Act::Zoom(cur, cn, None));
+                    } else if !c.busy {
+                        self.acts.push(Act::ScanWsl(c.name.clone()));
+                    }
+                }
+            }
+            if needs_start {
+                egui::Popup::menu(&resp).show(|ui| {
+                    ui.set_min_width(260.0);
+                    ui.label(egui::RichText::new(format!("{} is not running.", c.name)).font(font_semi(12.5)));
+                    ui.label(egui::RichText::new("Looking inside starts it (a few seconds) and leaves it running.").font(font(12.0)).color(pal.text3));
+                    if ui.button(format!("Start {} and look inside", c.name)).clicked() {
+                        self.acts.push(Act::ScanWsl(c.name.clone()));
+                        ui.close();
+                    }
+                });
+            }
+            x += w + 6.0;
+        }
+        if !overflow.is_empty() {
+            let r = Rect::from_min_size(pos2(x, rect.min.y + 11.0), vec2(30.0, 30.0));
+            let resp = ui.put(r, |ui: &mut Ui| widgets::icon_button(ui, &pal, Icon::Dots, "More drives and folders", 30.0));
+            egui::Popup::menu(&resp).show(|ui| {
+                for (label, act) in overflow.drain(..) {
+                    if ui.button(label).clicked() {
+                        self.acts.push(act);
+                        ui.close();
+                    }
+                }
+            });
+            x += 34.0;
+        }
+        {
+            let r = Rect::from_min_size(pos2(x, rect.min.y + 11.0), vec2(30.0, 30.0));
+            let tip = if self.elevated { "Scan a folder…" } else { "Scan a folder… (or drop one on the window)" };
+            let resp = ui.put(r, |ui: &mut Ui| widgets::icon_button(ui, &pal, Icon::Plus, tip, 30.0));
+            if resp.clicked() {
+                self.acts.push(Act::ScanFolder);
+            }
+            x += 34.0;
+        }
+        // right side: search, refresh, panel, settings
+        let right = rect.max.x - 12.0;
+        let sx = right - 3.0 * 34.0 - 8.0;
+        let search_w = 380.0f32.min(sx - x - 20.0).max(200.0);
+        let sr = Rect::from_min_size(pos2(sx - search_w - 6.0, rect.min.y + 10.0), vec2(search_w, 32.0));
+        self.search_box(ui, sr);
+        let mut bx = sx;
+        let r1 = Rect::from_min_size(pos2(bx, rect.min.y + 11.0), vec2(30.0, 30.0));
+        let resp = ui.put(r1, |ui: &mut Ui| widgets::icon_button(ui, &pal, Icon::Refresh, "Rescan (F5)", 30.0));
+        if resp.clicked() {
+            self.acts.push(Act::Rescan(self.cur));
+        }
+        bx += 34.0;
+        let r3 = Rect::from_min_size(pos2(bx, rect.min.y + 11.0), vec2(30.0, 30.0));
+        let resp = ui.put(r3, |ui: &mut Ui| widgets::icon_button(ui, &pal, Icon::Sidebar, "Show or hide insights (Ctrl+B)", 30.0));
+        if resp.clicked() {
+            self.toggle_side();
+        }
+        bx += 34.0;
+        let r2 = Rect::from_min_size(pos2(bx, rect.min.y + 11.0), vec2(30.0, 30.0));
+        let resp = ui.put(r2, |ui: &mut Ui| widgets::icon_button(ui, &pal, Icon::Settings, "Settings · keyboard shortcuts (F1)", 30.0));
+        if resp.clicked() {
+            self.show_settings = !self.show_settings;
+        }
+    }
+
+    fn search_box(&mut self, ui: &mut Ui, r: Rect) {
+        let pal = self.pal;
+        let focused_id = egui::Id::unique("search-box");
+        let has_focus = ui.memory(|m| m.has_focus(focused_id));
+        ui.painter().rect(
+            r,
+            CornerRadius::same(8),
+            if pal.dark { Color32::from_rgb(0x17, 0x17, 0x1A) } else { Color32::WHITE },
+            Stroke::new(1.0, if has_focus { pal.accent } else { pal.border }),
+            StrokeKind::Inside,
+        );
+        icons::paint(ui.painter(), Rect::from_min_size(pos2(r.min.x + 10.0, r.center().y - 8.0), vec2(16.0, 16.0)), Icon::Search, pal.text3);
+        let inner = Rect::from_min_max(pos2(r.min.x + 34.0, r.min.y + 4.0), pos2(r.max.x - 30.0, r.max.y - 4.0));
+        let resp = ui.put(
+            inner,
+            egui::TextEdit::singleline(&mut self.search.text)
+                .id(focused_id)
+                .frame(egui::Frame::NONE)
+                .hint_text(egui::RichText::new("Search  ·  *.mp4 >1gb  type:model  older:1y").color(pal.text3))
+                .font(font(13.0))
+                .align(Align2::LEFT_CENTER)
+                .desired_width(inner.width()),
+        );
+        if self.search.focus {
+            resp.request_focus();
+            self.search.focus = false;
+        }
+        if resp.changed() {
+            self.search.active = !self.search.text.trim().is_empty();
+            self.request_search();
+        }
+        if !self.search.text.is_empty() {
+            let cr = Rect::from_min_size(pos2(r.max.x - 28.0, r.center().y - 11.0), vec2(22.0, 22.0));
+            let c = ui.interact(cr, ui.scope_id().with("clear-search"), Sense::click());
+            icons::paint(ui.painter(), cr.shrink(5.0), Icon::Close, if c.hovered() { pal.text } else { pal.text3 });
+            if c.clicked() {
+                self.search.text.clear();
+                self.search.active = false;
+                self.request_search();
+            }
+        }
+        if resp.has_focus() && ui.input(|i| i.key_pressed(egui::Key::Escape)) {
+            self.search.text.clear();
+            self.search.active = false;
+            self.request_search();
+            resp.surrender_focus();
+        }
+        // syntax help while the box is focused and empty
+        let over_help = self.search.help_rect.is_some_and(|hr| ui.input(|i| i.pointer.hover_pos().is_some_and(|p| hr.contains(p))));
+        if (resp.has_focus() || over_help) && self.search.text.is_empty() {
+            let examples: [(&str, &str); 9] = [
+                ("node_modules", "name contains"),
+                ("*.safetensors", "wildcards"),
+                (">1gb", "files larger than"),
+                ("type:model", "file type: video, model, code, log…"),
+                ("older:1y", "not modified for (d, w, mo, y)"),
+                ("ext:iso,img", "extensions"),
+                ("path:cache", "a folder on the way contains"),
+                ("linux: dir:", "inside WSL / folders only"),
+                ("-tmp", "exclude"),
+            ];
+            let shown = egui::Area::new(egui::Id::unique("search-help")).order(egui::Order::Foreground).fixed_pos(pos2(r.min.x, r.max.y + 4.0)).show(ui.ctx(), |ui| {
+                egui::Frame::new().fill(pal.raised).stroke(Stroke::new(1.0, pal.border)).corner_radius(CornerRadius::same(8)).inner_margin(Margin::same(10)).show(ui, |ui| {
+                    ui.set_width(r.width() - 20.0);
+                    ui.label(egui::RichText::new("Combine terms; all must match").font(font(11.5)).color(pal.text3));
+                    ui.add_space(4.0);
+                    for (ex, what) in examples {
+                        let (row, resp) = ui.allocate_exact_size(vec2(ui.available_width(), 22.0), Sense::click());
+                        if resp.hovered() {
+                            ui.painter().rect_filled(row, CornerRadius::same(4), pal.hover);
+                        }
+                        ui.painter().text(pos2(row.min.x + 6.0, row.center().y), Align2::LEFT_CENTER, ex, crate::theme::font_mono(12.0), pal.accent);
+                        widgets::text_trunc(ui, pos2(row.min.x + 130.0, row.center().y), Align2::LEFT_CENTER, what, font(12.0), pal.text3, row.width() - 136.0);
+                        if resp.clicked() {
+                            self.search.text = format!("{ex} ");
+                            self.search.active = true;
+                            self.search.focus = true;
+                            self.request_search();
+                        }
+                    }
+                });
+            });
+            self.search.help_rect = Some(shown.response.rect);
+        } else {
+            self.search.help_rect = None;
+        }
+    }
+
+    fn status_bar(&mut self, ui: &mut Ui) {
+        let pal = self.pal;
+        let (rect, _) = ui.allocate_exact_size(vec2(ui.available_width(), 26.0), Sense::hover());
+        let p = ui.painter().clone();
+        p.rect_filled(rect, CornerRadius::ZERO, pal.panel);
+        p.hline(rect.x_range(), rect.min.y + 0.5, Stroke::new(1.0, pal.border_soft));
+        let mut text = String::new();
+        if let Some(v) = self.vol() {
+            match (&v.scan, &v.tree) {
+                (ScanState::Scanning { prog, started }, _) => {
+                    let total = prog.total.load(Ordering::Relaxed);
+                    let done = prog.done.load(Ordering::Relaxed);
+                    if total > 0 {
+                        let rate = done as f64 / started.elapsed().as_secs_f64().max(0.001);
+                        text = format!("Reading master file table {}  ·  {} of {}  ·  {}/s", v.name, fmt::size(done), fmt::size(total), fmt::size(rate as u64));
+                    } else {
+                        text = format!(
+                            "Scanning {}  ·  {} files  ·  {} folders  ·  {}",
+                            v.name,
+                            fmt::count(prog.files.load(Ordering::Relaxed)),
+                            fmt::count(prog.dirs.load(Ordering::Relaxed)),
+                            fmt::size(prog.bytes.load(Ordering::Relaxed))
+                        );
+                    }
+                }
+                (_, Some(t)) if v.view.multi.len() > 1 => {
+                    let picked: Vec<u32> = v.view.multi.iter().copied().filter(|&n| !t.ancestors(n).any(|a| v.view.multi.contains(&a))).collect();
+                    let bytes: u64 = picked.iter().map(|&n| t.node(n).alloc).sum();
+                    text = format!("{} selected  ·  {}  ·  Del to delete, Esc to clear", v.view.multi.len(), fmt::size(bytes));
+                }
+                (_, Some(t)) => {
+                    let r = t.node(t.root);
+                    let method = match t.info.method {
+                        strata_core::tree::ScanMethod::Mft => {
+                            format!("raw MFT, {} read", fmt::size(t.info.bytes_read))
+                        }
+                        strata_core::tree::ScanMethod::Walk => "directory walk".to_string(),
+                        _ => "snapshot".to_string(),
+                    };
+                    text = format!("{}  ·  scanned in {}  ·  {}", fmt::count_of(r.files as u64, "file", "files"), fmt::duration_ms(t.info.scan_ms), method);
+                    if let Some(a) = &v.analysis {
+                        text.push_str(&format!("  ·  insights in {} ms", a.ms));
+                    }
+                    if self.tm.render_ms > 0 {
+                        text.push_str(&format!("  ·  treemap {} ms", self.tm.render_ms));
+                    }
+                }
+                (ScanState::Failed(e), _) => text = format!("Scan failed: {e}"),
+                _ => text = "Not scanned yet".into(),
+            }
+        }
+        // inside WSL, scanned alongside the Windows volumes
+        for (name, st) in &self.wsl_state {
+            if let ScanState::Scanning { prog, started } = st {
+                text.push_str(&format!("  ·  WSL {name}: {} files, {:.0} s", fmt::count(prog.files.load(Ordering::Relaxed)), started.elapsed().as_secs_f64()));
+            }
+        }
+        // right: elevation state
+        let mft = self.vol().and_then(|v| v.tree.as_ref()).map(|t| t.info.method == strata_core::tree::ScanMethod::Mft).unwrap_or(false);
+        let label = if self.demo {
+            "Demo data"
+        } else if self.elevated && mft {
+            "Administrator · raw MFT scan"
+        } else if self.elevated {
+            "Administrator"
+        } else {
+            "Standard user · click to restart as admin for ~10× faster scans"
+        };
+        let g = ui.fonts_mut(|f| f.layout_no_wrap(label.to_string(), font(12.0), Color32::PLACEHOLDER));
+        let w = g.size().x + 26.0;
+        let r = Rect::from_min_size(pos2(rect.max.x - w - 12.0, rect.min.y + 3.0), vec2(w, 20.0));
+        let resp = ui.interact(r, ui.scope_id().with("elev"), if self.elevated || self.demo { Sense::hover() } else { Sense::click() });
+        let col = if self.elevated {
+            pal.safe
+        } else if self.demo {
+            pal.text3
+        } else {
+            pal.review
+        };
+        icons::paint(&p, Rect::from_min_size(pos2(r.min.x, r.center().y - 7.0), vec2(14.0, 14.0)), Icon::Shield, col);
+        p.galley(pos2(r.min.x + 20.0, r.center().y - g.size().y / 2.0), g, if resp.hovered() { pal.text } else { pal.text3 });
+        if resp.clicked() {
+            self.acts.push(Act::RestartAdmin);
+        }
+        // insights hidden on a narrow window: say what is waiting there
+        let mut left_end = r.min.x - 16.0;
+        if !self.side_visible(ui.ctx()) {
+            let ready = self.ready_bytes(self.cur);
+            if ready > 0 {
+                let label = format!("{} ready to clean · show insights", fmt::size(ready));
+                let g = ui.fonts_mut(|f| f.layout_no_wrap(label, font_semi(12.0), Color32::PLACEHOLDER));
+                let pr = Rect::from_min_size(pos2(r.min.x - g.size().x - 34.0, rect.min.y + 3.0), vec2(g.size().x + 18.0, 20.0));
+                let resp = ui.interact(pr, ui.scope_id().with("show-insights"), Sense::click());
+                p.rect_filled(pr, CornerRadius::same(10), if resp.hovered() { with_alpha(pal.accent, 0.28) } else { with_alpha(pal.accent, 0.16) });
+                p.galley(pos2(pr.min.x + 9.0, pr.center().y - g.size().y / 2.0), g, pal.accent);
+                if resp.on_hover_text("Ctrl+B").clicked() {
+                    self.toggle_side();
+                }
+                left_end = pr.min.x - 12.0;
+            }
+        }
+        widgets::text_trunc(ui, pos2(rect.min.x + 14.0, rect.center().y), Align2::LEFT_CENTER, &text, font(12.0), pal.text3, (left_end - rect.min.x - 14.0).max(40.0));
+    }
+
+    fn toasts_ui(&mut self, ctx: &egui::Context) {
+        let now = ctx.input(|i| i.time);
+        self.toasts.retain(|t| t.until > now);
+        if self.toasts.is_empty() {
+            return;
+        }
+        let pal = self.pal;
+        let screen = ctx.content_rect();
+        let p = ctx.layer_painter(egui::LayerId::new(egui::Order::Foreground, egui::Id::unique("toasts")));
+        let mut y = screen.max.y - 44.0;
+        for t in self.toasts.iter().rev().take(3) {
+            let g = p.layout_no_wrap(t.text.clone(), font(13.0), Color32::PLACEHOLDER);
+            let w = g.size().x + 48.0;
+            let alpha = ((t.until - now) / 0.4).clamp(0.0, 1.0) as f32;
+            let r = Rect::from_min_size(pos2(screen.center().x - w / 2.0, y - 38.0), vec2(w, 38.0));
+            p.rect(r, CornerRadius::same(10), with_alpha(pal.raised, alpha), Stroke::new(1.0, with_alpha(pal.border, alpha)), StrokeKind::Inside);
+            icons::paint(
+                &p,
+                Rect::from_min_size(pos2(r.min.x + 12.0, r.center().y - 8.0), vec2(16.0, 16.0)),
+                if t.good { Icon::Check } else { Icon::Warning },
+                with_alpha(if t.good { pal.safe } else { pal.review }, alpha),
+            );
+            p.galley(pos2(r.min.x + 36.0, r.center().y - g.size().y / 2.0), g, with_alpha(pal.text, alpha));
+            y -= 46.0;
+        }
+        ctx.request_repaint_after(std::time::Duration::from_millis(100));
+    }
+
+    fn shortcuts(&mut self, ctx: &egui::Context) {
+        let typing = ctx.memory(|m| m.focused().is_some());
+        let (ctrl_b, f1) = ctx.input(|i| (i.modifiers.command && i.key_pressed(egui::Key::B), i.key_pressed(egui::Key::F1)));
+        if ctrl_b {
+            self.toggle_side();
+        }
+        if f1 {
+            self.show_keys = !self.show_keys;
+        }
+        let (f5, ctrl_f, back, fwd, bksp, esc) = ctx.input(|i| {
+            (
+                i.key_pressed(egui::Key::F5),
+                i.modifiers.command && i.key_pressed(egui::Key::F),
+                i.pointer.button_pressed(egui::PointerButton::Extra1) || (i.modifiers.alt && i.key_pressed(egui::Key::ArrowLeft)),
+                i.pointer.button_pressed(egui::PointerButton::Extra2) || (i.modifiers.alt && i.key_pressed(egui::Key::ArrowRight)),
+                i.key_pressed(egui::Key::Backspace),
+                i.key_pressed(egui::Key::Escape),
+            )
+        });
+        if f5 {
+            self.acts.push(Act::Rescan(self.cur));
+        }
+        if ctrl_f {
+            self.search.focus = true;
+        }
+        if back {
+            self.acts.push(Act::Back);
+        }
+        if fwd {
+            self.acts.push(Act::Forward);
+        }
+        if !typing && bksp {
+            self.acts.push(Act::ZoomOut);
+        }
+        if !typing && esc && self.plan.is_none() {
+            if self.search.active {
+                self.search.text.clear();
+                self.search.active = false;
+                self.request_search();
+            } else if self.tm.kind_filter.is_some() {
+                self.tm.kind_filter = None;
+            } else if let Some(v) = self.vols.get_mut(self.cur) {
+                v.view.multi.clear();
+            }
+        }
+        if !typing {
+            self.tree_keys(ctx);
+        }
+    }
+
+    fn check_theme(&mut self, ctx: &egui::Context) {
+        let now = ctx.input(|i| i.time);
+        if now - self.last_theme_check < 2.0 {
+            return;
+        }
+        self.last_theme_check = now;
+        let want = match self.settings.theme {
+            ThemeChoice::Dark => true,
+            ThemeChoice::Light => false,
+            ThemeChoice::System => platform::prefers_dark().unwrap_or(self.dark),
+        };
+        if want != self.dark {
+            self.set_dark(want);
+        }
+    }
+
+    pub(crate) fn set_dark(&mut self, dark: bool) {
+        self.dark = dark;
+        self.pal = Pal::new(dark, theme::system_accent());
+        theme::apply_style(&self.ctx, &self.pal);
+        self.ctx.set_theme(if dark { egui::Theme::Dark } else { egui::Theme::Light });
+        if let Some(h) = self.hwnd {
+            platform::set_dark_titlebar(h, dark);
+        }
+    }
+}
+
+/// Moves the view onto a new tree: a node keeps its id when `same_ids` (the
+/// new tree is the old one changed in place) and the id still names it,
+/// otherwise it is found by path (the location falls back to the nearest
+/// folder that still exists). A rescan numbers everything anew, so there ids
+/// are never trusted.
+fn carry_view(old: &Tree, new: &Tree, v: &mut View, same_ids: bool) {
+    let same = |id: u32| {
+        same_ids && (id as usize) < old.nodes.len() && (id as usize) < new.nodes.len() && old.node(id).parent == new.node(id).parent && old.name_bytes(id) == new.name_bytes(id)
+    };
+    let map = |id: u32| -> Option<u32> {
+        if same(id) {
+            return (new.node(id).flags & flags::DELETED == 0).then_some(id);
+        }
+        if (id as usize) < old.nodes.len() {
+            new.resolve(&old.path(id))
+        } else {
+            None
+        }
+    };
+    let near = |id: u32| -> u32 { map(id).unwrap_or_else(|| if (id as usize) < old.nodes.len() { new.resolve_nearest(&old.path(id)) } else { new.root }) };
+    v.location = if v.location == old.root { new.root } else { near(v.location) };
+    // a selection that is gone stays empty: Del must never move on to its parent
+    v.selected = v.selected.and_then(map);
+    v.anchor = v.anchor.and_then(map);
+    v.multi = v.multi.iter().take(5000).filter_map(|&n| map(n)).collect();
+    let exp: Vec<u32> = v.expanded.iter().take(5000).filter_map(|&n| map(n)).collect();
+    v.expanded.clear();
+    v.expanded.insert(new.root);
+    v.expanded.extend(exp);
+    v.back = v.back.iter().filter_map(|&n| map(n)).collect();
+    v.fwd = v.fwd.iter().filter_map(|&n| map(n)).collect();
+    v.scroll_to = None;
+}
+
+/// Removes deleted nodes and moves their bytes to where they went: free
+/// space, the Recycle Bin, or the unused space of a WSL disk.
+fn apply_clean(t: &mut Tree, removed: &[(u32, Dest)], sid: Option<&str>, free: Option<u64>) {
+    for &(n, dest) in removed {
+        if (n as usize) >= t.nodes.len() || t.node(n).flags & flags::DELETED != 0 {
+            continue;
+        }
+        let to = match dest {
+            Dest::Freed => t.children(t.root).iter().copied().find(|&c| t.node(c).flags & flags::FREE != 0),
+            // into your own bin folder; with the account unknown the bytes just leave the tree
+            Dest::Recycled => match (t.find_child_ci(t.root, "$Recycle.Bin"), sid) {
+                (Some(b), Some(s)) => {
+                    let f = t.find_child_ci(b, s).unwrap_or_else(|| t.add_pseudo_child(b, s, flags::DIR, 0));
+                    Some(recycled_node(t, f))
+                }
+                _ => None,
+            },
+            Dest::InsideWsl => t.graft_of(n).map(|g| g.container).and_then(|c| t.children(c).iter().copied().find(|&k| t.node(k).flags & flags::SLACK != 0)),
+            Dest::Gone => None,
+        };
+        let bytes = t.remove_subtree(n);
+        if let Some(x) = to {
+            if t.node(x).flags & flags::DELETED == 0 {
+                t.credit(x, bytes);
+            }
+        }
+    }
+    if let Some(f) = free {
+        t.info.free_bytes = f;
+        if let Some(fr) = t.children(t.root).iter().copied().find(|&c| t.node(c).flags & flags::FREE != 0) {
+            t.nodes[fr as usize].alloc = f;
+            t.sort_children_of(t.root);
+        }
+    }
+}
+
+/// What Strata moved to the Recycle Bin, as one entry in the bin folder, so
+/// emptying the bin later takes it away again.
+fn recycled_node(t: &mut Tree, folder: u32) -> u32 {
+    const NAME: &str = "Moved here by Strata";
+    let existing = t.children(folder).iter().copied().find(|&c| t.node(c).flags & (flags::VIRTUAL | flags::DELETED) == flags::VIRTUAL && t.name(c) == NAME);
+    existing.unwrap_or_else(|| t.add_pseudo_child(folder, NAME, 0, 0))
+}
+
+/// A folder as Strata keeps it: no trailing separator, except for a drive root ("C:\\").
+fn normalize_folder(p: &str) -> String {
+    let t = p.trim_end_matches(['\\', '/']);
+    if t.len() == 2 && t.ends_with(':') {
+        format!("{t}\\")
+    } else {
+        t.to_string()
+    }
+}
+
+pub fn is_internal_distro(name: &str) -> bool {
+    let n = name.to_ascii_lowercase();
+    n.starts_with("docker-desktop") || n.starts_with("rancher-desktop")
+}
+
+fn xxh(s: &str) -> u64 {
+    xxhash_rust_lite(s.as_bytes())
+}
+
+fn xxhash_rust_lite(b: &[u8]) -> u64 {
+    // FNV-1a, enough for a stable folder key
+    let mut h: u64 = 0xcbf29ce484222325;
+    for &x in b {
+        h ^= x as u64;
+        h = h.wrapping_mul(0x100000001b3);
+    }
+    h
+}
+
+impl eframe::App for StrataApp {
+    fn ui(&mut self, ui: &mut Ui, _frame: &mut eframe::Frame) {
+        let ctx = ui.ctx().clone();
+        self.hover_node = None;
+        self.track_window(&ctx);
+        self.process_msgs();
+        self.check_theme(&ctx);
+        if self.search.dirty && ctx.input(|i| i.time) - self.search.last_change > 0.12 {
+            self.search.dirty = false;
+            self.run_search();
+        } else if self.search.dirty {
+            ctx.request_repaint_after(std::time::Duration::from_millis(60));
+        }
+        self.shortcuts(&ctx);
+        let dropped: Vec<String> = ctx.input(|i| i.raw.dropped_files.iter().map(|f| f.path()).filter(|p| p.is_dir()).map(|p| p.to_string_lossy().into_owned()).collect());
+        for p in dropped {
+            self.acts.push(Act::ScanPath(p));
+        }
+
+        let pal = self.pal;
+        egui::Panel::top("top").frame(Frame::NONE).show(ui, |ui| self.top_bar(ui));
+        egui::Panel::bottom("status").frame(Frame::NONE).show(ui, |ui| self.status_bar(ui));
+        if self.side_visible(&ctx) {
+            let max_w = (ctx.content_rect().width() * 0.5).max(320.0);
+            let side = egui::Panel::right("side")
+                .resizable(true)
+                .default_size(self.settings.sidebar_w.min(max_w))
+                .size_range(300.0..=max_w.min(720.0))
+                .frame(Frame::new().fill(pal.panel).inner_margin(Margin::ZERO))
+                .show(ui, |ui| self.sidebar(ui));
+            let sw = side.response.rect.width();
+            if (sw - self.settings.sidebar_w).abs() > 1.0 {
+                self.settings.sidebar_w = sw;
+            }
+        }
+        egui::CentralPanel::no_frame().show(ui, |ui| {
+            ui.painter().rect_filled(ui.max_rect(), CornerRadius::ZERO, pal.bg);
+            self.center(ui);
+        });
+        self.modals(&ctx);
+        self.toasts_ui(&ctx);
+        // folder dragged over the window
+        if ctx.input(|i| !i.raw.hovered_files.is_empty()) {
+            let r = ctx.content_rect();
+            let p = ctx.layer_painter(egui::LayerId::new(egui::Order::Foreground, egui::Id::unique("drop")));
+            p.rect_filled(r, CornerRadius::ZERO, with_alpha(pal.bg, 0.82));
+            p.rect_stroke(r.shrink(12.0), CornerRadius::same(14), Stroke::new(2.0, pal.accent), StrokeKind::Inside);
+            p.text(r.center(), Align2::CENTER_CENTER, "Drop a folder to scan it", font_semi(20.0), pal.text);
+        }
+        self.apply_acts();
+        let busy = self.vols.iter().any(|v| v.scan.busy() || v.analyzing || v.mutating || v.wsl.iter().any(|s| s.state.busy()))
+            || self.wsl_state.values().any(|s| s.busy())
+            || self.tm.pending.is_some()
+            || self.search.running;
+        if busy {
+            ctx.request_repaint_after(std::time::Duration::from_millis(50));
+        }
+        if self.tm.anim.is_some() {
+            ctx.request_repaint();
+        }
+    }
+
+    fn on_exit(&mut self, _gl: Option<&eframe::glow::Context>) {
+        self.settings.save();
+    }
+}
