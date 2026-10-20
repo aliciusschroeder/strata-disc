@@ -1050,6 +1050,11 @@ impl<'a> Ctx<'a> {
                 continue;
             }
             items.sort_by(|a, b| b.bytes.cmp(&a.bytes).then(b.size.cmp(&a.size)));
+            // the whole group against the threshold, so both WSL settings offer the same items
+            let size: u64 = items.iter().map(|i| i.size).sum();
+            if size < min && g.safety != Safety::Info {
+                continue;
+            }
             let mut ins = Insight {
                 id: g.id.to_string(),
                 title: g.title.to_string(),
@@ -1080,10 +1085,6 @@ impl<'a> Ctx<'a> {
                 }
             }
             for mut p in self.split(ins) {
-                let size: u64 = p.items.iter().map(|i| i.size).sum();
-                if size < min && g.safety != Safety::Info {
-                    continue;
-                }
                 p.bytes = p.items.iter().map(|i| i.bytes).sum();
                 p.summary = group_summary(g, &p.items, self.env.now);
                 out.push(p);
@@ -3055,8 +3056,8 @@ mod tests {
 
     #[test]
     fn wsl_cards_separate_or_merged_on_the_demo() {
+        // the demo's own 64 MB threshold
         let (t, mut e) = crate::demo::build(42);
-        e.min_bytes = 1;
         let sep = analyze(&t, &e);
         e.wsl_cards = WslCards::Merged;
         let merged = analyze(&t, &e);
@@ -3111,10 +3112,38 @@ mod tests {
         // the same space either way
         assert_eq!(total(&sep), total(&merged));
         // ids hold no node numbers: a tree built again gives the same cards
-        let (t2, mut e2) = crate::demo::build(42);
-        e2.min_bytes = 1;
+        let (t2, e2) = crate::demo::build(42);
         let again: Vec<String> = analyze(&t2, &e2).insights.into_iter().map(|i| i.id).collect();
         assert_eq!(again, sep.insights.iter().map(|i| i.id.clone()).collect::<Vec<_>>());
+    }
+
+    #[test]
+    fn the_size_threshold_applies_to_the_whole_group() {
+        let (mut b, r) = win_tree();
+        let npm = mkdirs(&mut b, r, "Users/me/AppData/Local/npm-cache");
+        file(&mut b, npm, "blob", 100 * MB);
+        let w = dir(&mut b, r, "wsl");
+        file(&mut b, w, "ext4.vhdx", 4096 * MB);
+        let mut t = b.finalize(TreeInfo { root_path: "C:\\".into(), ..Default::default() });
+        let vhdx = t.resolve("wsl\\ext4.vhdx").unwrap();
+        graft(&mut t, vhdx, "Ubuntu", |lb, lr| {
+            let c = mkdirs(lb, lr, "home/me/.npm/_cacache");
+            lb.push(c, "blob", 0, 10 * MB, 10 * MB, 20_000_000);
+        });
+        let mut e = Env { min_bytes: 64 * MB, ..env() };
+        let sep = analyze(&t, &e);
+        e.wsl_cards = WslCards::Merged;
+        let merged = analyze(&t, &e);
+        // the 10 MB half has a card of its own rather than vanishing
+        assert!(sep.insights.iter().any(|i| i.id == "js-caches@wsl:Ubuntu" && i.bytes == 10 * MB));
+        assert_eq!(merged.insights.iter().find(|i| i.id == "js-caches").map(|i| i.items.len()), Some(2));
+        assert_eq!(total(&sep), total(&merged));
+        // a group below the threshold as a whole is left out either way
+        e.min_bytes = 200 * MB;
+        for m in [WslCards::Separate, WslCards::Merged] {
+            e.wsl_cards = m;
+            assert!(!analyze(&t, &e).insights.iter().any(|i| i.id.starts_with("js-caches")));
+        }
     }
 
     #[test]
