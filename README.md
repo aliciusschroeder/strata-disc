@@ -13,7 +13,7 @@ One portable `strata.exe`, no installer. The Linux helper that scans WSL distros
 - Insights: ranked, explained, hard-link-aware suggestions in 13 categories: dev artifacts, package caches, AI models, app caches, system, WSL, downloads, duplicates, cold data, growth, large files, virtual machines, games. Each suggestion states what the location is and how to clean it.
 - Duplicates: size groups, then a hash of three 64 KiB samples, then a full BLAKE3 hash within a read budget. Matching works across the WSL boundary, so model weights downloaded both on Windows and inside Linux are found.
 - History: scan snapshots are kept under `%LOCALAPPDATA%\Strata\history` (40 by default) and compared to show what grew.
-- Cleanup: a confirmed plan moves items to the Recycle Bin or deletes them permanently, deletes inside WSL through the helper, runs the cleaning commands some locations require (one terminal per shell), and optionally compacts the affected WSL disks with `diskpart` afterwards.
+- Cleanup: a confirmed plan moves items to the Recycle Bin or deletes them permanently, deletes inside WSL through the helper, runs the cleaning commands some locations require (one terminal per shell), and optionally compacts the affected WSL disks with `diskpart` afterwards. The dialog ticks entries all at once or per insight, shows progress while it runs and can be stopped part-way; every run is kept in a cleanup history (`%LOCALAPPDATA%\Strata\cleanups.jsonl`, the last 300) with what went where and how long it took, and can be exported as a diagnostics file.
 
 ## Search
 

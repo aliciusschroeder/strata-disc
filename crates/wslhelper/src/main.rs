@@ -8,7 +8,7 @@
 //!   rm            read NUL-separated absolute paths, delete them, answer JSON lines
 
 use std::ffi::CString;
-use std::io::{self, BufRead, Read, Write};
+use std::io::{self, BufRead, Write};
 use std::path::Path;
 use std::sync::atomic::Ordering;
 use std::time::Instant;
@@ -210,16 +210,29 @@ const PROTECTED: &[&str] = &[
 ];
 
 fn rm() -> i32 {
-    let mut input = Vec::new();
-    let _ = io::stdin().read_to_end(&mut input);
     let root_dev = std::fs::symlink_metadata("/").map(|m| std::os::unix::fs::MetadataExt::dev(&m)).unwrap_or(0);
-    let stdout = io::stdout();
-    let mut out = stdout.lock();
-    for raw in input.split(|&b| b == 0) {
+    rm_from(&mut io::stdin().lock(), &mut io::stdout().lock(), root_dev);
+    0
+}
+
+/// Deletes the paths as they come in (the app hands over a few at a time and
+/// stops handing them over when the user cancels), one answer line each.
+fn rm_from(input: &mut impl BufRead, out: &mut impl Write, root_dev: u64) {
+    let mut raw = Vec::new();
+    loop {
+        // every answer is out before waiting for the next path
+        let _ = out.flush();
+        raw.clear();
+        if input.read_until(0, &mut raw).unwrap_or(0) == 0 {
+            break;
+        }
+        if raw.last() == Some(&0) {
+            raw.pop();
+        }
         if raw.is_empty() {
             continue;
         }
-        let entry = String::from_utf8_lossy(raw).into_owned();
+        let entry = String::from_utf8_lossy(&raw).into_owned();
         let Some((unchanged_since, path)) = parse_entry(&entry) else {
             let _ = writeln!(out, "{}", serde_json::json!({"path": entry, "error": "refused: malformed request"}));
             continue;
@@ -266,7 +279,6 @@ fn rm() -> i32 {
         };
         let _ = out.flush();
     }
-    0
 }
 
 /// "/path", or "@<unix secs>@/path" to delete only if nothing in it changed
@@ -348,6 +360,28 @@ mod tests {
         assert_eq!(parse_entry("@1700000000@/tmp/a@b"), Some((Some(1_700_000_000), "/tmp/a@b".into())));
         assert_eq!(parse_entry("@12x@/tmp/a"), None);
         assert_eq!(parse_entry("@/tmp/a"), None);
+    }
+
+    #[test]
+    fn rm_answers_each_path_as_it_comes() {
+        let base = std::env::temp_dir().join(format!("strata-helper-rm-{}", std::process::id()));
+        std::fs::create_dir_all(base.join("dir/sub")).unwrap();
+        std::fs::write(base.join("dir/sub/a.bin"), vec![1u8; 8192]).unwrap();
+        std::fs::write(base.join("b.bin"), vec![2u8; 4096]).unwrap();
+        let dev = std::fs::symlink_metadata(&base).unwrap().dev();
+        let p = |n: &str| base.join(n).to_string_lossy().into_owned();
+        // the last path comes without a trailing NUL (input closed after it)
+        let input = format!("{}\0relative\0\0{}", p("dir"), p("b.bin"));
+        let mut out = Vec::new();
+        rm_from(&mut io::Cursor::new(input.into_bytes()), &mut out, dev);
+        let lines: Vec<serde_json::Value> = String::from_utf8(out).unwrap().lines().map(|l| serde_json::from_str(l).unwrap()).collect();
+        assert_eq!(lines.len(), 3);
+        assert_eq!(lines[0]["path"], p("dir"));
+        assert!(lines[0]["freed"].as_u64().unwrap() >= 8192);
+        assert!(lines[1]["error"].as_str().unwrap().starts_with("refused"));
+        assert_eq!(lines[2]["path"], p("b.bin"));
+        assert!(!base.join("dir").exists() && !base.join("b.bin").exists());
+        let _ = std::fs::remove_dir_all(&base);
     }
 
     #[test]

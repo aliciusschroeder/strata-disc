@@ -144,6 +144,8 @@ pub struct StrataApp {
     pub(crate) side_hold: Option<ScopeHold>,
     /// Insight items in the sidebar scope, for the latest key asked for.
     pub(crate) scope_cache: Option<Arc<ScopeCache>>,
+    /// Cleanup history and its dialog.
+    pub(crate) cleanlog: crate::cleanlog::History,
 }
 
 /// Limits of "Expand all within", so a click on a drive root stays quick.
@@ -240,6 +242,7 @@ impl StrataApp {
             last_theme_check: 0.0,
             side_hold: None,
             scope_cache: None,
+            cleanlog: crate::cleanlog::History::new(opts.demo),
         };
         if let Some(h) = app.hwnd {
             platform::set_dark_titlebar(h, dark);
@@ -1628,6 +1631,7 @@ impl StrataApp {
     pub(crate) fn execute_plan(&mut self) {
         let disks: Vec<String> = self.protected_disks().into_iter().map(|d| d.0).collect();
         let user_sid = self.sid_for(self.cur);
+        let log = self.plan.as_ref().map(|p| self.run_log(p)).unwrap_or_default();
         let Some(plan) = self.plan.as_mut() else {
             return;
         };
@@ -1635,6 +1639,8 @@ impl StrataApp {
             return;
         }
         plan.running = true;
+        let progress = Arc::new(crate::cleanup::CleanProgress::default());
+        plan.progress = Some(progress.clone());
         let job = crate::cleanup::Job {
             entries: plan.entries.clone(),
             permanent: plan.permanent,
@@ -1645,21 +1651,24 @@ impl StrataApp {
             user_sid,
             now: if self.demo { strata_core::demo::NOW } else { now_min() },
             demo: self.demo,
+            progress,
+            log,
         };
         let tx = self.tx.clone();
         let ctx = self.ctx.clone();
         std::thread::spawn(move || {
             // whatever happens, the dialog gets an answer and unlocks
-            let rep = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| crate::cleanup::execute(&job))).unwrap_or_else(|_| CleanReport {
-                errors: vec![("cleanup".into(), "stopped by an internal error; rescan (F5) to see what was removed".into())],
-                ..Default::default()
+            let rep = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| crate::cleanup::execute(&job))).unwrap_or_else(|_| {
+                let why = "stopped by an internal error; rescan (F5) to see what was removed";
+                CleanReport { errors: vec![("cleanup".into(), why.into())], run: crate::cleanlog::failed(&job, why), ..Default::default() }
             });
             let _ = tx.send(Msg::Cleaned(rep));
             ctx.request_repaint();
         });
     }
 
-    fn finish_clean(&mut self, rep: CleanReport) {
+    fn finish_clean(&mut self, mut rep: CleanReport) {
+        self.cleanlog.add(std::mem::take(&mut rep.run));
         let mut per_vol: FxHashMap<usize, Vec<(u32, String, Dest)>> = FxHashMap::default();
         for r in &rep.removed {
             per_vol.entry(r.vol).or_default().push((r.node, r.path.clone(), r.dest));
@@ -1685,6 +1694,9 @@ impl StrataApp {
             p.done = Some(rep.clone());
         }
         let mut parts = Vec::new();
+        if rep.cancelled {
+            parts.push("Stopped".to_string());
+        }
         if rep.freed > 0 {
             parts.push(format!("Freed {}", fmt::size(rep.freed)));
         }
@@ -1702,7 +1714,7 @@ impl StrataApp {
             parts.push(format!("{} command{} started", rep.commands, if rep.commands == 1 { "" } else { "s" }));
         }
         if !parts.is_empty() {
-            self.toast(parts.join(" · "), rep.errors.is_empty());
+            self.toast(parts.join(" · "), rep.errors.is_empty() && !rep.cancelled);
         }
     }
 

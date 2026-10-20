@@ -2,7 +2,7 @@
 //! Windows is the real target; the Linux build exists for development.
 
 use std::path::PathBuf;
-use std::sync::atomic::Ordering;
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::time::Instant;
 use strata_core::codec::HelperInfo;
 use strata_core::insights::{Cmd, DockerDf, WslDistro};
@@ -630,11 +630,16 @@ pub fn wsl_scan(distro: &str, prog: &Progress) -> Result<(TreeBuilder, HelperInf
 
 /// Deletes paths inside a distro through the helper; a path given with a
 /// time (Unix seconds) is kept if anything in it changed after that time.
-/// Returns (path, freed or error).
-pub fn wsl_rm(distro: &str, paths: &[(String, Option<i64>)]) -> Vec<(String, Result<u64, String>)> {
+/// `answered` hears of each path as it is done. Once `stop` is set no more
+/// paths are handed over (the few in flight still finish), and the paths
+/// never handed over are left out of the answer. Returns (path, freed or error).
+pub fn wsl_rm(distro: &str, paths: &[(String, Option<i64>)], stop: &AtomicBool, answered: &mut dyn FnMut(&str)) -> Vec<(String, Result<u64, String>)> {
     #[cfg(windows)]
     {
         use std::io::Write;
+        use std::sync::mpsc::RecvTimeoutError;
+        /// Paths handed to the helper ahead of its answers.
+        const IN_FLIGHT: usize = 8;
         let script = "f=$(mktemp /tmp/.strata.XXXXXX 2>/dev/null || echo /tmp/.strata.$$); head -c HELPERLEN > \"$f\" && chmod 700 \"$f\" && exec \"$f\" rm --self-delete"
             .replace("HELPERLEN", &HELPER.len().to_string());
         let child = win::command("wsl.exe")
@@ -650,8 +655,8 @@ pub fn wsl_rm(distro: &str, paths: &[(String, Option<i64>)]) -> Vec<(String, Res
         // a distro that stops answering for ten minutes (not even reading its
         // input) is stopped, so the dialog never waits forever
         let t0 = Instant::now();
-        let last = std::sync::Arc::new(std::sync::atomic::AtomicU64::new(0));
-        let done = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let last = std::sync::Arc::new(AtomicU64::new(0));
+        let done = std::sync::Arc::new(AtomicBool::new(false));
         let (l2, d2, pid) = (last.clone(), done.clone(), child.id());
         let dog = std::thread::spawn(move || {
             while !d2.load(Ordering::Relaxed) {
@@ -662,33 +667,56 @@ pub fn wsl_rm(distro: &str, paths: &[(String, Option<i64>)]) -> Vec<(String, Res
                 }
             }
         });
-        // the helper and the paths go in from another thread: a blocked write
-        // must not keep the answers from being read
-        let feeder = child.stdin.take().map(|mut si| {
-            let list: Vec<String> = paths.iter().map(|(p, t)| t.map(|t| format!("@{t}@{p}")).unwrap_or_else(|| p.clone())).collect();
-            std::thread::spawn(move || {
-                let _ = si.write_all(HELPER);
-                for p in list {
-                    let _ = si.write_all(p.as_bytes());
-                    let _ = si.write_all(&[0]);
-                }
-            })
-        });
+        let sent = std::sync::atomic::AtomicUsize::new(0);
         let mut out = String::new();
-        if let Some(so) = child.stdout.take() {
-            use std::io::BufRead;
-            for line in std::io::BufReader::new(so).lines().map_while(Result::ok) {
-                last.store(t0.elapsed().as_secs(), Ordering::Relaxed);
-                out.push_str(&line);
-                out.push('\n');
+        std::thread::scope(|sc| {
+            let (ack, acks) = std::sync::mpsc::channel::<()>();
+            // the helper and the paths go in from another thread: a blocked write
+            // must not keep the answers from being read
+            if let Some(mut si) = child.stdin.take() {
+                let sent = &sent;
+                sc.spawn(move || {
+                    if si.write_all(HELPER).is_err() {
+                        return;
+                    }
+                    let mut acked = 0usize;
+                    for (i, (p, t)) in paths.iter().enumerate() {
+                        while i - acked >= IN_FLIGHT {
+                            match acks.recv_timeout(std::time::Duration::from_millis(200)) {
+                                Ok(()) => acked += 1,
+                                Err(RecvTimeoutError::Timeout) if !stop.load(Ordering::Relaxed) => {}
+                                Err(_) => return,
+                            }
+                        }
+                        if stop.load(Ordering::Relaxed) {
+                            break;
+                        }
+                        let line = t.map(|t| format!("@{t}@{p}")).unwrap_or_else(|| p.clone());
+                        if si.write_all(line.as_bytes()).and_then(|_| si.write_all(&[0])).and_then(|_| si.flush()).is_err() {
+                            break;
+                        }
+                        sent.store(i + 1, Ordering::Relaxed);
+                    }
+                    // end of input: the helper finishes what it has and exits
+                });
             }
-        }
-        let _ = child.wait();
+            if let Some(so) = child.stdout.take() {
+                use std::io::BufRead;
+                for line in std::io::BufReader::new(so).lines().map_while(Result::ok) {
+                    last.store(t0.elapsed().as_secs(), Ordering::Relaxed);
+                    if let Ok(v) = serde_json::from_str::<serde_json::Value>(&line) {
+                        answered(v["path"].as_str().unwrap_or(""));
+                    }
+                    let _ = ack.send(());
+                    out.push_str(&line);
+                    out.push('\n');
+                }
+            }
+            drop(ack);
+            let _ = child.wait();
+        });
         done.store(true, Ordering::Relaxed);
         let _ = dog.join();
-        if let Some(f) = feeder {
-            let _ = f.join();
-        }
         let mut res = Vec::new();
         for line in out.lines() {
             if let Ok(v) = serde_json::from_str::<serde_json::Value>(line) {
@@ -700,7 +728,7 @@ pub fn wsl_rm(distro: &str, paths: &[(String, Option<i64>)]) -> Vec<(String, Res
                 res.push((p, r));
             }
         }
-        for (p, _) in paths {
+        for (p, _) in &paths[..sent.load(Ordering::Relaxed)] {
             if !res.iter().any(|(q, _)| q == p) {
                 res.push((p.clone(), Err("no answer from WSL".into())));
             }
@@ -709,7 +737,7 @@ pub fn wsl_rm(distro: &str, paths: &[(String, Option<i64>)]) -> Vec<(String, Res
     }
     #[cfg(not(windows))]
     {
-        let _ = distro;
+        let _ = (distro, stop, answered);
         paths.iter().map(|p| (p.0.clone(), Err("WSL is only available on Windows".into()))).collect()
     }
 }
@@ -1252,7 +1280,6 @@ fn recycle_sta(paths: &[String]) -> Vec<Option<String>> {
     res
 }
 
-/// Deletes paths permanently, folders in parallel.
 #[cfg(windows)]
 fn is_dir_link(m: &std::fs::Metadata) -> bool {
     use std::os::windows::fs::FileTypeExt;
@@ -1264,45 +1291,100 @@ fn is_dir_link(_: &std::fs::Metadata) -> bool {
     false
 }
 
+/// Deletes paths permanently, folders in parallel.
+#[cfg(any(test, not(windows)))]
 pub fn delete_permanent(paths: &[String]) -> Vec<Option<String>> {
+    delete_permanent_ex(paths, &AtomicBool::new(false), &AtomicU64::new(0)).into_iter().map(|r| r.unwrap_or_default()).collect()
+}
+
+/// Like `delete_permanent`, but stops between files once `stop` is set: a
+/// path not started yet answers None, one stopped part-way an error. The
+/// size of every file removed is added to `removed` as it goes.
+pub fn delete_permanent_ex(paths: &[String], stop: &AtomicBool, removed: &AtomicU64) -> Vec<Option<Option<String>>> {
     use rayon::prelude::*;
     paths
         .par_iter()
         .map(|p| {
+            if stop.load(Ordering::Relaxed) {
+                return None;
+            }
             let exact = exact_path(p);
             let path = exact.as_path();
             let meta = match std::fs::symlink_metadata(path) {
                 Ok(m) => m,
-                Err(e) => return Some(e.to_string()),
+                Err(e) => return Some(Some(e.to_string())),
             };
             let r = if meta.is_dir() {
                 // parallel over top-level entries, then the folder itself
-                let entries: Vec<_> = std::fs::read_dir(path).map(|r| r.flatten().map(|e| e.path()).collect()).unwrap_or_default();
-                let errs: Vec<String> = entries
-                    .par_iter()
-                    .filter_map(|e| {
-                        let m = std::fs::symlink_metadata(e).ok()?;
-                        // links to folders are removed as links, never followed
-                        let r = if m.is_dir() {
-                            std::fs::remove_dir_all(e)
-                        } else if is_dir_link(&m) {
-                            std::fs::remove_dir(e)
-                        } else {
-                            remove_file_force(e)
-                        };
-                        r.err().map(|x| x.to_string())
-                    })
-                    .collect();
-                match std::fs::remove_dir(path) {
-                    Ok(()) => Ok(()),
-                    Err(e) => Err(errs.into_iter().next().unwrap_or_else(|| e.to_string())),
+                let entries: Vec<_> = std::fs::read_dir(path).map(|r| r.flatten().collect()).unwrap_or_default();
+                let errs: Vec<std::io::Error> = entries.par_iter().filter_map(|e| remove_entry(e, stop, removed).err()).collect();
+                match errs.into_iter().next() {
+                    Some(e) => Err(e),
+                    None => remove_dir_force(path),
                 }
             } else {
-                remove_file_force(path).map_err(|e| e.to_string())
+                let r = remove_file_force(path);
+                if r.is_ok() {
+                    removed.fetch_add(meta.len(), Ordering::Relaxed);
+                }
+                r
             };
-            r.err()
+            Some(r.err().map(|e| if e.kind() == std::io::ErrorKind::Interrupted { STOPPED_PART_WAY.to_string() } else { e.to_string() }))
         })
         .collect()
+}
+
+/// Error of a folder whose deletion was stopped half-way.
+pub const STOPPED_PART_WAY: &str = "stopped part-way";
+
+/// Removes one folder entry (a whole subfolder, without following links).
+fn remove_entry(e: &std::fs::DirEntry, stop: &AtomicBool, removed: &AtomicU64) -> std::io::Result<()> {
+    if stop.load(Ordering::Relaxed) {
+        return Err(std::io::ErrorKind::Interrupted.into());
+    }
+    let p = e.path();
+    let r = (|| {
+        // the entry's own metadata (no extra call on Windows, links not followed)
+        let m = e.metadata()?;
+        if m.is_dir() {
+            for c in std::fs::read_dir(&p)? {
+                remove_entry(&c?, stop, removed)?;
+            }
+            remove_dir_force(&p)
+        } else if is_dir_link(&m) {
+            // links to folders are removed as links, never followed
+            std::fs::remove_dir(&p)
+        } else {
+            remove_file_force(&p)?;
+            removed.fetch_add(m.len(), Ordering::Relaxed);
+            Ok(())
+        }
+    })();
+    // gone in the meantime: nothing left to do
+    match r {
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(()),
+        r => r,
+    }
+}
+
+/// Removes an empty folder; a read-only one, or one whose files Windows is
+/// still finishing to delete, gets a few more tries.
+fn remove_dir_force(p: &std::path::Path) -> std::io::Result<()> {
+    let mut tries = 0u64;
+    loop {
+        match std::fs::remove_dir(p) {
+            Err(e) if tries < 5 && e.kind() == std::io::ErrorKind::PermissionDenied => {
+                let Ok(m) = std::fs::symlink_metadata(p) else { return Err(e) };
+                let mut perm = m.permissions();
+                #[allow(clippy::permissions_set_readonly_false)]
+                perm.set_readonly(false);
+                std::fs::set_permissions(p, perm).map_err(|_| e)?;
+            }
+            Err(e) if tries < 5 && e.kind() == std::io::ErrorKind::DirectoryNotEmpty => std::thread::sleep(std::time::Duration::from_millis(10 << tries)),
+            r => return r,
+        }
+        tries += 1;
+    }
 }
 
 fn remove_file_force(p: &std::path::Path) -> std::io::Result<()> {
