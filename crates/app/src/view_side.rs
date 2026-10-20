@@ -833,11 +833,22 @@ impl StrataApp {
                         .map(|i| (i, how(&ins.items[i], self.mode_of(vi, ins, i))))
                         .filter(|(i, h)| self.item_selected(vi, ins, *i) && *h.0 != Clean::None)
                 };
-                let sel_bytes: u64 = picked().map(|(_, h)| h.1).sum();
+                // what deleting frees, and apart from it what commands may (as the summary and the dialog count)
+                let (del, cmd, cmd_n) = picked().fold((0, 0, 0), |a, (_, (c, b))| if *c == Clean::Command { (a.0, a.1 + b, a.2 + 1) } else { (a.0 + b, a.1, a.2) });
                 let any_sel = picked().next().is_some();
                 if selectable {
-                    let label = if sel_bytes > 0 { format!("Clean selected · {}", fmt::size(sel_bytes)) } else { "Clean selected".into() };
-                    if widgets::button(ui, &pal, Some(Icon::Broom), &label, 1, any_sel).clicked() {
+                    let label = match (del, cmd_n) {
+                        (0, 0) => "Clean selected".to_string(),
+                        (d, 0) => format!("Clean selected · {}", fmt::size(d)),
+                        (0, _) if cmd > 0 => format!("Clean selected · up to {}", fmt::size(cmd)),
+                        (0, n) => format!("Clean selected · {}", fmt::count_of(n as u64, "command", "commands")),
+                        (d, n) => format!("Clean selected · {} + {}", fmt::size(d), fmt::count_of(n as u64, "command", "commands")),
+                    };
+                    let mut resp = widgets::button(ui, &pal, Some(Icon::Broom), &label, 1, any_sel);
+                    if del > 0 && cmd > 0 {
+                        resp = resp.on_hover_text(format!("The commands free up to {} more", fmt::size(cmd)));
+                    }
+                    if resp.clicked() {
                         match self.card_plan(vi, t, a, ii, sc) {
                             Ok(p) => self.acts.push(Act::Clean(p)),
                             Err(e) => self.toast(e, false),
