@@ -214,6 +214,9 @@ pub fn load(p: &Path) -> Vec<Run> {
 
 /// Adds a run to the history file, dropping the oldest beyond what is kept.
 pub fn append(p: &Path, run: &Run) -> std::io::Result<()> {
+    // one writer at a time, so two runs saved together both stay
+    static WRITING: parking_lot::Mutex<()> = parking_lot::Mutex::new(());
+    let _w = WRITING.lock();
     let line = serde_json::to_string(run).map_err(std::io::Error::other)?;
     let mut lines: Vec<String> = std::fs::read_to_string(p).map(|s| s.lines().filter(|l| !l.trim().is_empty()).map(String::from).collect()).unwrap_or_default();
     lines.push(line);
