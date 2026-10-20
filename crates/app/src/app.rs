@@ -144,6 +144,8 @@ pub struct StrataApp {
     pub(crate) side_hold: Option<ScopeHold>,
     /// Insight items in the sidebar scope, for the latest key asked for.
     pub(crate) scope_cache: Option<Arc<ScopeCache>>,
+    /// Clean mode picked per insight item (see `insights::Item::mode`), keyed like `item_sel`; absent means 0, the item's own.
+    pub(crate) item_mode: FxHashMap<(usize, u64, u32, u64), usize>,
 }
 
 /// Limits of "Expand all within", so a click on a drive root stays quick.
@@ -240,6 +242,7 @@ impl StrataApp {
             last_theme_check: 0.0,
             side_hold: None,
             scope_cache: None,
+            item_mode: FxHashMap::default(),
         };
         if let Some(h) = app.hwnd {
             platform::set_dark_titlebar(h, dark);

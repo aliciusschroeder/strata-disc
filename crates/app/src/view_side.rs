@@ -74,22 +74,52 @@ impl StrataApp {
 
     /// What "Review & clean" would delete on volume `vi` (commands not included).
     pub(crate) fn ready_bytes(&self, vi: usize) -> u64 {
-        let Some(a) = self.vols.get(vi).and_then(|v| v.analysis.clone()) else { return 0 };
-        let mut counted: rustc_hash::FxHashSet<u32> = rustc_hash::FxHashSet::default();
-        let mut sum = 0;
-        for ins in a.insights.iter().filter(|i| i.category != Category::LargeFiles && matches!(i.safety, Safety::Safe | Safety::Rebuild)) {
-            for (i, it) in ins.items.iter().enumerate() {
-                if !matches!(it.clean, Clean::None | Clean::Command) && self.item_selected(vi, ins, i) && counted.insert(it.node) {
-                    sum += it.bytes;
-                }
-            }
-        }
-        sum
+        let Some((a, t)) = self.vols.get(vi).and_then(|v| Some((v.analysis.clone()?, v.tree.clone()?))) else { return 0 };
+        let all: Vec<usize> = (0..a.insights.len()).collect();
+        let [win, wsl, _] = ticked_split(&t, &a, &all, None, vi, &self.item_sel, &self.item_mode);
+        win + wsl
     }
 
     fn item_selected(&self, vi: usize, ins: &Insight, i: usize) -> bool {
+        ticked(&self.item_sel, vi, ins, i)
+    }
+
+    /// Clean mode picked for item `i`: an index for `Item::mode`, 0 (its own) unless the user picked another.
+    fn mode_of(&self, vi: usize, ins: &Insight, i: usize) -> usize {
+        mode_in(&self.item_mode, vi, ins, i)
+    }
+
+    /// Picks clean mode `k` for item `i`.
+    fn set_mode(&mut self, vi: usize, ins: &Insight, i: usize, k: usize) {
+        let key = sel_key(vi, ins, i);
+        if k == 0 {
+            self.item_mode.remove(&key);
+        } else {
+            self.item_mode.insert(key, k);
+        }
+        // card sizes and totals follow the mode
+        self.scope_cache = None;
+    }
+
+    /// Chip naming the clean mode picked for item `i`, left-centered at `at`;
+    /// a click lists every mode to pick another. Returns its width.
+    fn mode_chip(&mut self, ui: &mut Ui, at: egui::Pos2, vi: usize, ins: &Insight, i: usize) -> f32 {
+        let pal = self.pal;
         let it = &ins.items[i];
-        *self.item_sel.get(&sel_key(vi, ins, i)).unwrap_or(&it.selected)
+        let m = self.mode_of(vi, ins, i);
+        let r = Rect::from_min_size(pos2(at.x, at.y - 8.0), vec2(mode_chip_w(ui, it.mode_name(m)), 16.0));
+        let resp = ui.interact(r, ui.scope_id().with(("mode", sel_key(vi, ins, i))), Sense::click());
+        let open = egui::Popup::is_id_open(ui.ctx(), egui::Popup::default_response_id(&resp));
+        ui.painter().rect_filled(r, CornerRadius::same(8), with_alpha(pal.accent, if resp.hovered() || open { 0.22 } else { 0.11 }));
+        ui.painter().text(pos2(r.min.x + 7.0, r.center().y), Align2::LEFT_CENTER, it.mode_name(m), font_semi(10.5), pal.accent);
+        icons::paint(ui.painter(), Rect::from_min_size(pos2(r.max.x - 16.0, r.center().y - 5.0), vec2(10.0, 10.0)), Icon::ChevronDown, pal.accent);
+        let resp = resp.on_hover_cursor(egui::CursorIcon::PointingHand).on_hover_text("How this is cleaned; click for the other ways");
+        let mut pick = None;
+        egui::Popup::menu(&resp).show(|ui| pick = mode_menu(ui, &pal, it, m));
+        if let Some(k) = pick.filter(|&k| k != m) {
+            self.set_mode(vi, ins, i, k);
+        }
+        r.width()
     }
 
     /// The node the Insights and Types tabs are about: the selection, or the
@@ -120,7 +150,7 @@ impl StrataApp {
         if let Some(c) = self.scope_cache.as_ref().filter(|c| c.key == key) {
             return c.clone();
         }
-        let c = Arc::new(scope_items(t, a, key));
+        let c = Arc::new(scope_items(t, a, key, &self.item_mode));
         self.scope_cache = Some(c.clone());
         c
     }
@@ -224,29 +254,7 @@ impl StrataApp {
             }
         }
         // ---- summary: what the selection frees, and where
-        let mut sel_win = 0u64;
-        let mut sel_wsl = 0u64;
-        let mut sel_cmd = 0u64;
-        let mut counted: rustc_hash::FxHashSet<(u32, bool)> = rustc_hash::FxHashSet::default();
-        for &ii in &cards {
-            let ins = &a.insights[ii];
-            if ins.category == Category::LargeFiles || !matches!(ins.safety, Safety::Safe | Safety::Rebuild) {
-                continue;
-            }
-            for &i in &sc.items[ii] {
-                let it = &ins.items[i as usize];
-                // the same folder in two cards counts once
-                if it.clean != Clean::None && self.item_selected(vi, ins, i as usize) && counted.insert((it.node, it.clean == Clean::Command)) {
-                    if it.clean == Clean::Command {
-                        sel_cmd += it.bytes;
-                    } else if tree.node(it.node).flags & flags::LINUX != 0 {
-                        sel_wsl += it.bytes;
-                    } else {
-                        sel_win += it.bytes;
-                    }
-                }
-            }
-        }
+        let [sel_win, sel_wsl, sel_cmd] = ticked_split(&tree, &a, &cards, Some(&sc), vi, &self.item_sel, &self.item_mode);
         let totals = sc.totals;
         let review = totals[2];
         let safe_now = sel_win + sel_wsl + sel_cmd;
@@ -640,7 +648,12 @@ impl StrataApp {
                 let i = i as usize;
                 let it = &ins.items[i];
                 let sel = self.item_selected(vi, ins, i);
-                let row_h = if it.note.is_empty() { 26.0 } else { 36.0 };
+                let m = self.mode_of(vi, ins, i);
+                let (clean, bytes) = how(it, m);
+                // items with other clean modes show the one picked on the second line
+                let modes = !it.alts.is_empty();
+                let one_line = it.note.is_empty() && !modes;
+                let row_h = if one_line { 26.0 } else { 36.0 };
                 let (r, resp) = ui.allocate_exact_size(vec2(ui.available_width(), row_h), Sense::click());
                 if resp.hovered() {
                     ui.painter().rect_filled(r, CornerRadius::same(5), pal.hover);
@@ -658,19 +671,31 @@ impl StrataApp {
                 }
                 let size_w = 74.0;
                 let mut label_w = r.max.x - x - size_w - 6.0;
-                let ty = if it.note.is_empty() { r.center().y - 8.0 } else { r.min.y + 3.0 };
+                let ty = if one_line { r.center().y - 8.0 } else { r.min.y + 3.0 };
                 // items inside a WSL distro say so, whatever card they are in
                 let distro = t.graft_of(it.node).map(|g| g.distro.clone());
                 if let Some(d) = &distro {
                     label_w -= wsl_tag(ui, &pal, pos2(x + label_w, ty - 0.5), d, &it.label, label_w);
                 }
                 widgets::text_trunc(ui, pos2(x, ty), Align2::LEFT_TOP, &it.label, font(12.5), pal.text, label_w);
-                if !it.note.is_empty() {
-                    widgets::text_trunc(ui, pos2(x, r.min.y + 19.0), Align2::LEFT_TOP, &it.note, font(11.0), pal.text3, r.max.x - x - size_w - 6.0);
+                let mut nx = x;
+                if modes {
+                    nx += self.mode_chip(ui, pos2(x, r.min.y + 26.0), vi, ins, i) + 6.0;
                 }
-                let shown = if it.bytes > 0 || it.size == 0 { it.bytes } else { it.size };
+                if !it.note.is_empty() {
+                    widgets::text_trunc(ui, pos2(nx, r.min.y + 19.0), Align2::LEFT_TOP, &it.note, font(11.0), pal.text3, r.max.x - nx - size_w - 6.0);
+                }
+                let shown = if bytes > 0 || it.size == 0 { bytes } else { it.size };
                 ui.painter().text(pos2(r.max.x - 4.0, ty), Align2::RIGHT_TOP, if shown > 0 { fmt::size(shown) } else { String::new() }, font_semi(12.0), pal.text);
-                if it.shared > (64 << 20) {
+                // hard links the deletion leaves behind (`shared` is about the item's own mode)
+                let shared = if m == 0 {
+                    it.shared
+                } else if matches!(clean, Clean::Delete | Clean::Contents) {
+                    it.size.saturating_sub(bytes)
+                } else {
+                    0
+                };
+                if shared > (64 << 20) {
                     ui.painter().text(pos2(r.max.x - 4.0, r.min.y + 19.0), Align2::RIGHT_TOP, format!("of {}", fmt::size(it.size)), font(10.5), pal.text3);
                 }
                 let node = it.node;
@@ -720,8 +745,13 @@ impl StrataApp {
             ui.add_space(8.0);
             // actions
             ui.horizontal_wrapped(|ui| {
-                let picked = || idx.iter().map(|&i| i as usize).filter(|&i| self.item_selected(vi, ins, i) && !matches!(ins.items[i].clean, Clean::None));
-                let sel_bytes: u64 = picked().map(|i| ins.items[i].bytes).sum();
+                let picked = || {
+                    idx.iter()
+                        .map(|&i| i as usize)
+                        .map(|i| (i, how(&ins.items[i], self.mode_of(vi, ins, i))))
+                        .filter(|(i, h)| self.item_selected(vi, ins, *i) && *h.0 != Clean::None)
+                };
+                let sel_bytes: u64 = picked().map(|(_, h)| h.1).sum();
                 let any_sel = picked().next().is_some();
                 if selectable {
                     let label = if sel_bytes > 0 { format!("Clean selected · {}", fmt::size(sel_bytes)) } else { "Clean selected".into() };
@@ -769,13 +799,17 @@ impl StrataApp {
                 continue;
             }
             for (i, it) in ins.items.iter().enumerate() {
-                if !self.item_selected(vi, ins, i) || matches!(it.clean, Clean::None) || !sc.has(ii, i) {
+                if !self.item_selected(vi, ins, i) || !sc.has(ii, i) {
                     continue;
                 }
-                let cmd = it.cmd.clone().or_else(|| if it.clean == Clean::Command { ins.cmd.clone() } else { None });
-                if it.clean == Clean::Command && cmd.is_none() {
+                // in the clean mode picked for the item
+                let m = self.mode_of(vi, ins, i);
+                let (clean, cmd, bytes) = it.mode(m);
+                let cmd = if clean == Clean::Command { cmd.or_else(|| ins.cmd.clone()) } else { None };
+                if clean == Clean::None || (clean == Clean::Command && cmd.is_none()) {
                     continue;
                 }
+                // each folder once per way of cleaning it
                 let key = (it.node, cmd.as_ref().map(|c| c.text.clone()).unwrap_or_default());
                 if !seen.insert(key) {
                     continue;
@@ -783,7 +817,7 @@ impl StrataApp {
                 if !matches!(ins.safety, Safety::Safe | Safety::Rebuild) {
                     cautious = true;
                 }
-                let mut e = self.entry_for(vi, t, it.node, it.bytes, it.label.clone(), it.clean.clone(), if it.clean == Clean::Command { cmd } else { None }, it.admin);
+                let mut e = self.entry_for(vi, t, it.node, bytes, mode_label(it, m), clean, cmd, it.admin);
                 e.group = ins.title.clone();
                 entries.push(e);
             }
@@ -944,6 +978,8 @@ impl StrataApp {
             if let Some((_, ii, k)) = best {
                 let ins = &a.insights[ii];
                 let it = &ins.items[k];
+                let m = self.mode_of(vi, ins, k);
+                let (clean, cmd, bytes) = it.mode(m);
                 let col = pal.safety(ins.safety);
                 ui.add_space(10.0);
                 egui::Frame::new().fill(pal.card).stroke(Stroke::new(1.0, pal.border_soft)).corner_radius(CornerRadius::same(10)).inner_margin(Margin::same(10)).show(ui, |ui| {
@@ -954,13 +990,18 @@ impl StrataApp {
                         ui.label(egui::RichText::new(format!("Part of \u{201c}{}\u{201d}", ins.title)).font(font_semi(12.5)).color(pal.text));
                     });
                     let what = if it.node == n { it.label.clone() } else { format!("inside {}", it.label) };
-                    ui.label(egui::RichText::new(format!("{} · {} · {}", ins.safety.label(), what, fmt::size(it.bytes))).font(font(12.0)).color(pal.text3));
+                    ui.horizontal_wrapped(|ui| {
+                        ui.label(egui::RichText::new(format!("{} · {} · {}", ins.safety.label(), what, fmt::size(bytes))).font(font(12.0)).color(pal.text3));
+                        if !it.alts.is_empty() {
+                            let (r, _) = ui.allocate_exact_size(vec2(mode_chip_w(ui, it.mode_name(m)), 18.0), Sense::hover());
+                            self.mode_chip(ui, r.left_center(), vi, ins, k);
+                        }
+                    });
                     ui.add_space(4.0);
                     ui.horizontal(|ui| {
-                        if it.clean != Clean::None && widgets::button(ui, &pal, Some(Icon::Broom), "Clean this…", 0, true).clicked() {
-                            let cmd = it.cmd.clone().or_else(|| if it.clean == Clean::Command { ins.cmd.clone() } else { None });
-                            let mut e =
-                                self.entry_for(vi, &t, it.node, it.bytes, it.label.clone(), it.clean.clone(), if it.clean == Clean::Command { cmd } else { None }, it.admin);
+                        if clean != Clean::None && widgets::button(ui, &pal, Some(Icon::Broom), "Clean this…", 0, true).clicked() {
+                            let cmd = if clean == Clean::Command { cmd.or_else(|| ins.cmd.clone()) } else { None };
+                            let mut e = self.entry_for(vi, &t, it.node, bytes, mode_label(it, m), clean, cmd, it.admin);
                             e.group = ins.title.clone();
                             let permanent = self.settings.permanent_default || matches!(ins.safety, Safety::Safe | Safety::Rebuild);
                             let mut plan = CleanPlan::new(ins.title.clone(), PlanKind::Insights, vec![e], permanent);
@@ -1147,6 +1188,137 @@ pub(crate) fn sel_key(vi: usize, ins: &Insight, i: usize) -> (usize, u64, u32, u
     (vi, a.finish(), it.node, b.finish())
 }
 
+/// Whether item `i` is ticked: the user's choice in `sel`, else the analysis default.
+fn ticked(sel: &FxHashMap<(usize, u64, u32, u64), bool>, vi: usize, ins: &Insight, i: usize) -> bool {
+    sel.get(&sel_key(vi, ins, i)).copied().unwrap_or(ins.items[i].selected)
+}
+
+/// Clean mode of item `i` picked in `modes` (see `StrataApp::item_mode`).
+fn mode_in(modes: &FxHashMap<(usize, u64, u32, u64), usize>, vi: usize, ins: &Insight, i: usize) -> usize {
+    if ins.items[i].alts.is_empty() {
+        0
+    } else {
+        modes.get(&sel_key(vi, ins, i)).copied().unwrap_or(0)
+    }
+}
+
+/// How clean mode `m` of an item cleans and what it frees (`Item::mode` without the clones).
+fn how(it: &insights::Item, m: usize) -> (&Clean, u64) {
+    match m.checked_sub(1).and_then(|k| it.alts.get(k)) {
+        Some(a) => (&a.clean, a.bytes),
+        None => (&it.clean, it.bytes),
+    }
+}
+
+/// An item's label for a cleanup plan: with the clean mode when it has others ("pnpm store · delete entire store").
+fn mode_label(it: &insights::Item, m: usize) -> String {
+    if it.alts.is_empty() {
+        it.label.clone()
+    } else {
+        format!("{} · {}", it.label, it.mode_name(m))
+    }
+}
+
+/// Width of the chip `StrataApp::mode_chip` draws for a mode called `name`.
+fn mode_chip_w(ui: &Ui, name: &str) -> f32 {
+    ui.fonts_mut(|f| f.layout_no_wrap(name.to_string(), font_semi(10.5), Color32::PLACEHOLDER)).size().x + 26.0
+}
+
+/// Every clean mode of an item with what it frees and does, `cur` marked;
+/// returns the one clicked.
+fn mode_menu(ui: &mut Ui, pal: &Pal, it: &insights::Item, cur: usize) -> Option<usize> {
+    ui.set_width(300.0);
+    let w = ui.available_width();
+    let mut out = None;
+    for k in 0..=it.alts.len() {
+        let (clean, bytes) = how(it, k);
+        let alt = k.checked_sub(1).map(|a| &it.alts[a]);
+        let cmd = if *clean == Clean::Command { alt.map_or(it.cmd.as_ref(), |a| a.cmd.as_ref()) } else { None };
+        let note = match (alt, clean) {
+            (Some(a), _) => a.note.clone(),
+            (None, Clean::Delete) => "deletes the whole folder".into(),
+            (None, Clean::Contents) => "deletes everything inside, keeps the folder".into(),
+            (None, Clean::OlderThan(d)) => format!("deletes what is older than {d} days"),
+            _ => String::new(),
+        };
+        let size = match clean {
+            Clean::Command if bytes > 0 => format!("up to {}", fmt::size(bytes)),
+            Clean::Command => "via command".into(),
+            _ => fmt::size(bytes),
+        };
+        let ng = (!note.is_empty()).then(|| ui.fonts_mut(|f| f.layout(note, font(11.5), pal.text3, w - 34.0)));
+        let cg = cmd.map(|c| ui.fonts_mut(|f| f.layout(c.text.clone(), font_mono(11.0), pal.text3, w - 34.0)));
+        let h = 30.0 + ng.as_ref().map_or(0.0, |g| g.size().y) + cg.as_ref().map_or(0.0, |g| g.size().y + 2.0);
+        let (r, resp) = ui.allocate_exact_size(vec2(w, h), Sense::click());
+        if resp.hovered() {
+            ui.painter().rect_filled(r, CornerRadius::same(6), pal.hover);
+        }
+        let c = pos2(r.min.x + 14.0, r.min.y + 15.0);
+        if k == cur {
+            ui.painter().circle_filled(c, 7.0, pal.accent);
+            ui.painter().circle_filled(c, 2.8, pal.accent_text);
+        } else {
+            ui.painter().circle_stroke(c, 6.4, Stroke::new(1.2, pal.text3));
+        }
+        let sg = ui.fonts_mut(|f| f.layout_no_wrap(size, font_semi(12.0), Color32::PLACEHOLDER));
+        ui.painter().galley(pos2(r.max.x - 8.0 - sg.size().x, r.min.y + 15.0 - sg.size().y / 2.0), sg.clone(), pal.text2);
+        widgets::text_trunc(ui, pos2(r.min.x + 28.0, r.min.y + 15.0), Align2::LEFT_CENTER, it.mode_name(k), font_semi(12.5), pal.text, w - 44.0 - sg.size().x);
+        let mut y = r.min.y + 25.0;
+        if let Some(g) = ng {
+            y += g.size().y;
+            ui.painter().galley(pos2(r.min.x + 28.0, y - g.size().y), g, pal.text3);
+        }
+        if let Some(g) = cg {
+            ui.painter().galley(pos2(r.min.x + 28.0, y + 2.0), g, pal.text3);
+        }
+        if resp.clicked() {
+            out = Some(k);
+        }
+    }
+    out
+}
+
+/// What the ticked items of `cards` free in their picked clean modes, each
+/// folder counted once: [on the volume, inside WSL, up to via commands].
+/// Only safe and rebuildable cards count; `sc` None means every item.
+fn ticked_split(
+    t: &Tree,
+    a: &insights::Analysis,
+    cards: &[usize],
+    sc: Option<&ScopeCache>,
+    vi: usize,
+    sel: &FxHashMap<(usize, u64, u32, u64), bool>,
+    modes: &FxHashMap<(usize, u64, u32, u64), usize>,
+) -> [u64; 3] {
+    let mut out = [0u64; 3];
+    let mut counted: rustc_hash::FxHashSet<(u32, bool)> = rustc_hash::FxHashSet::default();
+    for &ii in cards {
+        let ins = &a.insights[ii];
+        if ins.category == Category::LargeFiles || !matches!(ins.safety, Safety::Safe | Safety::Rebuild) {
+            continue;
+        }
+        let all: Vec<u32>;
+        let idx = match sc {
+            Some(sc) => &sc.items[ii],
+            None => {
+                all = (0..ins.items.len() as u32).collect();
+                &all
+            }
+        };
+        for &i in idx {
+            let it = &ins.items[i as usize];
+            let (clean, bytes) = how(it, mode_in(modes, vi, ins, i as usize));
+            let cmd = *clean == Clean::Command;
+            // the same folder in two cards counts once
+            if *clean != Clean::None && ticked(sel, vi, ins, i as usize) && counted.insert((it.node, cmd)) {
+                let linux = t.node(it.node).flags & flags::LINUX != 0;
+                out[if cmd { 2 } else { linux as usize }] += bytes;
+            }
+        }
+    }
+    out
+}
+
 /// Scrolls a sidebar tab back to the top when the part of the volume it covers changes.
 fn top_on_change(ui: &mut Ui, tab: &str, key: (usize, u32)) {
     let id = egui::Id::unique(("side-scope-seen", tab));
@@ -1161,8 +1333,9 @@ fn top_on_change(ui: &mut Ui, tab: &str, key: (usize, u32)) {
 
 /// Splits an analysis by the sidebar scope `key.3` (see `ScopeCache`). Items
 /// count when their node is the scope, inside it, or around it: a folder
-/// picked inside a `node_modules` still shows that `node_modules`.
-fn scope_items(t: &Tree, a: &insights::Analysis, key: (usize, u64, u64, u32)) -> ScopeCache {
+/// picked inside a `node_modules` still shows that `node_modules`. Sizes are
+/// in the clean modes picked in `modes`.
+fn scope_items(t: &Tree, a: &insights::Analysis, key: (usize, u64, u64, u32), modes: &FxHashMap<(usize, u64, u32, u64), usize>) -> ScopeCache {
     let scope = key.3;
     let all = scope == t.root;
     let mut items = Vec::with_capacity(a.insights.len());
@@ -1175,13 +1348,15 @@ fn scope_items(t: &Tree, a: &insights::Analysis, key: (usize, u64, u64, u32)) ->
                 all || t.is_ancestor(scope, n) || t.is_ancestor(n, scope)
             })
             .collect();
+        let freed = |i: u32| how(&ins.items[i as usize], mode_in(modes, key.0, ins, i as usize)).1;
         let large = ins.category == Category::LargeFiles;
         bytes.push(if large {
             idx.iter().map(|&i| ins.items[i as usize].size).sum()
         } else if idx.len() == ins.items.len() {
-            ins.bytes
+            // the card's own figure, moved by the items cleaned another way
+            idx.iter().filter(|&&i| !ins.items[i as usize].alts.is_empty()).fold(ins.bytes, |b, &i| b.saturating_sub(ins.items[i as usize].bytes) + freed(i))
         } else {
-            idx.iter().map(|&i| ins.items[i as usize].bytes).sum()
+            idx.iter().map(|&i| freed(i)).sum()
         });
         let k = match ins.safety {
             Safety::Safe => 0,
@@ -1190,7 +1365,7 @@ fn scope_items(t: &Tree, a: &insights::Analysis, key: (usize, u64, u64, u32)) ->
             Safety::Info => 3,
         };
         if k < 3 && !large {
-            by_safety[k].extend(idx.iter().map(|&i| &ins.items[i as usize]).filter(|it| it.bytes > 0).map(|it| (it.node, it.bytes)));
+            by_safety[k].extend(idx.iter().map(|&i| (ins.items[i as usize].node, freed(i))).filter(|x| x.1 > 0));
         }
         items.push(idx);
     }
@@ -1291,7 +1466,7 @@ mod tests {
     fn scope_keeps_items_on_inside_and_around_it() {
         let (t, env) = strata_core::demo::build(42);
         let a = insights::analyze(&t, &env);
-        let all = scope_items(&t, &a, (0, 1, 1, t.root));
+        let all = scope_items(&t, &a, (0, 1, 1, t.root), &FxHashMap::default());
         // the whole volume: every item, cards sized as the analysis says
         for (ii, ins) in a.insights.iter().enumerate() {
             assert_eq!(all.items[ii].len(), ins.items.len());
@@ -1301,7 +1476,7 @@ mod tests {
         }
         let total: usize = a.insights.iter().map(|i| i.items.len()).sum();
         let proj = t.resolve("Users\\sam\\code\\trace2sdk").unwrap();
-        let sc = scope_items(&t, &a, (0, 1, 1, proj));
+        let sc = scope_items(&t, &a, (0, 1, 1, proj), &FxHashMap::default());
         let mut n = 0;
         for (ii, ins) in a.insights.iter().enumerate() {
             for (i, it) in ins.items.iter().enumerate() {
@@ -1321,8 +1496,57 @@ mod tests {
         // a folder picked inside an item still shows that item
         let target = t.resolve("Users\\sam\\code\\trace2sdk\\target").unwrap();
         let inner = t.children(target)[0];
-        let sc = scope_items(&t, &a, (0, 1, 1, inner));
+        let sc = scope_items(&t, &a, (0, 1, 1, inner), &FxHashMap::default());
         assert!(a.insights.iter().enumerate().any(|(ii, ins)| ins.items.iter().enumerate().any(|(i, it)| it.node == target && sc.has(ii, i))));
+    }
+
+    #[test]
+    fn picked_clean_modes_move_sizes_and_totals() {
+        let (t, env) = strata_core::demo::build(42);
+        let mut a = insights::analyze(&t, &env);
+        let sel = FxHashMap::default();
+        let mut modes = FxHashMap::default();
+        let all: Vec<usize> = (0..a.insights.len()).collect();
+        let find = |a: &insights::Analysis, label: &str, linux: bool| -> (usize, usize) {
+            a.insights
+                .iter()
+                .enumerate()
+                .find_map(|(ii, ins)| ins.items.iter().position(|it| it.label == label && (t.node(it.node).flags & flags::LINUX != 0) == linux).map(|i| (ii, i)))
+                .unwrap()
+        };
+        let before = ticked_split(&t, &a, &all, None, 0, &sel, &modes);
+        // the Windows pnpm store prunes by default (a command); deleting it instead counts as ready
+        let (ii, i) = find(&a, "pnpm store", false);
+        let it = a.insights[ii].items[i].clone();
+        assert!(it.selected && it.clean == Clean::Command && it.alts[0].clean == Clean::Delete);
+        assert_eq!(mode_label(&it, 1), "pnpm store · delete entire store");
+        modes.insert(sel_key(0, &a.insights[ii], i), 1);
+        let after = ticked_split(&t, &a, &all, None, 0, &sel, &modes);
+        assert_eq!(after, [before[0] + it.alts[0].bytes, before[1], before[2] - it.bytes]);
+        // uv inside WSL deletes by default; pruning moves it to the commands
+        let (uj, u) = find(&a, "uv cache", true);
+        let uv = a.insights[uj].items[u].clone();
+        assert_eq!(uv.alts[0].clean, Clean::Command);
+        modes.insert(sel_key(0, &a.insights[uj], u), 1);
+        let after2 = ticked_split(&t, &a, &all, None, 0, &sel, &modes);
+        assert_eq!(after2, [after[0], after[1] - uv.bytes, after[2] + uv.alts[0].bytes]);
+        // only ticked items count, in their picked mode
+        let mut sel = FxHashMap::default();
+        sel.insert(sel_key(0, &a.insights[ii], i), false);
+        assert_eq!(ticked_split(&t, &a, &all, None, 0, &sel, &modes)[0], before[0]);
+        // card sizes and safety totals follow the mode (an alternative made smaller to tell them apart)
+        a.insights[ii].items[i].alts[0].bytes = it.bytes / 4;
+        let none = FxHashMap::default();
+        let modes = FxHashMap::from_iter([(sel_key(0, &a.insights[ii], i), 1)]);
+        let own = scope_items(&t, &a, (0, 1, 1, t.root), &none);
+        let picked = scope_items(&t, &a, (0, 1, 1, t.root), &modes);
+        let less = it.bytes - it.bytes / 4;
+        assert_eq!(picked.bytes[ii], own.bytes[ii] - less);
+        let k = if a.insights[ii].safety == Safety::Safe { 0 } else { 1 };
+        assert_eq!(picked.totals[k], own.totals[k] - less);
+        // and below the root a card is what its items there free
+        let sc = scope_items(&t, &a, (0, 1, 1, it.node), &modes);
+        assert_eq!(sc.bytes[ii], it.bytes / 4);
     }
 
     #[test]
