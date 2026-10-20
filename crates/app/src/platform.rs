@@ -1335,7 +1335,7 @@ pub fn delete_permanent_ex(paths: &[String], stop: &AtomicBool, removed: &Atomic
 }
 
 /// Error of a folder whose deletion was stopped half-way.
-pub const STOPPED_PART_WAY: &str = "stopped part-way; rescan (F5) to see what is left";
+pub const STOPPED_PART_WAY: &str = "stopped part-way";
 
 /// Removes one folder entry (a whole subfolder, without following links).
 fn remove_entry(e: &std::fs::DirEntry, stop: &AtomicBool, removed: &AtomicU64) -> std::io::Result<()> {

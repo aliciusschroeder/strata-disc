@@ -20,6 +20,229 @@ impl StrataApp {
         if self.show_keys {
             self.keys_modal(ctx);
         }
+        if self.cleanlog.open {
+            self.history_modal(ctx);
+        }
+    }
+
+    /// Lifetime totals and every cleanup run, each with what it removed.
+    fn history_modal(&mut self, ctx: &egui::Context) {
+        use crate::cleanlog::{self, Status};
+        let pal = self.pal;
+        let (mut close, mut copy, mut export) = (false, false, false);
+        let offset = cleanlog::utc_offset();
+        let demo = self.demo;
+        let list_h = (ctx.content_rect().height() - 330.0).clamp(160.0, 560.0);
+        let modal = egui::Modal::new(egui::Id::unique("history-modal"))
+            .backdrop_color(Color32::from_black_alpha(if pal.dark { 110 } else { 60 }))
+            .frame(egui::Frame::new().fill(pal.raised).stroke(Stroke::new(1.0, pal.border)).corner_radius(CornerRadius::same(14)).inner_margin(Margin::same(20)));
+        let resp = modal.show(ctx, |ui| {
+            ui.set_width(640.0);
+            ui.horizontal(|ui| {
+                let (r, _) = ui.allocate_exact_size(vec2(22.0, 22.0), Sense::hover());
+                icons::paint(ui.painter(), r, Icon::History, pal.accent);
+                ui.label(egui::RichText::new("Cleanup history").font(font_semi(17.0)).color(pal.text));
+                ui.add_space(ui.available_width() - 30.0);
+                if widgets::icon_button(ui, &pal, Icon::Close, "Close", 28.0).clicked() {
+                    close = true;
+                }
+            });
+            ui.add_space(8.0);
+            let (runs, expanded) = self.cleanlog.parts();
+            let t = cleanlog::totals(runs);
+            ui.horizontal(|ui| {
+                ui.spacing_mut().item_spacing.x = 8.0;
+                let w = (ui.available_width() - 16.0) / 3.0;
+                for (label, v, col) in [("Freed", t.freed, pal.safe), ("Moved to the Recycle Bin", t.recycled, pal.text), ("Freed inside WSL", t.wsl, pal.text)] {
+                    egui::Frame::new().fill(pal.card).stroke(Stroke::new(1.0, pal.border_soft)).corner_radius(CornerRadius::same(8)).inner_margin(Margin::same(10)).show(
+                        ui,
+                        |ui| {
+                            ui.set_width(w - 22.0);
+                            ui.vertical(|ui| {
+                                ui.label(egui::RichText::new(label).font(font(11.5)).color(pal.text3));
+                                ui.label(egui::RichText::new(fmt::size(v)).font(font_semi(20.0)).color(if v > 0 { col } else { pal.text3 }));
+                            });
+                        },
+                    );
+                }
+            });
+            ui.add_space(6.0);
+            let mut line =
+                vec![fmt::count_of(t.runs as u64, "run", "runs"), fmt::count_of(t.items as u64, "item removed", "items removed"), format!("{} in all", fmt::duration_ms(t.ms))];
+            if t.cancelled > 0 {
+                line.push(format!("{} stopped", t.cancelled));
+            }
+            if t.errors > 0 {
+                line.push(fmt::count_of(t.errors as u64, "error", "errors"));
+            }
+            ui.label(egui::RichText::new(line.join(" · ")).font(font(12.0)).color(pal.text2));
+            ui.add_space(10.0);
+            egui::Frame::new().fill(pal.card).stroke(Stroke::new(1.0, pal.border_soft)).corner_radius(CornerRadius::same(8)).inner_margin(Margin::same(6)).show(ui, |ui| {
+                egui::ScrollArea::vertical().max_height(list_h).auto_shrink([false, true]).show(ui, |ui| {
+                    if runs.is_empty() {
+                        ui.add_space(18.0);
+                        ui.vertical_centered(|ui| ui.label(egui::RichText::new("No cleanups yet. What Strata removes for you is listed here.").font(font(12.5)).color(pal.text3)));
+                        ui.add_space(18.0);
+                    }
+                    for r in runs.iter().rev() {
+                        let key = (r.started, r.ms);
+                        let open = expanded.contains(&key);
+                        let (rect, resp) = ui.allocate_exact_size(vec2(ui.available_width(), 42.0), Sense::click());
+                        if resp.hovered() || open {
+                            ui.painter().rect_filled(rect, CornerRadius::same(5), pal.hover);
+                        }
+                        icons::paint(
+                            ui.painter(),
+                            Rect::from_min_size(pos2(rect.min.x + 6.0, rect.min.y + 7.0), vec2(12.0, 12.0)),
+                            if open { Icon::ChevronDown } else { Icon::ChevronRight },
+                            pal.text3,
+                        );
+                        let x = rect.min.x + 26.0;
+                        let total = r.total();
+                        let sr = ui.painter().text(
+                            pos2(rect.max.x - 8.0, rect.min.y + 5.0),
+                            Align2::RIGHT_TOP,
+                            if total > 0 { fmt::size(total) } else { "—".into() },
+                            font_semi(13.0),
+                            pal.text,
+                        );
+                        widgets::text_trunc(ui, pos2(x, rect.min.y + 5.0), Align2::LEFT_TOP, &r.title, font(13.0), pal.text, sr.min.x - x - 12.0);
+                        let meta = format!("{} · {} · {}", cleanlog::when(r.started, offset), fmt::count_of(r.items_removed as u64, "item", "items"), fmt::duration_ms(r.ms));
+                        let mr = ui.painter().text(pos2(x, rect.min.y + 23.0), Align2::LEFT_TOP, meta, font(11.5), pal.text3);
+                        let mut px = mr.max.x + 8.0;
+                        if r.cancelled {
+                            px = widgets::paint_pill(ui, pos2(px, rect.min.y + 22.0), "stopped", pal.review).max.x + 6.0;
+                        }
+                        let n = r.error_count();
+                        if n > 0 {
+                            widgets::paint_pill(ui, pos2(px, rect.min.y + 22.0), &fmt::count_of(n as u64, "error", "errors"), pal.danger);
+                        }
+                        if resp.on_hover_cursor(egui::CursorIcon::PointingHand).clicked() && !expanded.remove(&key) {
+                            expanded.insert(key);
+                        }
+                        if !open {
+                            continue;
+                        }
+                        // ---- one run in detail
+                        ui.add_space(2.0);
+                        for e in &r.entries {
+                            let (rect, _) = ui.allocate_exact_size(vec2(ui.available_width(), 34.0), Sense::hover());
+                            let (dot, state) = match e.status {
+                                Status::Done => (pal.safe, ""),
+                                Status::Partial => (pal.review, "partly · "),
+                                Status::Failed => (pal.danger, "failed · "),
+                                Status::NotRun => (pal.text3, "not done · "),
+                            };
+                            let x = rect.min.x + 26.0;
+                            ui.painter().circle_filled(pos2(x - 8.0, rect.min.y + 10.0), 3.5, dot);
+                            // what was not done shows what it would have been, dimmed
+                            let (what, wc) = match e.status {
+                                _ if e.mode == "command" => (String::new(), pal.text2),
+                                Status::NotRun => (fmt::size(e.planned), pal.text3),
+                                _ => (fmt::size(e.bytes), pal.text2),
+                            };
+                            let br = ui.painter().text(pos2(rect.max.x - 8.0, rect.min.y + 3.0), Align2::RIGHT_TOP, what, font_semi(12.0), wc);
+                            let tail = if e.mode == "command" {
+                                format!("{}command", state)
+                            } else if let Some(w) = &e.within {
+                                format!("{state}with {w}")
+                            } else {
+                                format!("{}{}{}", state, cleanlog::dest_name(e.dest), if e.ms > 0 { format!(" · {}", fmt::duration_ms(e.ms)) } else { String::new() })
+                            };
+                            let tr = ui.painter().text(pos2(rect.max.x - 8.0, rect.min.y + 19.0), Align2::RIGHT_TOP, tail.trim_end_matches(" · "), font(10.5), pal.text3);
+                            widgets::text_trunc(ui, pos2(x, rect.min.y + 2.0), Align2::LEFT_TOP, &e.label, font(12.5), pal.text, br.min.x - x - 12.0);
+                            let sub = match (&e.cmd, e.mode.as_str()) {
+                                (Some(c), _) => c.clone(),
+                                (_, "delete") => e.path.clone(),
+                                (_, m) => format!("{m}: {}", e.path),
+                            };
+                            let short = widgets::middle_ellipsis(ui, &sub, &font(11.0), tr.min.x - x - 12.0);
+                            ui.painter().text(pos2(x, rect.min.y + 18.0), Align2::LEFT_TOP, short, font(11.0), pal.text3);
+                            for er in e.errors.iter().take(2) {
+                                ui.horizontal(|ui| {
+                                    ui.add_space(26.0);
+                                    ui.add(egui::Label::new(egui::RichText::new(format!("{}: {}", er.path, er.msg)).font(font(11.0)).color(pal.review)).wrap());
+                                });
+                            }
+                            if e.error_count() > 2 {
+                                ui.horizontal(|ui| {
+                                    ui.add_space(26.0);
+                                    ui.label(egui::RichText::new(format!("and {} more", e.error_count() - 2)).font(font(11.0)).color(pal.text3));
+                                });
+                            }
+                        }
+                        let mut notes: Vec<(String, Color32)> = Vec::new();
+                        for c in &r.commands {
+                            notes.push((format!("{} {}", if c.started { "Started:" } else { "Not started:" }, c.text), pal.text3));
+                        }
+                        for d in &r.compact_asked {
+                            notes.push((format!("Compaction of {d} {}", if r.compacting.contains(d) { "started" } else { "not started" }), pal.text3));
+                        }
+                        for v in &r.volumes {
+                            if let (Some(a), Some(b)) = (v.free_before, v.free_after) {
+                                notes.push((format!("{} free: {} → {}", v.name, fmt::size(a), fmt::size(b)), pal.text3));
+                            }
+                        }
+                        for er in &r.errors {
+                            notes.push((format!("{}: {}", er.path, er.msg), pal.review));
+                        }
+                        let mut how = vec![if r.permanent { "deleted permanently" } else { "Recycle Bin for Windows files" }.to_string()];
+                        if r.elevated {
+                            how.push("as administrator".into());
+                        }
+                        if r.unticked > 0 {
+                            how.push(format!("{} left unticked", r.unticked));
+                        }
+                        if r.demo {
+                            how.push("demo data, nothing was deleted".into());
+                        }
+                        notes.push((how.join(" · "), pal.text3));
+                        for (n, c) in notes {
+                            ui.horizontal(|ui| {
+                                ui.add_space(26.0);
+                                ui.add(egui::Label::new(egui::RichText::new(n).font(font(11.0)).color(c)).wrap());
+                            });
+                        }
+                        ui.add_space(8.0);
+                    }
+                });
+            });
+            if demo {
+                ui.add_space(6.0);
+                modal_note(ui, &pal, Icon::Info, "Demo runs are kept only until Strata closes; nothing is written to disk.");
+            }
+            ui.add_space(14.0);
+            ui.horizontal(|ui| {
+                let any = !runs.is_empty();
+                if widgets::button(ui, &pal, Some(Icon::Copy), "Copy summary", 0, any).clicked() {
+                    copy = true;
+                }
+                if widgets::button(ui, &pal, Some(Icon::Download), "Export diagnostics", 0, true)
+                    .on_hover_text("Saves every run in detail, with app and system info, as a JSON file")
+                    .clicked()
+                {
+                    export = true;
+                }
+                ui.add_space((ui.available_width() - 70.0).max(0.0));
+                if widgets::button(ui, &pal, None, "Close", 1, true).clicked() {
+                    close = true;
+                }
+            });
+        });
+        if resp.should_close() {
+            close = true;
+        }
+        if copy {
+            let text = cleanlog::summary(self.cleanlog.runs(), offset);
+            ctx.copy_text(text);
+            self.toast("Summary copied to clipboard".into(), true);
+        }
+        if export {
+            self.export_diagnostics();
+        }
+        if close {
+            self.cleanlog.open = false;
+        }
     }
 
     fn keys_modal(&mut self, ctx: &egui::Context) {
@@ -73,6 +296,7 @@ impl StrataApp {
         let pal = self.pal;
         let mut close = false;
         let mut confirm = false;
+        let mut history = false;
         let mut follow: Option<Act> = None;
         let screen_h = ctx.content_rect().height();
         let modal = egui::Modal::new(egui::Id::unique("clean-modal"))
@@ -239,6 +463,9 @@ impl StrataApp {
                 }
                 ui.add_space(14.0);
                 ui.horizontal(|ui| {
+                    if widgets::button(ui, &pal, Some(Icon::History), "History", 0, true).on_hover_text("This and earlier cleanups in detail").clicked() {
+                        history = true;
+                    }
                     ui.add_space(ui.available_width() - 90.0);
                     if widgets::button(ui, &pal, None, "Done", 1, true).clicked() {
                         close = true;
@@ -347,7 +574,8 @@ impl StrataApp {
                 g.1 += 1;
                 if e.on {
                     g.0 += 1;
-                    g.2 += e.bytes;
+                    // what commands free is a guess; the delete button leaves it out too
+                    g.2 += if matches!(e.mode, Clean::Command) { 0 } else { e.bytes };
                 }
             }
             let all = groups.values().fold((0, 0, 0), |a, g| (a.0 + g.0, a.1 + g.1, a.2 + g.2));
@@ -541,6 +769,9 @@ impl StrataApp {
         if confirm {
             self.execute_plan();
         }
+        if history {
+            self.cleanlog.show(true);
+        }
         if close {
             self.plan = None;
         }
@@ -617,6 +848,9 @@ impl StrataApp {
                     s.excluded.remove(i);
                     rescan_insights = true;
                 }
+            }
+            if widgets::button(ui, &pal, Some(Icon::History), "Cleanup history…", 0, true).clicked() {
+                self.cleanlog.show(false);
             }
             section(ui, &pal, "About");
             ui.label(egui::RichText::new(format!("Strata {} · fonts: {} / {}", env!("CARGO_PKG_VERSION"), self.fonts.ui, self.fonts.mono)).font(font(12.0)).color(pal.text3));
@@ -733,7 +967,7 @@ fn clock(secs: f64) -> String {
 }
 
 /// A row that ticks or unticks a set of entries: a three-state checkbox, its
-/// label and "ticked of total · ticked bytes". True when clicked.
+/// label and "ticked of total · bytes ticked for deletion". True when clicked.
 fn tick_row(ui: &mut egui::Ui, pal: &crate::theme::Pal, label: &str, (on, total, bytes): (usize, usize, u64), f: egui::FontId, color: Color32) -> bool {
     let (r, resp) = ui.allocate_exact_size(vec2(ui.available_width(), 26.0), Sense::click());
     if resp.hovered() {
@@ -747,7 +981,7 @@ fn tick_row(ui: &mut egui::Ui, pal: &crate::theme::Pal, label: &str, (on, total,
     } else {
         widgets::check(ui, pal, on > 0, cb, resp.hovered());
     }
-    let stat = format!("{} of {} · {}", on, total, fmt::size(bytes));
+    let stat = if bytes > 0 { format!("{on} of {total} · {}", fmt::size(bytes)) } else { format!("{on} of {total}") };
     let sr = ui.painter().text(pos2(r.max.x - 6.0, r.center().y), Align2::RIGHT_CENTER, stat, font(11.5), pal.text3);
     widgets::text_trunc(ui, pos2(r.min.x + 30.0, r.center().y), Align2::LEFT_CENTER, label, f, color, sr.min.x - r.min.x - 42.0);
     resp.on_hover_cursor(egui::CursorIcon::PointingHand).clicked()

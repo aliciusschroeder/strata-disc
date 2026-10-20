@@ -394,7 +394,7 @@ pub struct Removed {
 }
 
 /// Where the bytes of a removed node went.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub enum Dest {
     /// Space is free on the Windows volume now.
     Freed,
@@ -431,6 +431,8 @@ pub struct CleanReport {
     pub items_removed: usize,
     /// How long the run took.
     pub ms: u64,
+    /// The full record for the cleanup history.
+    pub run: crate::cleanlog::Run,
 }
 
 impl CleanReport {
