@@ -1563,6 +1563,8 @@ impl StrataApp {
             return;
         }
         plan.running = true;
+        let progress = Arc::new(crate::cleanup::CleanProgress::default());
+        plan.progress = Some(progress.clone());
         let job = crate::cleanup::Job {
             entries: plan.entries.clone(),
             permanent: plan.permanent,
@@ -1573,6 +1575,7 @@ impl StrataApp {
             user_sid,
             now: if self.demo { strata_core::demo::NOW } else { now_min() },
             demo: self.demo,
+            progress,
         };
         let tx = self.tx.clone();
         let ctx = self.ctx.clone();
@@ -1613,6 +1616,9 @@ impl StrataApp {
             p.done = Some(rep.clone());
         }
         let mut parts = Vec::new();
+        if rep.cancelled {
+            parts.push("Stopped".to_string());
+        }
         if rep.freed > 0 {
             parts.push(format!("Freed {}", fmt::size(rep.freed)));
         }
@@ -1630,7 +1636,7 @@ impl StrataApp {
             parts.push(format!("{} command{} started", rep.commands, if rep.commands == 1 { "" } else { "s" }));
         }
         if !parts.is_empty() {
-            self.toast(parts.join(" · "), rep.errors.is_empty());
+            self.toast(parts.join(" · "), rep.errors.is_empty() && !rep.cancelled);
         }
     }
 

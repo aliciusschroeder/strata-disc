@@ -3,11 +3,15 @@
 use crate::platform;
 use crate::state::{CleanEntry, CleanReport, CompactOpt, Dest, Removed};
 use rustc_hash::{FxHashMap, FxHashSet};
+use std::sync::atomic::{AtomicBool, AtomicU64, AtomicU8, Ordering};
 use std::sync::Arc;
+use std::time::{Duration, Instant};
 use strata_core::insights::{self, Clean, Cmd};
 use strata_core::tree::{flags, Tree};
 
 struct Target {
+    /// The plan entry it comes from.
+    entry: usize,
     vol: usize,
     node: u32,
     path: String,
@@ -18,6 +22,89 @@ struct Target {
     permanent: bool,
     /// Picked for its age: skipped if it changed after this time (minutes since 1970).
     unchanged_since: Option<u32>,
+}
+
+/// Stage of a running cleanup.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Phase {
+    Preparing,
+    Deleting,
+    Commands,
+    Compacting,
+}
+
+/// Live state of a running cleanup, shared by the worker and the dialog.
+pub struct CleanProgress {
+    phase: AtomicU8,
+    /// Files and folders dealt with, and in all.
+    pub items: AtomicU64,
+    pub items_total: AtomicU64,
+    /// Planned bytes of the items dealt with, and in all.
+    pub bytes: AtomicU64,
+    pub bytes_total: AtomicU64,
+    /// Bytes of files already removed inside the items being deleted.
+    pub partial: AtomicU64,
+    /// What the items being deleted add up to: `partial` never shows more.
+    ceiling: AtomicU64,
+    /// The file or folder being deleted.
+    pub current: parking_lot::Mutex<String>,
+    pub started: Instant,
+    /// Set by the Cancel button: nothing new is started after it.
+    pub cancel: AtomicBool,
+}
+
+impl Default for CleanProgress {
+    fn default() -> Self {
+        CleanProgress {
+            phase: AtomicU8::new(Phase::Preparing as u8),
+            items: AtomicU64::new(0),
+            items_total: AtomicU64::new(0),
+            bytes: AtomicU64::new(0),
+            bytes_total: AtomicU64::new(0),
+            partial: AtomicU64::new(0),
+            ceiling: AtomicU64::new(0),
+            current: Default::default(),
+            started: Instant::now(),
+            cancel: AtomicBool::new(false),
+        }
+    }
+}
+
+impl CleanProgress {
+    pub fn phase(&self) -> Phase {
+        match self.phase.load(Ordering::Relaxed) {
+            1 => Phase::Deleting,
+            2 => Phase::Commands,
+            3 => Phase::Compacting,
+            _ => Phase::Preparing,
+        }
+    }
+    fn set_phase(&self, p: Phase) {
+        self.phase.store(p as u8, Ordering::Relaxed);
+    }
+    pub fn stopped(&self) -> bool {
+        self.cancel.load(Ordering::Relaxed)
+    }
+    fn set_current(&self, s: &str) {
+        let mut c = self.current.lock();
+        c.clear();
+        c.push_str(s);
+    }
+    /// Bytes dealt with, counting the files already gone inside the items being deleted.
+    pub fn bytes_done(&self) -> u64 {
+        let b = self.bytes.load(Ordering::Relaxed);
+        (b + self.partial.load(Ordering::Relaxed)).min(self.ceiling.load(Ordering::Relaxed).max(b))
+    }
+    /// A batch of items worth `bytes` starts.
+    fn begin(&self, bytes: u64) {
+        self.partial.store(0, Ordering::Relaxed);
+        self.ceiling.store(self.bytes.load(Ordering::Relaxed) + bytes, Ordering::Relaxed);
+    }
+    /// One item is dealt with (removed, failed or kept).
+    fn tick(&self, bytes: u64) {
+        self.items.fetch_add(1, Ordering::Relaxed);
+        self.bytes.fetch_add(bytes, Ordering::Relaxed);
+    }
 }
 
 /// Everything a confirmed plan needs, taken from the app when it starts.
@@ -33,6 +120,7 @@ pub struct Job {
     pub user_sid: Option<String>,
     pub now: u32,
     pub demo: bool,
+    pub progress: Arc<CleanProgress>,
 }
 
 /// Adds `n` to `out`, or, when something inside it must stay, everything
@@ -65,8 +153,12 @@ fn recycle_bin_of(t: &Tree, n: u32, user_sid: Option<&str>) -> Option<(u32, Opti
 
 /// Runs a confirmed plan: deletions first, then commands, one terminal per
 /// shell. When a WSL disk is compacted, the commands and the compaction run
-/// in one window, in order, so nothing runs while WSL is shut down.
+/// in one window, in order, so nothing runs while WSL is shut down. Once
+/// the job's progress is cancelled nothing new starts: no more deletions,
+/// no commands, no compaction.
 pub fn execute(job: &Job) -> CleanReport {
+    let prog = &*job.progress;
+    prog.set_phase(Phase::Preparing);
     let mut rep = CleanReport::default();
     for (&v, (g, _)) in &job.snap {
         rep.gens.insert(v, *g);
@@ -105,7 +197,15 @@ pub fn execute(job: &Job) -> CleanReport {
     let empty = FxHashSet::default();
     let mut targets: Vec<Target> = Vec::new();
     let mut cmds: Vec<Cmd> = Vec::new();
-    for e in job.entries.iter().filter(|e| e.on) {
+    // your own Recycle Bins, emptied through the shell like Explorer does: (entry, account folder)
+    let mut bins: Vec<(usize, u32)> = Vec::new();
+    // entries looked at before a stop
+    let mut prepared = vec![false; job.entries.len()];
+    for (ei, e) in job.entries.iter().enumerate().filter(|x| x.1.on) {
+        if prog.stopped() {
+            break;
+        }
+        prepared[ei] = true;
         match &e.mode {
             Clean::Command => {
                 if let Some(c) = &e.cmd {
@@ -140,21 +240,9 @@ pub fn execute(job: &Job) -> CleanReport {
         };
         let bin = if e.linux.is_none() { recycle_bin_of(t, e.node, sid) } else { None };
         match bin {
-            // your own bin: emptied through the shell, like Explorer does
+            // your own bin
             Some((_, Some(f))) if sid.is_some_and(|s| t.name(f).eq_ignore_ascii_case(s)) => {
-                let root: String = e.path.chars().take(3).collect();
-                // the bin may have grown since the scan (files just recycled)
-                let size = if job.demo { None } else { platform::recycle_bin_size(&root) };
-                let ok = if job.demo { Ok(()) } else { platform::empty_recycle_bin(&root) };
-                match ok {
-                    Ok(()) => {
-                        rep.freed += size.unwrap_or_else(|| t.exclusive_alloc(f));
-                        for &c in t.children(f) {
-                            rep.removed.push(Removed { vol: e.vol, node: c, path: t.path(c), dest: Dest::Freed });
-                        }
-                    }
-                    Err(err) => rep.errors.push((e.path.clone(), err)),
-                }
+                bins.push((ei, f));
                 continue;
             }
             // another account's bin: its files are deleted directly (needs admin);
@@ -188,7 +276,7 @@ pub fn execute(job: &Job) -> CleanReport {
         permanent |= e.linux.is_none() && e.path.to_ascii_lowercase().contains("\\$recycle.bin\\");
         for c in nodes {
             let linux = e.linux.as_ref().map(|(d, _)| (d.clone(), t.linux_path(c).unwrap_or_default()));
-            targets.push(Target { vol: e.vol, node: c, path: t.path(c), bytes: t.exclusive_alloc(c), linux, admin, permanent, unchanged_since });
+            targets.push(Target { entry: ei, vol: e.vol, node: c, path: t.path(c), bytes: t.exclusive_alloc(c), linux, admin, permanent, unchanged_since });
         }
     }
     // the same node through two entries, or one inside another: removed once
@@ -205,9 +293,50 @@ pub fn execute(job: &Job) -> CleanReport {
     // compaction only for disks something was deleted inside of
     let wsl_deleted: FxHashSet<&str> = job.entries.iter().filter(|e| e.on && e.mode != Clean::Command).filter_map(|e| e.linux.as_ref().map(|l| l.0.as_str())).collect();
     let disks: Vec<(String, String)> = job.compact.iter().filter(|c| c.on && wsl_deleted.contains(c.distro.as_str())).map(|c| (c.distro.clone(), c.vhdx.clone())).collect();
-    if job.demo {
-        std::thread::sleep(std::time::Duration::from_millis(700));
-        for t in targets {
+    let bin_of = |&(ei, f): &(usize, u32)| (&job.entries[ei], &job.snap[&job.entries[ei].vol].1, f);
+    prog.items_total.store((targets.len() + bins.len()) as u64, Ordering::Relaxed);
+    prog.bytes_total.store(targets.iter().map(|t| t.bytes).sum::<u64>() + bins.iter().map(|b| bin_of(b).1.exclusive_alloc(b.1)).sum::<u64>(), Ordering::Relaxed);
+    prog.set_phase(Phase::Deleting);
+    let mut done = vec![false; targets.len()];
+    let (mut bins_done, mut bins_emptied) = (0, 0);
+    for b in &bins {
+        if prog.stopped() {
+            break;
+        }
+        let (e, t, f) = bin_of(b);
+        let root: String = e.path.chars().take(3).collect();
+        let bytes = t.exclusive_alloc(f);
+        prog.set_current(&e.path);
+        prog.begin(bytes);
+        // the bin may have grown since the scan (files just recycled)
+        let size = if job.demo { None } else { platform::recycle_bin_size(&root) };
+        let ok = if job.demo { Ok(()) } else { platform::empty_recycle_bin(&root) };
+        match ok {
+            Ok(()) => {
+                rep.freed += size.unwrap_or(bytes);
+                bins_emptied += 1;
+                for &c in t.children(f) {
+                    rep.removed.push(Removed { vol: e.vol, node: c, path: t.path(c), dest: Dest::Freed });
+                }
+            }
+            Err(err) => rep.errors.push((e.path.clone(), err)),
+        }
+        prog.tick(bytes);
+        bins_done += 1;
+    }
+    let cmds_ran = if job.demo {
+        // nothing is deleted; paced so the progress can be followed (about two seconds)
+        let pace = Duration::from_micros((2_000_000 / targets.len().max(1) as u64).min(300_000));
+        let start = Instant::now();
+        for (i, t) in targets.iter().enumerate() {
+            if prog.stopped() {
+                break;
+            }
+            prog.set_current(&t.path);
+            prog.begin(t.bytes);
+            if let Some(wait) = (pace * (i as u32 + 1)).checked_sub(start.elapsed()) {
+                std::thread::sleep(wait);
+            }
             let dest = match &t.linux {
                 Some((d, _)) => {
                     rep.add_wsl(d, t.bytes);
@@ -222,29 +351,77 @@ pub fn execute(job: &Job) -> CleanReport {
                     Dest::Recycled
                 }
             };
-            rep.removed.push(Removed { vol: t.vol, node: t.node, path: t.path, dest });
+            rep.removed.push(Removed { vol: t.vol, node: t.node, path: t.path.clone(), dest });
+            prog.tick(t.bytes);
+            done[i] = true;
         }
-        rep.commands = cmds.len();
-        rep.compacting = disks.into_iter().map(|d| d.0).collect();
-        return rep;
+        if !prog.stopped() {
+            rep.commands = cmds.len();
+            rep.compacting = disks.into_iter().map(|d| d.0).collect();
+        }
+        !prog.stopped()
+    } else {
+        delete(job, &targets, &mut done, elevated, &mut rep);
+        !prog.stopped() && run_commands(cmds, disks, prog, &mut rep)
+    };
+    // what a stop left untouched or half done
+    let mut half: FxHashSet<usize> = targets.iter().zip(&done).filter(|x| !*x.1).map(|x| x.0.entry).collect();
+    half.extend(bins[bins_done..].iter().map(|b| b.0));
+    for (ei, e) in job.entries.iter().enumerate().filter(|x| x.1.on) {
+        if !prepared[ei] || half.contains(&ei) || (e.mode == Clean::Command && !cmds_ran) {
+            rep.skipped.push(e.label.clone());
+        }
     }
+    rep.items = targets.len() + bins.len();
+    rep.items_done = done.iter().filter(|d| **d).count() + bins_done;
+    let gone: FxHashSet<(usize, u32)> = rep.removed.iter().filter(|r| r.dest != Dest::Gone).map(|r| (r.vol, r.node)).collect();
+    rep.items_removed = targets.iter().filter(|t| gone.contains(&(t.vol, t.node))).count() + bins_emptied;
+    rep.cancelled = prog.stopped() && !rep.skipped.is_empty();
+    rep.ms = prog.started.elapsed().as_millis() as u64;
+    rep
+}
+
+/// Deletes the targets on Windows and inside WSL, marking each one dealt with.
+fn delete(job: &Job, targets: &[Target], done: &mut [bool], elevated: bool, rep: &mut CleanReport) {
+    let prog = &*job.progress;
     // WSL deletions grouped per distro
-    let mut by_distro: FxHashMap<String, Vec<&Target>> = FxHashMap::default();
-    let mut win_perm: Vec<&Target> = Vec::new();
-    let mut win_bin: Vec<&Target> = Vec::new();
-    for t in &targets {
+    let mut by_distro: FxHashMap<String, Vec<usize>> = FxHashMap::default();
+    let mut win_perm: Vec<usize> = Vec::new();
+    let mut win_bin: Vec<usize> = Vec::new();
+    for (i, t) in targets.iter().enumerate() {
         match &t.linux {
-            Some((d, _)) => by_distro.entry(d.clone()).or_default().push(t),
-            None if t.admin && !elevated => rep.errors.push((t.path.clone(), "needs administrator rights (restart Strata as admin)".into())),
-            None if job.permanent || t.permanent => win_perm.push(t),
-            None => win_bin.push(t),
+            Some((d, _)) => by_distro.entry(d.clone()).or_default().push(i),
+            None if t.admin && !elevated => {
+                rep.errors.push((t.path.clone(), "needs administrator rights (restart Strata as admin)".into()));
+                prog.tick(t.bytes);
+                done[i] = true;
+            }
+            None if job.permanent || t.permanent => win_perm.push(i),
+            None => win_bin.push(i),
         }
     }
     for (distro, list) in by_distro {
+        if prog.stopped() {
+            break;
+        }
         // age picks are checked again inside the distro before they go
-        let paths: Vec<(String, Option<i64>)> = list.iter().map(|t| (t.linux.as_ref().unwrap().1.clone(), t.unchanged_since.map(|m| m as i64 * 60 + 59))).collect();
-        let res = platform::wsl_rm(&distro, &paths);
-        for t in list {
+        let paths: Vec<(String, Option<i64>)> =
+            list.iter().map(|&i| (targets[i].linux.as_ref().unwrap().1.clone(), targets[i].unchanged_since.map(|m| m as i64 * 60 + 59))).collect();
+        prog.set_current(&targets[list[0]].path);
+        prog.begin(list.iter().map(|&i| targets[i].bytes).sum());
+        // the helper answers in order: the next path is the one being deleted
+        let mut next = 0;
+        let res = platform::wsl_rm(&distro, &paths, &prog.cancel, &mut |_| {
+            if let Some(&i) = list.get(next) {
+                prog.tick(targets[i].bytes);
+            }
+            next += 1;
+            if let Some(&i) = list.get(next) {
+                prog.set_current(&targets[i].path);
+            }
+        });
+        for &i in &list {
+            let t = &targets[i];
             let lp = &t.linux.as_ref().unwrap().1;
             match res.iter().find(|(p, _)| p == lp).map(|x| &x.1) {
                 Some(Ok(freed)) => {
@@ -252,52 +429,82 @@ pub fn execute(job: &Job) -> CleanReport {
                     rep.removed.push(Removed { vol: t.vol, node: t.node, path: t.path.clone(), dest: Dest::InsideWsl });
                 }
                 Some(Err(e)) => rep.errors.push((t.path.clone(), e.clone())),
-                None => rep.errors.push((t.path.clone(), "no answer from WSL".into())),
+                // never handed over: stopped before
+                None => continue,
             }
+            done[i] = true;
         }
     }
     for (list, permanent) in [(win_perm, true), (win_bin, false)] {
-        if list.is_empty() {
-            continue;
-        }
-        // a path that is not there is reported, never counted as cleaned
-        let (list, missing): (Vec<&Target>, Vec<&Target>) = list.into_iter().partition(|t| platform::exists_exact(&t.path));
-        for t in missing {
-            rep.errors.push((t.path.clone(), "not found; it was moved or deleted in the meantime".into()));
-            rep.removed.push(Removed { vol: t.vol, node: t.node, path: t.path.clone(), dest: Dest::Gone });
-        }
-        // picked for being old, but written to since the scan: kept
-        let mut old = Vec::with_capacity(list.len());
-        for t in list {
-            match t.unchanged_since.map(|m| platform::changed_after(&t.path, m, 200_000)) {
-                None | Some(Ok(false)) => old.push(t),
-                Some(Ok(true)) => rep.errors.push((t.path.clone(), "changed since the scan, so it is no longer old; kept".into())),
-                Some(Err(why)) => rep.errors.push((t.path.clone(), format!("{why}; kept"))),
-            }
-        }
-        let list = old;
-        if list.is_empty() {
-            continue;
-        }
-        let paths: Vec<String> = list.iter().map(|t| t.path.clone()).collect();
-        let mut res = if permanent { platform::delete_permanent(&paths) } else { platform::recycle(&paths) };
-        res.resize(list.len(), Some("no result from Windows".into()));
-        for (t, r) in list.iter().zip(res) {
-            let gone = r.is_none() || !platform::exists_exact(&t.path);
-            if gone {
-                if permanent {
-                    rep.freed += t.bytes;
+        // in batches of about half a second or more: quick to stop, few calls
+        let (mut at, mut batch) = (0, 4);
+        while at < list.len() && !prog.stopped() {
+            let chunk = &list[at..(at + batch).min(list.len())];
+            at += chunk.len();
+            let started = Instant::now();
+            prog.set_current(&targets[chunk[0]].path);
+            prog.begin(chunk.iter().map(|&i| targets[i].bytes).sum());
+            let mut go = Vec::with_capacity(chunk.len());
+            for &i in chunk {
+                let t = &targets[i];
+                // a path that is not there is reported, never counted as cleaned
+                if !platform::exists_exact(&t.path) {
+                    rep.errors.push((t.path.clone(), "not found; it was moved or deleted in the meantime".into()));
+                    rep.removed.push(Removed { vol: t.vol, node: t.node, path: t.path.clone(), dest: Dest::Gone });
                 } else {
-                    rep.recycled += t.bytes;
+                    // picked for being old, but written to since the scan: kept
+                    match t.unchanged_since.map(|m| platform::changed_after(&t.path, m, 200_000)) {
+                        None | Some(Ok(false)) => {
+                            go.push(i);
+                            continue;
+                        }
+                        Some(Ok(true)) => rep.errors.push((t.path.clone(), "changed since the scan, so it is no longer old; kept".into())),
+                        Some(Err(why)) => rep.errors.push((t.path.clone(), format!("{why}; kept"))),
+                    }
                 }
-                rep.removed.push(Removed { vol: t.vol, node: t.node, path: t.path.clone(), dest: if permanent { Dest::Freed } else { Dest::Recycled } });
-            } else if let Some(e) = r {
-                rep.errors.push((t.path.clone(), e));
+                prog.tick(t.bytes);
+                done[i] = true;
+            }
+            if !go.is_empty() {
+                let paths: Vec<String> = go.iter().map(|&i| targets[i].path.clone()).collect();
+                let mut res =
+                    if permanent { platform::delete_permanent_ex(&paths, &prog.cancel, &prog.partial) } else { platform::recycle(&paths).into_iter().map(Some).collect() };
+                res.resize(go.len(), Some(Some("no result from Windows".into())));
+                for (&i, r) in go.iter().zip(res) {
+                    // None: stopped before it was started
+                    let Some(r) = r else { continue };
+                    let t = &targets[i];
+                    if r.is_none() || !platform::exists_exact(&t.path) {
+                        if permanent {
+                            rep.freed += t.bytes;
+                        } else {
+                            rep.recycled += t.bytes;
+                        }
+                        rep.removed.push(Removed { vol: t.vol, node: t.node, path: t.path.clone(), dest: if permanent { Dest::Freed } else { Dest::Recycled } });
+                    } else if let Some(e) = r {
+                        rep.errors.push((t.path.clone(), e));
+                    }
+                    prog.tick(t.bytes);
+                    done[i] = true;
+                }
+            }
+            match started.elapsed().as_millis() {
+                0..250 => batch = (batch * 2).min(256),
+                1000.. => batch = (batch / 2).max(1),
+                _ => {}
             }
         }
     }
+}
+
+/// Starts the plan's commands and the compaction. False when a stop came first.
+fn run_commands(mut cmds: Vec<Cmd>, disks: Vec<(String, String)>, prog: &CleanProgress, rep: &mut CleanReport) -> bool {
+    prog.set_phase(Phase::Commands);
     // links (steam://uninstall/…) open one by one; the app behind them asks itself
     for c in cmds.iter().filter(|c| c.shell == "url") {
+        if prog.stopped() {
+            return false;
+        }
         match platform::run_command(c) {
             Ok(()) => rep.commands += 1,
             Err(e) => rep.errors.push((c.text.clone(), e)),
@@ -321,6 +528,9 @@ pub fn execute(job: &Job) -> CleanReport {
     };
     if disks.is_empty() && late.is_empty() {
         for ((shell, admin), texts) in groups {
+            if prog.stopped() {
+                return false;
+            }
             let joined = if shell.starts_with("wsl:") { wsl_body(&texts) } else { ps_body(&texts) };
             if let Err(err) = platform::run_command(&Cmd { text: joined, shell, admin }) {
                 rep.errors.push((texts.join("; "), err));
@@ -328,7 +538,7 @@ pub fn execute(job: &Job) -> CleanReport {
             }
             rep.commands += texts.len();
         }
-        return rep;
+        return true;
     }
     // WSL and Docker Desktop get shut down: everything runs in one window, in order,
     // so nothing is cut off and the disks are compacted after the space is freed
@@ -360,8 +570,12 @@ pub fn execute(job: &Job) -> CleanReport {
     }
     let names: Vec<String> = disks.iter().map(|d| d.0.clone()).collect();
     if !disks.is_empty() {
+        prog.set_phase(Phase::Compacting);
         ps.push_str(&format!("Write-Host ''; Write-Host {} -ForegroundColor Cyan\n", insights::ps_single_quoted(&format!("> compacting {}", names.join(", ")))));
         ps.push_str(&insights::compact_script_all(&disks));
+    }
+    if prog.stopped() {
+        return false;
     }
     let admin = !disks.is_empty() || cmds.iter().any(|c| c.admin);
     match platform::run_command(&Cmd { text: ps, shell: "powershell".into(), admin }) {
@@ -371,7 +585,7 @@ pub fn execute(job: &Job) -> CleanReport {
         }
         Err(e) => rep.errors.push((if disks.is_empty() { "commands".into() } else { "compacting the WSL disk".into() }, e)),
     }
-    rep
+    true
 }
 
 /// Sampled then full hashing (within a read budget) of size-matched files,
@@ -542,7 +756,7 @@ mod tests {
         snap.insert(0, (1u64, t.clone()));
         let mut k = FxHashMap::default();
         k.insert(0, Arc::new(keep.iter().copied().collect::<FxHashSet<u32>>()));
-        Job { entries, permanent, compact: vec![], snap, keep: k, disks: vec![], user_sid: sid.map(String::from), now: NOW, demo: true }
+        Job { entries, permanent, compact: vec![], snap, keep: k, disks: vec![], user_sid: sid.map(String::from), now: NOW, demo: true, progress: Default::default() }
     }
 
     fn removed(rep: &CleanReport) -> Vec<String> {
@@ -610,6 +824,72 @@ mod tests {
         j.disks = vec!["C:\\Distros\\ext4.vhdx".into()];
         let rep = execute(&j);
         assert_eq!(removed(&rep), vec!["C:\\Distros\\notes.txt".to_string()]);
+    }
+
+    fn temp_tree(n: usize) -> Arc<Tree> {
+        let mut b = TreeBuilder::new(true);
+        let root = b.push(NONE, "C:", flags::DIR | flags::FS_ROOT, 0, 0, 0);
+        b.root = root;
+        let temp = b.push(root, "Temp", flags::DIR, 0, 0, 0);
+        for i in 0..n {
+            b.push(temp, &format!("f{i}.tmp"), 0, 4096, 4096, NOW - 30 * DAY);
+        }
+        Arc::new(b.finalize(TreeInfo { root_path: "C:\\".into(), ..Default::default() }))
+    }
+
+    #[test]
+    fn a_stop_before_the_start_removes_nothing() {
+        let t = temp_tree(3);
+        let mut cmd = entry(&t, "Temp", Clean::Command, true);
+        cmd.cmd = Some(Cmd { text: "echo hi".into(), shell: "powershell".into(), admin: false });
+        cmd.label = "a command".into();
+        let j = job(&t, vec![entry(&t, "Temp\\f0.tmp", Clean::Delete, true), cmd], &[], true, None);
+        j.progress.cancel.store(true, Ordering::Relaxed);
+        let rep = execute(&j);
+        assert!(rep.removed.is_empty() && rep.cancelled && rep.commands == 0);
+        assert_eq!(rep.skipped, vec!["Temp\\f0.tmp".to_string(), "a command".to_string()]);
+    }
+
+    #[test]
+    fn a_stop_midway_keeps_the_rest_and_reports_what_went() {
+        let t = temp_tree(4);
+        let entries: Vec<CleanEntry> = (0..4).map(|i| entry(&t, &format!("Temp\\f{i}.tmp"), Clean::Delete, true)).collect();
+        let j = job(&t, entries, &[], true, None);
+        let p = j.progress.clone();
+        // stop while the second item is on its way (demo items take 300 ms each)
+        let w = std::thread::spawn(move || {
+            while p.items.load(Ordering::Relaxed) < 1 {
+                std::thread::sleep(Duration::from_millis(2));
+            }
+            p.cancel.store(true, Ordering::Relaxed);
+        });
+        let rep = execute(&j);
+        w.join().unwrap();
+        assert_eq!(removed(&rep), vec!["C:\\Temp\\f0.tmp".to_string(), "C:\\Temp\\f1.tmp".to_string()]);
+        assert!(rep.cancelled);
+        assert_eq!((rep.items, rep.items_done, rep.items_removed), (4, 2, 2));
+        assert_eq!(rep.skipped, vec!["Temp\\f2.tmp".to_string(), "Temp\\f3.tmp".to_string()]);
+        assert_eq!(rep.freed, 2 * 4096);
+        assert_eq!(j.progress.bytes_done(), 2 * 4096);
+    }
+
+    /// Stopped before it starts, a permanent delete leaves the folder alone;
+    /// otherwise it counts the bytes it removes as it goes.
+    #[cfg(windows)]
+    #[test]
+    fn permanent_deletes_stop_and_count() {
+        let base = std::env::temp_dir().join(format!("strata-stop-{}", std::process::id()));
+        std::fs::create_dir_all(base.join("a\\b")).unwrap();
+        std::fs::write(base.join("a\\b\\x.bin"), vec![1u8; 5000]).unwrap();
+        std::fs::write(base.join("a\\y.bin"), vec![1u8; 3000]).unwrap();
+        let p = base.join("a").to_string_lossy().into_owned();
+        let removed = AtomicU64::new(0);
+        assert_eq!(platform::delete_permanent_ex(std::slice::from_ref(&p), &AtomicBool::new(true), &removed), vec![None]);
+        assert!(base.join("a\\b\\x.bin").exists());
+        assert_eq!(platform::delete_permanent_ex(std::slice::from_ref(&p), &AtomicBool::new(false), &removed), vec![Some(None)]);
+        assert!(!base.join("a").exists());
+        assert_eq!(removed.load(Ordering::Relaxed), 8000);
+        let _ = std::fs::remove_dir_all(&base);
     }
 
     /// Real files, a real folder scan: only what was reviewed goes, next to a

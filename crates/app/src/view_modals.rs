@@ -119,7 +119,14 @@ impl StrataApp {
             if let Some(done) = plan.done.clone() {
                 let wsl: u64 = done.wsl.iter().map(|x| x.1).sum();
                 let total = done.freed + done.recycled + wsl;
-                let headline = if total > 0 {
+                let removed = done.removed.iter().filter(|r| r.dest != Dest::Gone).count();
+                let headline = if done.cancelled {
+                    let mut h = format!("Stopped after {} of {}", fmt::count(done.items_done as u64), fmt::count_of(done.items as u64, "item", "items"));
+                    if total > 0 {
+                        h.push_str(&format!(" · {} {}", if done.recycled > 0 { "cleaned" } else { "freed" }, fmt::size(total)));
+                    }
+                    h
+                } else if total > 0 {
                     format!("Cleaned {}", fmt::size(total))
                 } else if done.commands > 0 {
                     if demo {
@@ -129,14 +136,26 @@ impl StrataApp {
                     }
                 } else {
                     // hard links and empty files go without freeing bytes
-                    match done.removed.iter().filter(|r| r.dest != Dest::Gone).count() {
+                    match removed {
                         0 => "Nothing was removed".to_string(),
                         n => format!("Removed {}", fmt::count_of(n as u64, "item", "items")),
                     }
                 };
-                let ok = done.errors.is_empty();
-                ui.label(egui::RichText::new(headline).font(font_semi(22.0)).color(if ok { pal.safe } else { pal.text }));
+                let ok = done.errors.is_empty() && !done.cancelled;
+                ui.add(
+                    egui::Label::new(egui::RichText::new(headline).font(font_semi(if done.cancelled { 19.0 } else { 22.0 })).color(if ok { pal.safe } else { pal.text })).wrap(),
+                );
+                if done.items > 0 {
+                    let mut stat = vec![format!("took {}", fmt::duration_ms(done.ms)), fmt::count_of(done.items_removed as u64, "item", "items")];
+                    if total > 0 {
+                        stat.push(fmt::size(total));
+                    }
+                    ui.label(egui::RichText::new(stat.join(" · ")).font(font(12.0)).color(pal.text3));
+                }
                 ui.add_space(4.0);
+                if done.cancelled {
+                    modal_note(ui, &pal, Icon::Info, "Stopped at your request: nothing more was deleted, and no commands or compaction were started.");
+                }
                 if done.freed > 0 {
                     let drive = self.vols.get(cur).map(|v| v.name.clone()).unwrap_or_default();
                     modal_note(ui, &pal, Icon::Check, &format!("{} of space freed on {drive}.", fmt::size(done.freed)));
@@ -200,6 +219,15 @@ impl StrataApp {
                         ),
                     );
                 }
+                if !done.skipped.is_empty() {
+                    ui.add_space(6.0);
+                    ui.label(egui::RichText::new(format!("Not done ({}):", done.skipped.len())).font(font_semi(12.5)).color(pal.text2));
+                    egui::ScrollArea::vertical().id_salt("skipped").max_height(110.0).show(ui, |ui| {
+                        for l in &done.skipped {
+                            ui.label(egui::RichText::new(l).font(font(11.5)).color(pal.text3));
+                        }
+                    });
+                }
                 if !done.errors.is_empty() {
                     ui.add_space(6.0);
                     ui.label(egui::RichText::new(format!("{} could not be removed:", plural(done.errors.len(), "item", "items"))).font(font_semi(12.5)).color(pal.review));
@@ -259,6 +287,11 @@ impl StrataApp {
                         confirm = true;
                     }
                 });
+                return;
+            }
+            // ---------------- running
+            if let Some(p) = plan.progress.clone().filter(|_| plan.running && plan.kind != PlanKind::Command) {
+                progress_view(ui, &pal, &p);
                 return;
             }
             // ---------------- deletions and commands
@@ -625,6 +658,78 @@ impl StrataApp {
 
 fn plural(n: usize, one: &str, many: &str) -> String {
     format!("{n} {}", if n == 1 { one } else { many })
+}
+
+/// Progress of a running cleanup with its Cancel button.
+fn progress_view(ui: &mut egui::Ui, pal: &crate::theme::Pal, p: &crate::cleanup::CleanProgress) {
+    use crate::cleanup::Phase;
+    use std::sync::atomic::Ordering::Relaxed;
+    ui.ctx().request_repaint_after(std::time::Duration::from_millis(100));
+    let stopping = p.stopped();
+    let (items, items_total) = (p.items.load(Relaxed), p.items_total.load(Relaxed));
+    let (bytes, bytes_total) = (p.bytes_done(), p.bytes_total.load(Relaxed));
+    let phase = match p.phase() {
+        _ if stopping => "Stopping…",
+        Phase::Preparing => "Preparing…",
+        Phase::Deleting => "Deleting…",
+        Phase::Commands => "Starting commands…",
+        Phase::Compacting => "Starting the compaction…",
+    };
+    ui.label(egui::RichText::new(phase).font(font_semi(15.0)).color(pal.text));
+    ui.add_space(10.0);
+    let frac = |a: u64, b: u64| if b > 0 { a as f32 / b as f32 } else { 0.0 };
+    let (r, _) = ui.allocate_exact_size(vec2(ui.available_width(), 8.0), Sense::hover());
+    widgets::bar(ui.painter(), r, if bytes_total > 0 { frac(bytes, bytes_total) } else { frac(items, items_total) }, if stopping { pal.text3 } else { pal.accent }, pal.bar_bg);
+    ui.add_space(3.0);
+    let (r, _) = ui.allocate_exact_size(vec2(ui.available_width(), 3.0), Sense::hover());
+    widgets::bar(ui.painter(), r, frac(items, items_total), with_alpha(pal.accent, 0.55), with_alpha(pal.bar_bg, 0.5));
+    ui.add_space(4.0);
+    let (r, _) = ui.allocate_exact_size(vec2(ui.available_width(), 16.0), Sense::hover());
+    if bytes_total > 0 {
+        ui.painter().text(r.left_center(), Align2::LEFT_CENTER, format!("{} of {}", fmt::size(bytes), fmt::size(bytes_total)), font_semi(12.5), pal.text2);
+    }
+    if items_total > 0 {
+        ui.painter().text(r.right_center(), Align2::RIGHT_CENTER, format!("{} of {}", fmt::count(items), fmt::count_of(items_total, "item", "items")), font(12.5), pal.text2);
+    }
+    ui.add_space(8.0);
+    let current = p.current.lock().clone();
+    let (r, _) = ui.allocate_exact_size(vec2(ui.available_width(), 16.0), Sense::hover());
+    if !current.is_empty() {
+        icons::paint(ui.painter(), Rect::from_min_size(r.min, vec2(14.0, 14.0)), Icon::Trash, pal.text3);
+        let short = widgets::middle_ellipsis(ui, &current, &font(11.5), r.width() - 22.0);
+        ui.painter().text(pos2(r.min.x + 22.0, r.center().y), Align2::LEFT_CENTER, short, font(11.5), pal.text3);
+    }
+    ui.add_space(4.0);
+    // a rough rate and time left once there is something to go by
+    let secs = p.started.elapsed().as_secs_f64();
+    let mut line = vec![format!("{} elapsed", clock(secs))];
+    if secs > 1.5 && bytes > 0 && bytes < bytes_total && !stopping {
+        let rate = bytes as f64 / secs;
+        line.push(format!("{}/s", fmt::size(rate as u64)));
+        line.push(format!("about {} left", clock((bytes_total - bytes) as f64 / rate)));
+    }
+    ui.label(egui::RichText::new(line.join(" · ")).font(font(11.5)).color(pal.text3));
+    ui.add_space(14.0);
+    ui.horizontal(|ui| {
+        ui.add_space((ui.available_width() - 110.0).max(0.0));
+        if stopping {
+            let (r, _) = ui.allocate_exact_size(vec2(18.0, 18.0), Sense::hover());
+            icons::spinner(ui.painter(), r, pal.text3, ui.input(|i| i.time));
+            ui.label(egui::RichText::new("Stopping…").font(font(13.0)).color(pal.text2));
+        } else if widgets::button(ui, pal, None, "Cancel", 0, true).on_hover_text("Stop after the files being deleted now; nothing else is started").clicked() {
+            p.cancel.store(true, Relaxed);
+        }
+    });
+}
+
+/// "0:07", "12:30", "1:02:03".
+fn clock(secs: f64) -> String {
+    let s = secs.max(0.0).round() as u64;
+    if s >= 3600 {
+        format!("{}:{:02}:{:02}", s / 3600, s / 60 % 60, s % 60)
+    } else {
+        format!("{}:{:02}", s / 60, s % 60)
+    }
 }
 
 /// A row that ticks or unticks a set of entries: a three-state checkbox, its
