@@ -171,6 +171,10 @@ pub struct Insight {
     pub link: Option<(String, String)>,
     /// Ranking score (bytes adjusted by safety).
     pub score: f64,
+    /// The WSL distro this card is about; None for Windows cards and for
+    /// cards that mix Windows and WSL items.
+    #[serde(default)]
+    pub distro: Option<String>,
 }
 
 impl Insight {
@@ -219,6 +223,19 @@ pub struct Env {
     pub large_file: u64,
     /// Installed Steam games from the library manifests (read by the app).
     pub games: Vec<Game>,
+    /// Whether WSL items get cards of their own or share them with Windows items.
+    pub wsl_cards: WslCards,
+}
+
+/// How insight cards treat items inside WSL distros.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash, Serialize, Deserialize)]
+pub enum WslCards {
+    /// One card for the Windows items and one per distro (`<id>@wsl:<distro>`).
+    #[default]
+    Separate,
+    /// One card per kind for Windows and WSL items together. Cards about WSL
+    /// itself (Category::Wsl) stay one per distro.
+    Merged,
 }
 
 /// One installed Steam game, from `steamapps/appmanifest_<appid>.acf`.
@@ -600,6 +617,16 @@ impl<'a> Ctx<'a> {
         it
     }
 
+    /// Which side of the machine an item is on: None on Windows, the distro
+    /// inside WSL. The unused space trapped in a WSL disk is the .vhdx file's,
+    /// so it counts as Windows space.
+    fn side(&self, node: u32) -> Option<String> {
+        if self.t.node(node).flags & flags::SLACK != 0 {
+            return None;
+        }
+        self.distro_of(node)
+    }
+
     fn distro_of(&self, node: u32) -> Option<String> {
         if self.t.info.linux {
             return Some(self.t.info.label.clone());
@@ -955,50 +982,46 @@ impl<'a> Ctx<'a> {
                 continue;
             }
             items.sort_by(|a, b| b.bytes.cmp(&a.bytes).then(b.size.cmp(&a.size)));
-            let bytes: u64 = items.iter().map(|i| i.bytes).sum();
-            let size: u64 = items.iter().map(|i| i.size).sum();
-            if size < min && g.safety != Safety::Info {
-                continue;
-            }
-            let summary = group_summary(g, &items, self.env.now);
-            let linux_shell = items.first().and_then(|i| self.distro_of(i.node)).map(|d| format!("wsl:{d}"));
-            let shell = match (&linux_shell, g.cat) {
-                (Some(l), Category::Wsl) => l.clone(),
-                _ => g.shell.to_string(),
-            };
-            let cmd = g.cmd.map(|c| Cmd { text: c.to_string(), shell: shell.clone(), admin: g.admin });
-            out.push(Insight {
+            let mut ins = Insight {
                 id: g.id.to_string(),
                 title: g.title.to_string(),
-                summary,
+                summary: String::new(),
                 what: g.what.to_string(),
                 how: g.how.to_string(),
                 category: g.cat,
                 safety: g.safety,
-                bytes,
+                bytes: 0,
                 items,
-                cmd,
+                cmd: g.cmd.map(|c| Cmd { text: c.to_string(), shell: g.shell.to_string(), admin: g.admin }),
                 link: g.link.map(|(a, b)| (a.to_string(), b.to_string())),
                 score: 0.0,
-            });
-        }
-        out.append(&mut self.extra);
-        if self.docker_desktop {
-            // With Docker Desktop's WSL integration the distro's `docker` talks to
-            // Docker Desktop, so /var/lib/docker belongs to a separate engine.
-            for i in out.iter_mut().filter(|i| i.id == "docker-linux") {
-                i.title = "Leftover Docker Engine data inside WSL".into();
-                i.what = "Data of a Docker Engine installed inside the distro. Docker Desktop is installed too, and the `docker` command in WSL talks to Docker Desktop, so this engine is usually a leftover.".into();
-                i.how = "Check with `systemctl is-active docker`. If it is inactive: `apt purge docker-ce docker-ce-cli containerd.io`, then delete /var/lib/docker and /var/lib/containerd. Running `docker system prune` here would prune Docker Desktop instead.".into();
-                i.cmd = None;
-                for it in i.items.iter_mut() {
+                distro: None,
+            };
+            if gid == "docker-linux" && self.docker_desktop {
+                // With Docker Desktop's WSL integration the distro's `docker` talks to
+                // Docker Desktop, so /var/lib/docker belongs to a separate engine.
+                ins.title = "Leftover Docker Engine data".into();
+                ins.what = "Data of a Docker Engine installed inside the distro. Docker Desktop is installed too, and the `docker` command in WSL talks to Docker Desktop, so this engine is usually a leftover.".into();
+                ins.how = "Check with `systemctl is-active docker`. If it is inactive: `apt purge docker-ce docker-ce-cli containerd.io`, then delete /var/lib/docker and /var/lib/containerd. Running `docker system prune` here would prune Docker Desktop instead.".into();
+                ins.cmd = None;
+                for it in ins.items.iter_mut() {
                     it.cmd = None;
                     it.clean = Clean::Delete;
                     it.selected = false;
                     it.note = "only if the engine above is not in use".into();
                 }
             }
+            for mut p in self.split(ins) {
+                let size: u64 = p.items.iter().map(|i| i.size).sum();
+                if size < min && g.safety != Safety::Info {
+                    continue;
+                }
+                p.bytes = p.items.iter().map(|i| i.bytes).sum();
+                p.summary = group_summary(g, &p.items, self.env.now);
+                out.push(p);
+            }
         }
+        out.append(&mut self.extra);
         for i in out.iter_mut() {
             let w = match i.safety {
                 Safety::Safe => 1.0,
@@ -1010,6 +1033,61 @@ impl<'a> Ctx<'a> {
         }
         out.sort_by(|a, b| b.score.partial_cmp(&a.score).unwrap_or(std::cmp::Ordering::Equal));
         Analysis { insights: out, known: self.known, ms: 0 }
+    }
+
+    /// Cuts a card into the cards `Env::wsl_cards` asks for. Separate: the
+    /// Windows items keep the card's id and each distro's items get a card
+    /// `<id>@wsl:<distro>`. Merged: one card where WSL items say where they
+    /// are; when sides mix, the card's command moves to the items that need it
+    /// in each item's own shell, so a Linux command never runs in PowerShell or
+    /// the other way round. Cards about WSL itself (Category::Wsl) are one per
+    /// distro either way. Bytes and summary are left to the caller.
+    fn split(&self, mut ins: Insight) -> Vec<Insight> {
+        let sides: Vec<Option<String>> = ins.items.iter().map(|i| self.side(i.node)).collect();
+        let mut kinds: Vec<Option<String>> = sides.clone();
+        kinds.sort();
+        kinds.dedup();
+        if kinds.is_empty() {
+            return vec![ins];
+        }
+        let separate = ins.category == Category::Wsl || self.env.wsl_cards == WslCards::Separate;
+        if !separate && kinds.len() > 1 {
+            let cmd = if ins.cmd.as_ref().is_some_and(|c| c.shell != "url") { ins.cmd.take() } else { None };
+            for (it, side) in ins.items.iter_mut().zip(&sides) {
+                if let Some(c) = cmd.as_ref().filter(|_| it.clean == Clean::Command && it.cmd.is_none()) {
+                    it.cmd = Some(Cmd { shell: shell_of(side), ..c.clone() });
+                }
+                if let Some(d) = side.as_ref().filter(|_| !it.note.contains("WSL")) {
+                    it.note = if it.note.is_empty() { format!("WSL {d}") } else { format!("WSL {d} · {}", it.note) };
+                }
+            }
+            ins.how = with_space_note(&ins.how);
+            return vec![ins];
+        }
+        let items = std::mem::take(&mut ins.items);
+        kinds
+            .into_iter()
+            .map(|side| {
+                let mut p = ins.clone();
+                p.items = items.iter().zip(&sides).filter(|(_, s)| **s == side).map(|(i, _)| i.clone()).collect();
+                if let Some(c) = p.cmd.as_mut().filter(|c| c.shell != "url") {
+                    c.shell = shell_of(&side);
+                }
+                if let Some(d) = side {
+                    if separate {
+                        p.id = format!("{}@wsl:{d}", ins.id);
+                    }
+                    p.title = format!("{} · WSL {d}", ins.title);
+                    // Windows settings pages say nothing about a distro
+                    p.link = None;
+                    if p.category != Category::Wsl {
+                        p.how = with_space_note(&p.how);
+                    }
+                    p.distro = Some(d);
+                }
+                p
+            })
+            .collect()
     }
 
     // ------------------------------------------------------------------
@@ -1029,8 +1107,18 @@ impl<'a> Ctx<'a> {
     }
 
     fn push(&mut self, ins: Insight) {
-        if ins.bytes > 0 || ins.safety == Safety::Info || !ins.items.is_empty() {
-            self.extra.push(ins);
+        self.push_split(ins, |_, _| {});
+    }
+
+    /// Adds a special analyzer's card, cut per side as `split` does; `fill`
+    /// recomputes what depends on the items (bytes, summary) for each card.
+    fn push_split(&mut self, ins: Insight, fill: impl Fn(&Self, &mut Insight)) {
+        if ins.bytes == 0 && ins.safety != Safety::Info && ins.items.is_empty() {
+            return;
+        }
+        for mut p in self.split(ins) {
+            fill(self, &mut p);
+            self.extra.push(p);
         }
     }
 
@@ -1048,6 +1136,7 @@ impl<'a> Ctx<'a> {
             cmd: None,
             link: None,
             score: 0.0,
+            distro: None,
         }
     }
 
@@ -1088,6 +1177,7 @@ impl<'a> Ctx<'a> {
                 let graft = t.grafts.iter().find(|g| g.container == id);
                 let mut ins = self.mk("wsl-disk", format!("WSL disk: {}", d.name), Category::Wsl, Safety::Info, kb::WSL_DISK_WHAT, "");
                 ins.id = format!("wsl-disk:{}", d.name);
+                ins.distro = Some(d.name.clone());
                 let sparse = d.sparse.unwrap_or(nd.flags & flags::SPARSE != 0);
                 if let Some(g) = graft {
                     // the unused-space node grows when Strata deletes inside the distro
@@ -1148,6 +1238,7 @@ impl<'a> Ctx<'a> {
                         "Export it to an archive first if you may need it again, then unregister it; `wsl --unregister` deletes the virtual disk.",
                     );
                     st.id = format!("wsl-stale:{}", d.name);
+                    st.distro = Some(d.name.clone());
                     let mut it = self.item(id, Clean::Command, d.name.clone(), format!("last used {}", fmt::age(nd.mtime, self.env.now)), false);
                     it.cmd = Some(Cmd {
                         // a dated archive name never overwrites an earlier backup
@@ -1214,8 +1305,10 @@ impl<'a> Ctx<'a> {
                     kb::WSL_ORPHAN_WHAT,
                     "If `wsl -l -v` does not list a distro using this file, it is a leftover from an uninstalled or unregistered distro. You can import it back with `wsl --import-in-place <Name> <path>` or delete it.",
                 );
-                ins.id = format!("wsl-orphan:{id}");
-                let it = self.item(id, Clean::Delete, t.name(t.parent(id).unwrap_or(id)).to_string(), fmt::age(nd.mtime, self.env.now), false);
+                // named by its folder, so the id survives a rescan
+                let folder = t.name(t.parent(id).unwrap_or(id)).to_string();
+                ins.id = format!("wsl-orphan:{folder}");
+                let it = self.item(id, Clean::Delete, folder, fmt::age(nd.mtime, self.env.now), false);
                 ins.bytes = it.bytes;
                 ins.summary = format!("{} not registered with WSL, last modified {}", fmt::size(nd.alloc), fmt::age(nd.mtime, self.env.now));
                 ins.items.push(it);
@@ -1394,10 +1487,12 @@ impl<'a> Ctx<'a> {
             );
             // repo id -> [(linux, bytes)]
             let mut sides: FxHashMap<String, Vec<(bool, u64)>> = FxHashMap::default();
+            // item node -> repo id
+            let mut repo_of: FxHashMap<u32, String> = FxHashMap::default();
             for hub in hubs {
-                let linux = t.info.linux || t.node(hub).flags & flags::LINUX != 0;
-                let shell = if linux { format!("wsl:{}", self.distro_of(hub).unwrap_or_default()) } else { "powershell".to_string() };
-                let side = if linux { format!(" · WSL {}", self.distro_of(hub).unwrap_or_default()) } else { String::new() };
+                let side = self.distro_of(hub);
+                let linux = side.is_some();
+                let shell = shell_of(&side);
                 for &m in t.children(hub) {
                     let nm = t.name(m);
                     let (kind, rest) = if let Some(r) = nm.strip_prefix("models--") {
@@ -1412,12 +1507,13 @@ impl<'a> Ctx<'a> {
                     let repo = rest.replacen("--", "/", 1);
                     let id = format!("{kind}/{repo}");
                     let nd = t.node(m);
-                    let mut it = self.item(m, Clean::Delete, format!("{repo}{side}"), format!("{kind} · downloaded {}", fmt::age(nd.mtime, self.env.now)), false);
+                    let mut it = self.item(m, Clean::Delete, repo.clone(), format!("{kind} · downloaded {}", fmt::age(nd.mtime, self.env.now)), false);
                     // the folder name goes into a command line: only plain repo ids
                     if plain_token(&id) {
                         it.cmd = Some(Cmd { text: format!("hf cache rm {id} -y"), shell: shell.clone(), admin: false });
                     }
                     sides.entry(id.clone()).or_default().push((linux, it.bytes));
+                    repo_of.insert(m, id);
                     ins.items.push(it);
                     // superseded snapshots that hold real files (no-symlink layout)
                     if let Some(snaps) = t.find_child_exact(m, "snapshots") {
@@ -1432,7 +1528,7 @@ impl<'a> Ctx<'a> {
                                 let mut r = self.item(
                                     k,
                                     Clean::Delete,
-                                    format!("{repo} @ {short}{side}"),
+                                    format!("{repo} @ {short}"),
                                     format!("superseded revision · downloaded {}", fmt::age(t.node(k).mtime, self.env.now)),
                                     true,
                                 );
@@ -1446,32 +1542,45 @@ impl<'a> Ctx<'a> {
             }
             // the same repo cached on both sides
             for it in ins.items.iter_mut() {
-                let Some(id) = it.cmd.as_ref().and_then(|c| c.text.strip_prefix("hf cache rm ").map(|x| x.trim_end_matches(" -y").to_string())) else { continue };
-                let Some(v) = sides.get(&id) else { continue };
-                let linux = it.label.contains(" · WSL ");
+                let Some(v) = repo_of.get(&it.node).and_then(|id| sides.get(id)) else { continue };
+                let linux = self.distro_of(it.node).is_some();
                 if let Some((_, b)) = v.iter().find(|(l, _)| *l != linux) {
                     it.note = format!("{} · also {} ({})", it.note, if linux { "on Windows" } else { "in WSL" }, fmt::size(*b));
                 }
             }
             ins.items.sort_by(|a, b| b.bytes.cmp(&a.bytes));
-            ins.bytes = ins.items.iter().map(|i| i.bytes).sum();
-            let n = ins.items.len();
-            let both = sides.values().filter(|v| v.iter().any(|x| x.0) && v.iter().any(|x| !x.0)).count();
-            ins.summary = if both > 0 { format!("{n} cached repos · {both} cached both on Windows and in WSL") } else { format!("{n} cached repos") };
             ins.cmd = Some(Cmd { text: "hf cache ls".into(), shell: "powershell".into(), admin: false });
-            self.push(ins);
+            let both: FxHashSet<String> = sides.into_iter().filter(|(_, v)| v.iter().any(|x| x.0) && v.iter().any(|x| !x.0)).map(|(k, _)| k).collect();
+            self.push_split(ins, move |cx, ins| {
+                ins.bytes = ins.items.iter().map(|i| i.bytes).sum();
+                let n = ins.items.len();
+                let mut dual: Vec<&String> = ins.items.iter().filter_map(|i| repo_of.get(&i.node)).filter(|r| both.contains(*r)).collect();
+                dual.sort();
+                dual.dedup();
+                let linux = ins.items.iter().filter(|i| cx.distro_of(i.node).is_some()).count();
+                ins.summary = match dual.len() {
+                    0 => format!("{n} cached repos"),
+                    k if linux == 0 => format!("{n} cached repos · {k} also in WSL"),
+                    k if linux == n => format!("{n} cached repos · {k} also on Windows"),
+                    k => format!("{n} cached repos · {k} cached both on Windows and in WSL"),
+                };
+            });
             if !revs.items.is_empty() {
                 revs.items.sort_by(|a, b| b.bytes.cmp(&a.bytes));
-                revs.bytes = revs.items.iter().map(|i| i.bytes).sum();
-                revs.summary = format!("{} superseded revisions stored as full copies", revs.items.len());
-                self.push(revs);
+                self.push_split(revs, |_, ins| {
+                    ins.bytes = ins.items.iter().map(|i| i.bytes).sum();
+                    ins.summary = format!("{} superseded revisions stored as full copies", ins.items.len());
+                });
             }
         }
         // Ollama
-        let mut ollama: Vec<(u32, bool)> = self.resolve_template("{home}\\.ollama\\models", Scope::Windows).into_iter().map(|x| (x.0, false)).collect();
-        ollama.extend(self.resolve_template("~/.ollama/models", Scope::Linux).into_iter().map(|x| (x.0, true)));
-        ollama.extend(self.resolve_template("/usr/share/ollama/.ollama/models", Scope::Linux).into_iter().map(|x| (x.0, true)));
-        for (om, linux) in ollama {
+        let mut ollama: Vec<u32> = self.resolve_template("{home}\\.ollama\\models", Scope::Windows).into_iter().map(|x| x.0).collect();
+        ollama.extend(self.resolve_template("~/.ollama/models", Scope::Linux).into_iter().map(|x| x.0));
+        ollama.extend(self.resolve_template("/usr/share/ollama/.ollama/models", Scope::Linux).into_iter().map(|x| x.0));
+        // one card for every model store; split per side like the rest
+        let mut ins = self.mk("ollama", "Ollama models".into(), Category::AiModels, Safety::Review, kb::OLLAMA_WHAT, kb::OLLAMA_HOW);
+        let mut names_of: FxHashMap<u32, Vec<String>> = FxHashMap::default();
+        for om in ollama {
             let blobs = t.find_child_ci(om, "blobs").map(|b| t.node(b).alloc).unwrap_or(0);
             if blobs < (512 << 20) {
                 continue;
@@ -1491,25 +1600,26 @@ impl<'a> Ctx<'a> {
                     }
                 }
             }
-            names.sort();
-            let mut ins = self.mk("ollama", "Ollama models".into(), Category::AiModels, Safety::Review, kb::OLLAMA_WHAT, kb::OLLAMA_HOW);
-            ins.id = format!("ollama:{om}");
-            ins.summary = if names.is_empty() {
-                format!("{} of model blobs", fmt::size(blobs))
-            } else {
-                format!("{}: {}", fmt::count_of(names.len() as u64, "model", "models"), names.iter().take(6).cloned().collect::<Vec<_>>().join(", "))
-            };
             let mut it = self.item(om, Clean::Command, "Ollama model store".into(), fmt::count_of(names.len() as u64, "model", "models"), false);
             it.bytes = blobs;
-            ins.bytes = blobs;
             ins.items.push(it);
-            ins.cmd = Some(Cmd {
-                text: "ollama list   # then: ollama rm <model>".into(),
-                shell: if linux { format!("wsl:{}", self.distro_of(om).unwrap_or_default()) } else { "powershell".into() },
-                admin: false,
-            });
+            names_of.insert(om, names);
             self.claim(om);
-            self.push(ins);
+        }
+        if !ins.items.is_empty() {
+            ins.cmd = Some(Cmd { text: "ollama list   # then: ollama rm <model>".into(), shell: "powershell".into(), admin: false });
+            self.push_split(ins, move |_, ins| {
+                ins.bytes = ins.items.iter().map(|i| i.bytes).sum();
+                let mut names: Vec<&String> = ins.items.iter().filter_map(|i| names_of.get(&i.node)).flatten().collect();
+                names.sort();
+                names.dedup();
+                ins.summary = if names.is_empty() {
+                    format!("{} of model blobs", fmt::size(ins.bytes))
+                } else {
+                    let first: Vec<&str> = names.iter().take(6).map(|s| s.as_str()).collect();
+                    format!("{}: {}", fmt::count_of(names.len() as u64, "model", "models"), first.join(", "))
+                };
+            });
         }
         // LM Studio and loose GGUF / safetensors collections
         let mut lm: Vec<u32> = Vec::new();
@@ -1552,17 +1662,22 @@ impl<'a> Ctx<'a> {
         // rustup toolchains
         let mut tcs: Vec<(u32, bool)> = self.resolve_template("{home}\\.rustup\\toolchains", Scope::Windows).into_iter().map(|x| (x.0, false)).collect();
         tcs.extend(self.resolve_template("~/.rustup/toolchains", Scope::Linux).into_iter().map(|x| (x.0, true)));
+        // one card for every toolchain folder; split per side like the rest
+        let mut ins = self.mk("rustup", "Extra Rust toolchains".into(), Category::PackageCaches, Safety::Rebuild, kb::RUSTUP_WHAT, kb::RUSTUP_HOW);
+        let mut installed: FxHashMap<u32, usize> = FxHashMap::default();
         for (tc, linux) in tcs {
             let kids: Vec<u32> = t.children(tc).iter().copied().filter(|&c| t.is_dir(c)).collect();
             if kids.len() < 2 {
                 continue;
             }
-            let title = if linux { format!("Extra Rust toolchains in WSL ({})", self.distro_of(tc).unwrap_or_default()) } else { "Extra Rust toolchains".to_string() };
-            let mut ins = self.mk("rustup", title, Category::PackageCaches, Safety::Rebuild, kb::RUSTUP_WHAT, kb::RUSTUP_HOW);
-            ins.id = format!("rustup:{tc}");
+            // the only stable toolchain is the one in use
+            let lone_stable = ins_count_stable(&kids, t) < 2;
             for &k in &kids {
                 let nm = t.name(k);
                 let stable = nm.starts_with("stable-");
+                if stable && lone_stable {
+                    continue;
+                }
                 let it = Item {
                     selected: !stable && self.env.now.saturating_sub(t.node(k).mtime) > 60 * DAY,
                     cmd: Some(Cmd {
@@ -1580,46 +1695,53 @@ impl<'a> Ctx<'a> {
                 };
                 ins.items.push(it);
             }
-            ins.items.sort_by(|a, b| b.bytes.cmp(&a.bytes));
-            ins.items.retain(|i| !i.label.starts_with("stable-") || ins_count_stable(&kids, t) > 1);
-            ins.bytes = ins.items.iter().filter(|i| i.selected).map(|i| i.bytes).sum();
-            ins.summary = format!("{} installed", fmt::count_of(kids.len() as u64, "toolchain", "toolchains"));
+            installed.insert(tc, kids.len());
             self.claim(tc);
-            self.push(ins);
         }
-        // VS Code / Cursor server builds inside WSL
-        for tpl in ["~/.vscode-server/bin", "~/.vscode-server-insiders/bin", "~/.cursor-server/bin", "~/.windsurf-server/bin", "~/.vscode-server/cli/servers"] {
-            for (bin, _) in self.resolve_template(tpl, Scope::Linux) {
-                let mut kids: Vec<u32> = t.children(bin).iter().copied().filter(|&c| t.is_dir(c)).collect();
-                if kids.len() < 2 {
-                    continue;
+        if !installed.is_empty() {
+            ins.items.sort_by(|a, b| b.bytes.cmp(&a.bytes));
+            self.push_split(ins, move |cx, ins| {
+                ins.bytes = ins.items.iter().filter(|i| i.selected).map(|i| i.bytes).sum();
+                let mut dirs: Vec<u32> = ins.items.iter().filter_map(|i| cx.t.parent(i.node)).collect();
+                dirs.sort();
+                dirs.dedup();
+                let n: usize = dirs.iter().filter_map(|d| installed.get(d)).sum();
+                ins.summary = format!("{} installed", fmt::count_of(n as u64, "toolchain", "toolchains"));
+            });
+        }
+        // VS Code / Cursor server builds inside WSL: one card per editor
+        for (id, editor, tpls) in [
+            ("vscode-server", "VS Code", &["~/.vscode-server/bin", "~/.vscode-server/cli/servers"][..]),
+            ("vscode-server:insiders", "VS Code Insiders", &["~/.vscode-server-insiders/bin"]),
+            ("vscode-server:cursor", "Cursor", &["~/.cursor-server/bin"]),
+            ("vscode-server:windsurf", "Windsurf", &["~/.windsurf-server/bin"]),
+        ] {
+            let mut ins = self.mk(id, format!("Old {editor} server builds"), Category::Wsl, Safety::Safe, kb::VSCODE_SERVER_WHAT, "Every editor update installs a new server build into WSL and leaves the old one behind. Keeping the newest is enough; the editor reinstalls a missing build on the next connection.");
+            for tpl in tpls {
+                for (bin, _) in self.resolve_template(tpl, Scope::Linux) {
+                    let mut kids: Vec<u32> = t.children(bin).iter().copied().filter(|&c| t.is_dir(c)).collect();
+                    if kids.len() < 2 {
+                        continue;
+                    }
+                    kids.sort_by_key(|&c| std::cmp::Reverse(t.node(c).mtime));
+                    for &k in &kids[1..] {
+                        let commit: String = t.name(k).chars().take(7).collect();
+                        ins.items.push(self.item(
+                            k,
+                            Clean::Delete,
+                            format!("build {} ({commit})", fmt::date(t.node(k).mtime)),
+                            format!("installed {}", fmt::age(t.node(k).mtime, self.env.now)),
+                            true,
+                        ));
+                    }
+                    self.claim(bin);
                 }
-                kids.sort_by_key(|&c| std::cmp::Reverse(t.node(c).mtime));
-                let editor = if tpl.contains("cursor") {
-                    "Cursor"
-                } else if tpl.contains("windsurf") {
-                    "Windsurf"
-                } else if tpl.contains("insiders") {
-                    "VS Code Insiders"
-                } else {
-                    "VS Code"
-                };
-                let mut ins = self.mk("vscode-server", format!("Old {editor} server builds in WSL"), Category::Wsl, Safety::Safe, kb::VSCODE_SERVER_WHAT, "Every editor update installs a new server build into WSL and leaves the old one behind. Keeping the newest is enough; the editor reinstalls a missing build on the next connection.");
-                ins.id = format!("vscode-server:{bin}");
-                for &k in &kids[1..] {
-                    let commit: String = t.name(k).chars().take(7).collect();
-                    ins.items.push(self.item(
-                        k,
-                        Clean::Delete,
-                        format!("build {} ({commit})", fmt::date(t.node(k).mtime)),
-                        format!("installed {}", fmt::age(t.node(k).mtime, self.env.now)),
-                        true,
-                    ));
-                }
-                ins.bytes = ins.items.iter().map(|i| i.bytes).sum();
-                ins.summary = format!("{} superseded builds (newest kept)", kids.len() - 1);
-                self.claim(bin);
-                self.push(ins);
+            }
+            if !ins.items.is_empty() {
+                self.push_split(ins, |_, ins| {
+                    ins.bytes = ins.items.iter().map(|i| i.bytes).sum();
+                    ins.summary = format!("{} superseded builds (newest kept)", ins.items.len());
+                });
             }
         }
         // JetBrains: old version folders
@@ -1818,9 +1940,10 @@ impl<'a> Ctx<'a> {
             it.selected = false;
             ins.items.push(it);
         }
-        ins.summary = format!("{} over {}", fmt::count_of(ins.items.len() as u64, "file", "files"), fmt::size(thr));
-        ins.bytes = 0;
-        self.extra.push(ins);
+        self.push_split(ins, move |_, ins| {
+            ins.summary = format!("{} over {}", fmt::count_of(ins.items.len() as u64, "file", "files"), fmt::size(thr));
+            ins.bytes = 0;
+        });
     }
 
     fn cold_data(&mut self) {
@@ -1874,9 +1997,10 @@ impl<'a> Ctx<'a> {
             let it = self.item(c, Clean::Delete, t.name(c).to_string(), format!("newest file {} · {}", fmt::age(t.node(c).mtime, self.env.now), rel), false);
             ins.items.push(it);
         }
-        ins.bytes = ins.items.iter().map(|i| i.bytes).sum();
-        ins.summary = format!("{} large folders where nothing changed in a year", ins.items.len());
-        self.push(ins);
+        self.push_split(ins, |_, ins| {
+            ins.bytes = ins.items.iter().map(|i| i.bytes).sum();
+            ins.summary = format!("{} large folders where nothing changed in a year", ins.items.len());
+        });
     }
 
     /// Installed games from Steam, Epic, GOG, EA, Ubisoft and Xbox, biggest
@@ -2019,7 +2143,6 @@ impl<'a> Ctx<'a> {
                     "Snap keeps previous revisions of every package for rollback.",
                     "Remove disabled revisions with `snap remove <name> --revision=<rev>`; `sudo snap set system refresh.retain=2` limits how many are kept.",
                 );
-                ins.id = format!("snap-old:{distro}");
                 for (_, mut v) in by {
                     if v.len() < 2 {
                         continue;
@@ -2031,7 +2154,7 @@ impl<'a> Ctx<'a> {
                 }
                 if !ins.items.is_empty() {
                     ins.bytes = ins.items.iter().map(|i| i.bytes).sum();
-                    ins.summary = format!("{} superseded snap revisions in {distro}", ins.items.len());
+                    ins.summary = format!("{} superseded snap revisions", ins.items.len());
                     ins.cmd = Some(Cmd {
                         text: "snap list --all | awk '/disabled/{print $1, $3}' | while read n r; do snap remove \"$n\" --revision=\"$r\"; done".into(),
                         shell: format!("wsl:{distro}"),
@@ -2061,6 +2184,23 @@ fn rule_star(t: &Tree, r: &LocRule, node: u32) -> Option<String> {
         n = t.parent(n)?;
     }
     Some(t.name(n).to_string())
+}
+
+/// The shell for commands on one side: PowerShell on Windows, bash in a distro.
+fn shell_of(side: &Option<String>) -> String {
+    match side {
+        Some(d) => format!("wsl:{d}"),
+        None => "powershell".into(),
+    }
+}
+
+/// A card's how-to with the reminder that WSL space needs a compaction.
+fn with_space_note(how: &str) -> String {
+    if how.is_empty() {
+        kb::WSL_SPACE_NOTE.to_string()
+    } else {
+        format!("{how} {}", kb::WSL_SPACE_NOTE)
+    }
 }
 
 /// Direct children of `dir` not modified for `days`, skipping entries that
@@ -2447,8 +2587,9 @@ mod tests {
         let info = crate::codec::HelperInfo { total_bytes: 1 << 40, free_bytes: (1 << 40) - (1 << 30), used_bytes: 1 << 30, ..Default::default() };
         t.graft(vhdx, &crate::wsl::wrap_for_graft(lb, &info, 2048 * MB, "Ubuntu"), "Ubuntu");
         let a = analyze(&t, &env());
-        let rt = a.insights.iter().find(|i| i.id == "rust-target").expect("rust target inside WSL");
+        let rt = a.insights.iter().find(|i| i.id == "rust-target@wsl:Ubuntu").expect("rust target inside WSL");
         assert_eq!(rt.items[0].label, "api");
+        assert_eq!(rt.distro.as_deref(), Some("Ubuntu"));
         assert!(t.path(rt.items[0].node).starts_with("\\\\wsl.localhost\\Ubuntu\\"));
     }
 
@@ -2621,6 +2762,144 @@ mod tests {
         assert_eq!(it.mode(0).1, wsl("apt-get clean", true));
         assert_eq!(it.mode(1).1, wsl("apt-get autoclean", true));
         assert_eq!(sh_arg("/home/a b/it's"), "'/home/a b/it'\\''s'");
+    }
+
+    /// Side of an item as the tests see it: None on Windows, else the distro.
+    fn side_of(t: &Tree, n: u32) -> Option<String> {
+        if t.node(n).flags & flags::SLACK != 0 {
+            return None;
+        }
+        t.graft_of(n).map(|g| g.distro.clone())
+    }
+
+    /// Every command (card, item, alternative) runs in the shell of the side its items are on.
+    fn assert_shells(t: &Tree, a: &Analysis) {
+        for ins in &a.insights {
+            for it in &ins.items {
+                let want = shell_of(&side_of(t, it.node));
+                for c in it.cmd.iter().chain(it.alts.iter().filter_map(|x| x.cmd.as_ref())).filter(|c| c.shell != "url") {
+                    assert_eq!(c.shell, want, "{} / {}: {}", ins.id, it.label, c.text);
+                }
+                if let Some(c) = ins.cmd.as_ref().filter(|c| c.shell != "url") {
+                    assert_eq!(c.shell, want, "card {} with {}: {}", ins.id, it.label, c.text);
+                }
+            }
+        }
+    }
+
+    fn total(a: &Analysis) -> (u64, u64) {
+        (a.insights.iter().map(|i| i.bytes).sum(), a.insights.iter().flat_map(|i| i.items.iter()).map(|i| i.bytes).sum())
+    }
+
+    #[test]
+    fn wsl_cards_separate_or_merged_on_the_demo() {
+        let (t, mut e) = crate::demo::build(42);
+        e.min_bytes = 1;
+        let sep = analyze(&t, &e);
+        e.wsl_cards = WslCards::Merged;
+        let merged = analyze(&t, &e);
+        let distro = "Ubuntu-24.04";
+        for a in [&sep, &merged] {
+            let mut ids: Vec<&str> = a.insights.iter().map(|i| i.id.as_str()).collect();
+            ids.sort();
+            let n = ids.len();
+            ids.dedup();
+            assert_eq!(ids.len(), n, "unique ids");
+            assert_shells(&t, a);
+        }
+        // separate: no card mixes sides; WSL cards are named after their distro
+        let mut wsl_cards = 0;
+        for ins in &sep.insights {
+            let sides: FxHashSet<Option<String>> = ins.items.iter().map(|i| side_of(&t, i.node)).collect();
+            assert!(sides.len() <= 1, "{} mixes sides", ins.id);
+            if sides.contains(&Some(distro.to_string())) {
+                wsl_cards += 1;
+                assert!(ins.id.ends_with(&format!("@wsl:{distro}")), "{}", ins.id);
+                assert!(ins.title.ends_with(&format!(" · WSL {distro}")), "{}", ins.title);
+                assert_eq!(ins.distro.as_deref(), Some(distro));
+            } else {
+                assert!(!ins.id.contains("@wsl:"), "{}", ins.id);
+            }
+        }
+        assert!(wsl_cards >= 10, "{wsl_cards}");
+        for id in ["py-caches", "py-caches@wsl:Ubuntu-24.04", "js-caches@wsl:Ubuntu-24.04", "rust-target@wsl:Ubuntu-24.04", "hf-hub@wsl:Ubuntu-24.04", "rustup@wsl:Ubuntu-24.04"] {
+            assert!(sep.insights.iter().any(|i| i.id == id), "{id} missing");
+        }
+        assert!(!sep.insights.iter().any(|i| i.id == "linux-caches"));
+        // merged: only cards about WSL itself stay per distro; WSL items say where they are
+        for ins in &merged.insights {
+            assert!(!ins.id.contains("@wsl:") || ins.category == Category::Wsl, "{}", ins.id);
+            let sides: FxHashSet<Option<String>> = ins.items.iter().map(|i| side_of(&t, i.node)).collect();
+            if sides.len() > 1 {
+                assert!(ins.distro.is_none() && ins.cmd.is_none(), "{}", ins.id);
+                assert!(ins.how.ends_with(kb::WSL_SPACE_NOTE));
+                for it in ins.items.iter().filter(|i| side_of(&t, i.node).is_some()) {
+                    assert!(it.note.starts_with("WSL Ubuntu-24.04"), "{} / {}", ins.id, it.note);
+                }
+            }
+        }
+        assert!(merged.insights.iter().any(|i| i.id == "py-caches" && i.items.len() == 5));
+        assert!(merged.insights.len() < sep.insights.len());
+        // the same space either way
+        assert_eq!(total(&sep), total(&merged));
+        // ids hold no node numbers: a tree built again gives the same cards
+        let (t2, mut e2) = crate::demo::build(42);
+        e2.min_bytes = 1;
+        let again: Vec<String> = analyze(&t2, &e2).insights.into_iter().map(|i| i.id).collect();
+        assert_eq!(again, sep.insights.iter().map(|i| i.id.clone()).collect::<Vec<_>>());
+    }
+
+    #[test]
+    fn card_commands_follow_their_items() {
+        let (mut b, r) = win_tree();
+        let home = mkdirs(&mut b, r, "Users/me");
+        let nu = mkdirs(&mut b, home, ".nuget/packages");
+        file(&mut b, nu, "pkg.nupkg", 300 * MB);
+        let om = mkdirs(&mut b, home, ".ollama/models");
+        let bl = dir(&mut b, om, "blobs");
+        file(&mut b, bl, "sha256-1", 900 * MB);
+        let w = dir(&mut b, r, "wsl");
+        file(&mut b, w, "ubuntu.vhdx", 4096 * MB);
+        file(&mut b, w, "debian.vhdx", 4096 * MB);
+        let mut t = b.finalize(TreeInfo { root_path: "C:\\".into(), ..Default::default() });
+        for d in ["Ubuntu", "Debian"] {
+            let vhdx = t.resolve(&format!("wsl\\{}.vhdx", d.to_lowercase())).unwrap();
+            graft(&mut t, vhdx, d, |lb, lr| {
+                let me = mkdirs(lb, lr, "home/me");
+                let nu = mkdirs(lb, me, ".nuget/packages");
+                lb.push(nu, "pkg.nupkg", 0, 200 * MB, 200 * MB, 20_000_000);
+                let bl = mkdirs(lb, me, ".ollama/models/blobs");
+                lb.push(bl, "sha256-2", 0, 800 * MB, 800 * MB, 20_000_000);
+                let apt = mkdirs(lb, lr, "var/cache/apt/archives");
+                lb.push(apt, "x.deb", 0, 100 * MB, 100 * MB, 20_000_000);
+            });
+        }
+        let mut e = env();
+        let sep = analyze(&t, &e);
+        e.wsl_cards = WslCards::Merged;
+        let merged = analyze(&t, &e);
+        assert_shells(&t, &sep);
+        assert_shells(&t, &merged);
+        let card = |a: &Analysis, id: &str| a.insights.iter().find(|i| i.id == id).unwrap_or_else(|| panic!("{id} missing")).clone();
+        // separate: the group command runs where the card's items are
+        assert_eq!(card(&sep, "dotnet-caches").cmd.unwrap().shell, "powershell");
+        assert_eq!(card(&sep, "dotnet-caches@wsl:Debian").cmd.unwrap().shell, "wsl:Debian");
+        assert_eq!(card(&sep, "ollama@wsl:Ubuntu").cmd.unwrap().shell, "wsl:Ubuntu");
+        assert_eq!(card(&sep, "ollama@wsl:Ubuntu").title, "Ollama models · WSL Ubuntu");
+        // merged: one card; a command only for the items, each in its own shell
+        let d = card(&merged, "dotnet-caches");
+        assert_eq!((d.items.len(), d.cmd.is_none(), d.distro.is_none()), (3, true, true));
+        let o = card(&merged, "ollama");
+        assert!(o.cmd.is_none());
+        let mut shells: Vec<String> = o.items.iter().map(|i| i.cmd.clone().expect("item command").shell).collect();
+        shells.sort();
+        assert_eq!(shells, ["powershell", "wsl:Debian", "wsl:Ubuntu"]);
+        // Linux system caches stay one card per distro
+        for a in [&sep, &merged] {
+            assert!(a.insights.iter().any(|i| i.id == "linux-system@wsl:Ubuntu"));
+            assert!(a.insights.iter().any(|i| i.id == "linux-system@wsl:Debian"));
+        }
+        assert_eq!(total(&sep), total(&merged));
     }
 
     #[test]

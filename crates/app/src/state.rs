@@ -8,7 +8,7 @@ use serde::{Deserialize, Serialize};
 use std::sync::Arc;
 use std::time::Instant;
 use strata_core::history::Growth;
-use strata_core::insights::{Analysis, Env, Safety, WslDistro};
+use strata_core::insights::{Analysis, Env, Safety, WslCards, WslDistro};
 use strata_core::query::Results;
 use strata_core::tree::Tree;
 use strata_core::walk::Progress;
@@ -43,6 +43,8 @@ pub struct Settings {
     /// Window size and position (logical points) and maximized state.
     pub window: Option<[f32; 4]>,
     pub maximized: bool,
+    /// WSL items in insights: cards of their own per distro, or together with Windows items.
+    pub wsl_cards: WslCards,
 }
 
 impl Default for Settings {
@@ -65,6 +67,7 @@ impl Default for Settings {
             admin_declined: false,
             window: None,
             maximized: false,
+            wsl_cards: WslCards::Separate,
         }
     }
 }

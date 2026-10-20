@@ -7,7 +7,7 @@ use crate::theme::{font, font_mono, font_semi, with_alpha};
 use crate::widgets;
 use egui::{pos2, vec2, Align2, Color32, CornerRadius, Margin, Rect, Sense, Stroke};
 use strata_core::fmt;
-use strata_core::insights::Clean;
+use strata_core::insights::{Clean, WslCards};
 
 impl StrataApp {
     pub(crate) fn modals(&mut self, ctx: &egui::Context) {
@@ -530,6 +530,17 @@ impl StrataApp {
                 let r = ui.add(egui::DragValue::new(&mut s.min_insight_mb).range(1..=10_000).suffix(" MB"));
                 if r.changed() {
                     rescan_insights = true;
+                }
+            });
+            ui.horizontal(|ui| {
+                ui.label(egui::RichText::new("WSL items in insights").font(font(13.0)));
+                ui.add_space(12.0);
+                for (m, l) in [(WslCards::Separate, "Separate cards per distro"), (WslCards::Merged, "Together with Windows items")] {
+                    if widgets::radio(ui, &pal, s.wsl_cards == m, l, 13.0).clicked() && s.wsl_cards != m {
+                        s.wsl_cards = m;
+                        rescan_insights = true;
+                    }
+                    ui.add_space(8.0);
                 }
             });
             if !s.excluded.is_empty() {

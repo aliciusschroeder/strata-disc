@@ -228,6 +228,7 @@ pub fn insight(t: &Tree, groups: &[DupGroup], now: u32) -> Option<Insight> {
         cmd: None,
         link: None,
         score: waste as f64 * 0.5,
+        distro: None,
     })
 }
 

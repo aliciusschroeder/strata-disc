@@ -533,6 +533,7 @@ impl StrataApp {
             env.large_file = 1 << 30;
         }
         env.min_bytes = self.settings.min_insight_mb << 20;
+        env.wsl_cards = self.settings.wsl_cards;
         env.excluded = self.settings.excluded.iter().map(|s| s.to_ascii_lowercase()).collect();
         self.vols[i].analyzing = true;
         let gen = self.vols[i].gen;
