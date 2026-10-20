@@ -197,6 +197,18 @@ pub fn check(ui: &mut Ui, pal: &Pal, on: bool, rect: Rect, hovered: bool) {
     }
 }
 
+/// Checkbox with a third, mixed state (`None`) for "some of these".
+pub fn check3(ui: &mut Ui, pal: &Pal, on: Option<bool>, rect: Rect, hovered: bool) {
+    match on {
+        Some(on) => check(ui, pal, on, rect, hovered),
+        None => {
+            let r = Rect::from_center_size(rect.center(), vec2(16.0, 16.0));
+            ui.painter().rect_filled(r, CornerRadius::same(4), pal.accent);
+            ui.painter().hline(r.min.x + 4.0..=r.max.x - 4.0, r.center().y, Stroke::new(1.8, pal.accent_text));
+        }
+    }
+}
+
 /// A colored dot and its label as one unit, so wrapping never separates them.
 pub fn dot_label(ui: &mut Ui, dot: Color32, text: &str, size: f32, color: Color32) {
     let g = ui.fonts_mut(|f| f.layout_no_wrap(text.to_string(), crate::theme::font(size), Color32::PLACEHOLDER));

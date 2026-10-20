@@ -592,7 +592,37 @@ impl StrataApp {
             // items
             let n = idx.len();
             let listed = self.card_shown.get(&ins.id).copied().unwrap_or(PAGE).min(n);
-            let selectable = idx.iter().any(|&i| ins.items[i as usize].clean != Clean::None);
+            let pickable: Vec<usize> = idx.iter().map(|&i| i as usize).filter(|&i| ins.items[i].clean != Clean::None).collect();
+            let selectable = !pickable.is_empty();
+            if pickable.len() >= 2 {
+                // ticks every item of the card in scope, also the ones not listed yet
+                let on = pickable.iter().filter(|&&i| self.item_selected(vi, ins, i)).count();
+                let state = if on == 0 {
+                    Some(false)
+                } else if on == pickable.len() {
+                    Some(true)
+                } else {
+                    None
+                };
+                let (r, resp) = ui.allocate_exact_size(vec2(ui.available_width(), 26.0), Sense::click());
+                if resp.hovered() {
+                    ui.painter().rect_filled(r, CornerRadius::same(5), pal.hover);
+                }
+                widgets::check3(ui, &pal, state, Rect::from_min_size(pos2(r.min.x + 4.0, r.center().y - 9.0), vec2(18.0, 18.0)), resp.hovered());
+                let label = if n > listed { format!("Select all {}", pickable.len()) } else { "Select all".into() };
+                ui.painter().text(pos2(r.min.x + 30.0, r.center().y), Align2::LEFT_CENTER, label, font_semi(12.5), pal.text2);
+                if on > 0 {
+                    ui.painter().text(pos2(r.max.x - 4.0, r.center().y), Align2::RIGHT_CENTER, format!("{on} of {} ticked", pickable.len()), font(11.5), pal.text3);
+                }
+                ui.painter().hline(r.min.x + 4.0..=r.max.x - 4.0, r.max.y + 1.5, Stroke::new(1.0, pal.border_soft));
+                if resp.clicked() {
+                    let to = state != Some(true);
+                    for &i in &pickable {
+                        self.item_sel.insert(sel_key(vi, ins, i), to);
+                    }
+                }
+                ui.add_space(4.0);
+            }
             for &i in &idx[..listed] {
                 let i = i as usize;
                 let it = &ins.items[i];
