@@ -38,13 +38,37 @@ pub struct LocRule {
     pub group: &'static str,
     pub path: &'static str,
     pub scope: Scope,
+    /// Item label; `{star}` is what the first `*` component matched, `{name}` the folder's name.
     pub label: &'static str,
     pub safety: Safety,
     pub clean: Clean,
+    /// `{name}` is the folder's name, `{path}` its full path quoted for the shell.
     pub cmd: Option<&'static str>,
     pub admin: bool,
     pub what: &'static str,
     pub how: &'static str,
+    /// Short name of the rule's own clean mode, set together with `alts`.
+    pub mode: &'static str,
+    /// Other ways to clean the location, offered next to the rule's own.
+    pub alts: &'static [AltRule],
+}
+
+/// Another way to clean a location, e.g. deleting a whole store where the
+/// rule's own mode only prunes it. Commands run in the rule's shell.
+pub struct AltRule {
+    /// Short name of the mode ("delete entire store").
+    pub label: &'static str,
+    /// What to expect when picking it.
+    pub note: &'static str,
+    pub clean: Clean,
+    pub cmd: Option<&'static str>,
+}
+
+impl LocRule {
+    /// The rule with other clean modes; `mode` names the rule's own.
+    const fn modes(self, mode: &'static str, alts: &'static [AltRule]) -> LocRule {
+        LocRule { mode, alts, ..self }
+    }
 }
 
 pub struct NameRule {
@@ -267,28 +291,39 @@ const W: Scope = Scope::Windows;
 const L: Scope = Scope::Linux;
 
 const fn loc(group: &'static str, path: &'static str, scope: Scope, label: &'static str, safety: Safety, clean: Clean) -> LocRule {
-    LocRule { group, path, scope, label, safety, clean, cmd: None, admin: false, what: "", how: "" }
+    LocRule { group, path, scope, label, safety, clean, cmd: None, admin: false, what: "", how: "", mode: "", alts: &[] }
 }
 
 const fn locc(group: &'static str, path: &'static str, scope: Scope, label: &'static str, safety: Safety, clean: Clean, cmd: &'static str, admin: bool) -> LocRule {
-    LocRule { group, path, scope, label, safety, clean, cmd: Some(cmd), admin, what: "", how: "" }
+    LocRule { group, path, scope, label, safety, clean, cmd: Some(cmd), admin, what: "", how: "", mode: "", alts: &[] }
 }
 
 const fn info(path: &'static str, scope: Scope, label: &'static str, what: &'static str, how: &'static str, safety: Safety) -> LocRule {
-    LocRule { group: "", path, scope, label, safety, clean: Clean::None, cmd: None, admin: false, what, how }
+    LocRule { group: "", path, scope, label, safety, clean: Clean::None, cmd: None, admin: false, what, how, mode: "", alts: &[] }
 }
 
 use Clean::{Command as Cmd, Contents, Delete, OlderThan};
 use Safety::{Info, Rebuild, Review, Safe};
+
+/// pnpm: deleting the whole store instead of pruning what no project references.
+const PNPM_ALL: &[AltRule] = &[AltRule { label: "delete entire store", note: "projects download their packages again on the next install", clean: Delete, cmd: None }];
+/// uv: pruning only what uv no longer uses instead of deleting the whole cache.
+const UV_PRUNE: &[AltRule] = &[AltRule { label: "prune unused", note: "removes only entries uv no longer uses; the rest stays cached", clean: Cmd, cmd: Some("uv cache prune") }];
+/// pre-commit: removing environments of configs that no longer exist.
+const PRE_COMMIT_GC: &[AltRule] =
+    &[AltRule { label: "remove unused environments", note: "keeps the hook environments of configs that still exist", clean: Cmd, cmd: Some("pre-commit gc") }];
+/// apt: removing only package files that can no longer be downloaded.
+const APT_AUTOCLEAN: &[AltRule] =
+    &[AltRule { label: "only obsolete packages", note: "removes only package files that can no longer be downloaded", clean: Cmd, cmd: Some("apt-get autoclean") }];
 
 pub static LOCATIONS: &[LocRule] = &[
     // JavaScript
     locc("js-caches", "{local}\\npm-cache", W, "npm cache", Safe, Delete, "npm cache clean --force", false),
     locc("js-caches", "{roaming}\\npm-cache", W, "npm cache", Safe, Delete, "npm cache clean --force", false),
     locc("js-caches", "{home}\\npm-cache", W, "npm cache (custom location)", Safe, Delete, "npm cache clean --force", false),
-    locc("js-caches", "{local}\\pnpm\\store", W, "pnpm store", Safe, Cmd, "pnpm store prune", false),
-    locc("js-caches", "{home}\\.pnpm-store", W, "pnpm store", Safe, Cmd, "pnpm store prune", false),
-    locc("js-caches", "{root}\\.pnpm-store", W, "pnpm store (drive root)", Safe, Cmd, "pnpm store prune", false),
+    locc("js-caches", "{local}\\pnpm\\store", W, "pnpm store", Safe, Cmd, "pnpm store prune --store-dir {path}", false).modes("prune unused", PNPM_ALL),
+    locc("js-caches", "{home}\\.pnpm-store", W, "pnpm store", Safe, Cmd, "pnpm store prune --store-dir {path}", false).modes("prune unused", PNPM_ALL),
+    locc("js-caches", "{root}\\.pnpm-store", W, "pnpm store (drive root)", Safe, Cmd, "pnpm store prune --store-dir {path}", false).modes("prune unused", PNPM_ALL),
     locc("js-caches", "{local}\\pnpm-cache", W, "pnpm metadata cache", Safe, Delete, "pnpm cache delete", false),
     locc("js-caches", "{local}\\Yarn\\Cache", W, "yarn cache", Safe, Delete, "yarn cache clean", false),
     locc("js-caches", "{local}\\Yarn\\Berry\\cache", W, "yarn berry cache", Safe, Delete, "yarn cache clean --all", false),
@@ -297,15 +332,15 @@ pub static LOCATIONS: &[LocRule] = &[
     loc("js-caches", "{local}\\node-gyp\\Cache", W, "node-gyp headers", Safe, Delete),
     locc("js-caches", "{local}\\ms-playwright", W, "Playwright browsers", Review, Delete, "npx playwright uninstall --all", false),
     loc("js-caches", "{home}\\.cache\\puppeteer", W, "Puppeteer browsers", Review, Delete),
-    locc("js-caches", "{local}\\Cypress\\Cache", W, "Cypress binaries", Safe, Delete, "npx cypress cache prune", false),
+    loc("js-caches", "{local}\\Cypress\\Cache", W, "Cypress binaries", Safe, Delete),
     loc("js-caches", "{local}\\electron\\Cache", W, "Electron downloads", Safe, Delete),
     loc("js-caches", "{local}\\electron-builder\\Cache", W, "electron-builder cache", Safe, Delete),
     loc("js-caches", "{local}\\Turborepo", W, "Turborepo cache", Safe, Delete),
     // Python
     locc("py-caches", "{local}\\pip\\cache", W, "pip cache", Safe, Delete, "pip cache purge", false),
     locc("py-caches", "{home}\\.cache\\pip", W, "pip cache", Safe, Delete, "pip cache purge", false),
-    locc("py-caches", "{local}\\uv\\cache", W, "uv cache", Safe, Delete, "uv cache prune", false),
-    locc("py-caches", "{home}\\.cache\\uv", W, "uv cache", Safe, Delete, "uv cache prune", false),
+    locc("py-caches", "{local}\\uv\\cache", W, "uv cache", Safe, Delete, "uv cache clean", false).modes("delete entire cache", UV_PRUNE),
+    locc("py-caches", "{home}\\.cache\\uv", W, "uv cache", Safe, Delete, "uv cache clean", false).modes("delete entire cache", UV_PRUNE),
     locc("py-caches", "{local}\\pypoetry\\Cache\\cache", W, "poetry cache", Safe, Delete, "poetry cache clear --all -n pypi", false),
     loc("py-caches", "{local}\\pypoetry\\Cache\\artifacts", W, "poetry artifacts", Safe, Delete),
     loc("python-venv", "{local}\\pypoetry\\Cache\\virtualenvs\\*", W, "", Rebuild, Delete),
@@ -372,7 +407,7 @@ pub static LOCATIONS: &[LocRule] = &[
     loc("browser-caches", "{local}\\Google\\Chrome\\User Data\\optimization_guide_model_store", W, "Chrome › On-device models", Safe, Delete),
     LocRule { group: "browser-caches", path: "{local}\\Google\\Chrome\\User Data\\OptGuideOnDeviceModel", scope: W, label: "Chrome › Gemini Nano model", safety: Review, clean: Delete, cmd: None, admin: false,
       what: "The on-device AI model Chrome downloads for its built-in AI features (about 4 GB).",
-      how: "Chrome downloads it again unless the GenAILocalFoundationalModelSettings policy is set to 1, or the on-device AI option is turned off in chrome://settings/system." },
+      how: "Chrome downloads it again unless the GenAILocalFoundationalModelSettings policy is set to 1, or the on-device AI option is turned off in chrome://settings/system.", mode: "", alts: &[] },
     loc("browser-caches", "{local}\\Microsoft\\Edge\\User Data\\*\\Cache", W, "Edge › {star} › HTTP cache", Safe, Delete),
     loc("browser-caches", "{local}\\Microsoft\\Edge\\User Data\\*\\Code Cache", W, "Edge › {star} › Code cache", Safe, Delete),
     loc("browser-caches", "{local}\\Microsoft\\Edge\\User Data\\*\\Service Worker\\CacheStorage", W, "Edge › {star} › Service worker cache", Safe, Delete),
@@ -406,7 +441,7 @@ pub static LOCATIONS: &[LocRule] = &[
     loc("ml-caches", "{roaming}\\NVIDIA\\ComputeCache", W, "CUDA JIT cache", Safe, Delete),
     loc("ml-caches", "{local}\\Mozilla\\sccache", W, "sccache compiler cache", Safe, Delete),
     loc("ml-caches", "{home}\\.cache\\torch_extensions", W, "torch C++ extension builds", Safe, Delete),
-    locc("ml-caches", "{home}\\.cache\\pre-commit", W, "pre-commit environments", Safe, Delete, "pre-commit gc", false),
+    locc("ml-caches", "{home}\\.cache\\pre-commit", W, "pre-commit environments", Safe, Delete, "pre-commit clean", false).modes("delete all environments", PRE_COMMIT_GC),
     loc("ml-toolkits", "{pf}\\NVIDIA GPU Computing Toolkit\\CUDA\\v*", W, "CUDA {name}", Review, Clean::None),
     loc("ml-downloads", "{home}\\.cache\\torch\\hub", W, "torch.hub weights", Review, Delete),
     loc("ml-downloads", "{home}\\.cache\\whisper", W, "Whisper models", Review, Delete),
@@ -469,12 +504,12 @@ pub static LOCATIONS: &[LocRule] = &[
     info("{windir}\\Installer", W, "Windows Installer cache", "Copies of .msi/.msp packages Windows needs to repair, update or uninstall programs.", "Never delete files here manually; uninstall programs instead.", Info),
     LocRule { group: "dev-installers", path: "{pd}\\Microsoft\\VisualStudio\\Packages", scope: W, label: "Visual Studio installer cache", safety: Safe, clean: Delete, cmd: None, admin: true,
       what: "Packages the Visual Studio Installer keeps after installing, for repairs and updates.",
-      how: "Safe to delete; the installer downloads payloads again when a repair or update needs them. The _Instances folder (its record of installed instances) is kept. Run `vs_installer.exe --nocache` (or set the KeepDownloadedPayloads policy to 0) so it stops keeping them." },
+      how: "Safe to delete; the installer downloads payloads again when a repair or update needs them. The _Instances folder (its record of installed instances) is kept. Run `vs_installer.exe --nocache` (or set the KeepDownloadedPayloads policy to 0) so it stops keeping them.", mode: "", alts: &[] },
     // listed (never deleted) so a sweep of the cache above goes around it: without it the
     // installer and vswhere no longer know Visual Studio is installed
     LocRule { group: "dev-installers", path: "{pd}\\Microsoft\\VisualStudio\\Packages\\_Instances", scope: W, label: "Visual Studio instance records (kept)", safety: Info, clean: Clean::None, cmd: None, admin: false,
       what: "The Visual Studio Installer's record of every installed Visual Studio instance (state.json per instance), read by the installer, vswhere and build tools.",
-      how: "Never delete it; Strata keeps it when cleaning the installer cache around it." },
+      how: "Never delete it; Strata keeps it when cleaning the installer cache around it.", mode: "", alts: &[] },
     info("{pd}\\Package Cache", W, "Package Cache", "Installer payloads (Visual Studio, .NET, VC++ redistributables) kept for repair and uninstall.", "Deleting breaks repair/uninstall of those products. Remove products you don't need instead.", Info),
     info("{windir}\\System32\\DriverStore", W, "Driver Store", "Every driver package ever staged on this PC, including old GPU drivers.", "Remove old packages with `pnputil /delete-driver oemNN.inf` (admin) or a DriverStore Explorer tool.", Info),
     info("{pf}\\WindowsApps", W, "Microsoft Store apps", "Installed Store and MSIX apps.", "Uninstall apps via Settings › Apps.", Info),
@@ -483,10 +518,10 @@ pub static LOCATIONS: &[LocRule] = &[
     info("{local}\\Microsoft\\Outlook", W, "Outlook data", "Offline mailbox copies (.ost).", "Reduce 'Download email for the past' in Outlook account settings to shrink them.", Info),
     // ---------------- Linux (inside WSL) ----------------
     locc("linux-caches", "~/.cache/pip", L, "pip cache", Safe, Delete, "pip cache purge", false),
-    locc("linux-caches", "~/.cache/uv", L, "uv cache", Safe, Delete, "uv cache prune", false),
+    locc("linux-caches", "~/.cache/uv", L, "uv cache", Safe, Delete, "uv cache clean", false).modes("delete entire cache", UV_PRUNE),
     locc("linux-caches", "~/.npm/_cacache", L, "npm cache", Safe, Delete, "npm cache clean --force", false),
     loc("linux-caches", "~/.npm/_npx", L, "npx cache", Safe, Delete),
-    locc("linux-caches", "~/.local/share/pnpm/store", L, "pnpm store", Safe, Cmd, "pnpm store prune", false),
+    locc("linux-caches", "~/.local/share/pnpm/store", L, "pnpm store", Safe, Cmd, "pnpm store prune --store-dir {path}", false).modes("prune unused", PNPM_ALL),
     locc("linux-caches", "~/.cache/yarn", L, "yarn cache", Safe, Delete, "yarn cache clean", false),
     locc("linux-caches", "~/.bun/install/cache", L, "bun cache", Safe, Delete, "bun pm cache rm", false),
     locc("linux-caches", "~/.cache/go-build", L, "Go build cache", Safe, Delete, "go clean -cache", false),
@@ -524,7 +559,7 @@ pub static LOCATIONS: &[LocRule] = &[
     loc("linux-caches", "~/.cache/vllm", L, "vLLM compile cache", Safe, Delete),
     loc("linux-caches", "~/.cache/sccache", L, "sccache compiler cache", Safe, Delete),
     loc("linux-caches", "~/.cache/vscode-cpptools", L, "C/C++ IntelliSense cache", Safe, Delete),
-    locc("linux-caches", "~/.cache/pre-commit", L, "pre-commit environments", Safe, Delete, "pre-commit gc", false),
+    locc("linux-caches", "~/.cache/pre-commit", L, "pre-commit environments", Safe, Delete, "pre-commit clean", false).modes("delete all environments", PRE_COMMIT_GC),
     loc("linux-caches", "/tmp/torchinductor_*", L, "", Safe, Delete),
     loc("editor-data", "~/.cursor/worktrees/*/*", L, "", Review, Delete),
     loc("ml-toolkits", "/usr/local/cuda-*", L, "", Review, Clean::None),
@@ -534,7 +569,7 @@ pub static LOCATIONS: &[LocRule] = &[
     loc("ml-downloads", "~/.cache/kagglehub", L, "KaggleHub", Review, Delete),
     loc("ml-downloads", "~/.cache/huggingface/datasets", L, "Hugging Face datasets (Arrow cache)", Review, Delete),
     loc("ml-downloads", "~/.cache/huggingface/xet", L, "Hugging Face Xet chunk cache", Safe, Delete),
-    locc("linux-system", "/var/cache/apt/archives", L, "apt package archives", Safe, Cmd, "apt-get clean", true),
+    locc("linux-system", "/var/cache/apt/archives", L, "apt package archives", Safe, Cmd, "apt-get clean", true).modes("delete all archives", APT_AUTOCLEAN),
     locc("linux-system", "/var/log/journal", L, "systemd journal", Safe, Cmd, "journalctl --vacuum-size=200M", true),
     loc("linux-system", "/var/crash", L, "crash reports", Safe, Contents),
     loc("linux-system", "/var/lib/systemd/coredump", L, "core dumps", Safe, Contents),

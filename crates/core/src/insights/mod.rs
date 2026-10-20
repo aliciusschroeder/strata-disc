@@ -104,6 +104,46 @@ pub struct Item {
     pub admin: bool,
     /// Bytes inside that are hard links shared with other places (not freed).
     pub shared: u64,
+    /// Short name of the item's own clean mode when `alts` offers others ("prune unused").
+    #[serde(default)]
+    pub mode_label: String,
+    /// Other ways to clean this item; see `mode`.
+    #[serde(default)]
+    pub alts: Vec<Alt>,
+}
+
+/// Another way to clean an item, which the user can pick instead of the
+/// item's own (e.g. deleting the whole pnpm store instead of pruning it).
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct Alt {
+    /// Short name of the mode ("delete entire store").
+    pub label: String,
+    /// What to expect when picking it.
+    pub note: String,
+    pub clean: Clean,
+    /// The command for `Clean::Command`, in the item's shell.
+    pub cmd: Option<Cmd>,
+    /// Bytes this mode frees (an upper bound for commands).
+    pub bytes: u64,
+}
+
+impl Item {
+    /// Clean mode `i`: 0 (or any index past the alternatives) is the item's
+    /// own (clean, cmd, bytes), 1.. its alternatives in order.
+    pub fn mode(&self, i: usize) -> (Clean, Option<Cmd>, u64) {
+        match i.checked_sub(1).and_then(|k| self.alts.get(k)) {
+            Some(a) => (a.clean.clone(), a.cmd.clone(), a.bytes),
+            None => (self.clean.clone(), self.cmd.clone(), self.bytes),
+        }
+    }
+
+    /// Short name of clean mode `i`; empty for an item without alternatives.
+    pub fn mode_name(&self, i: usize) -> &str {
+        match i.checked_sub(1).and_then(|k| self.alts.get(k)) {
+            Some(a) => &a.label,
+            None => &self.mode_label,
+        }
+    }
 }
 
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
@@ -460,19 +500,24 @@ impl<'a> Ctx<'a> {
         cur
     }
 
-    fn item(&self, node: u32, clean: Clean, label: String, note: String, selected: bool) -> Item {
+    /// Bytes cleaning `node` this way frees (an upper bound for commands).
+    fn freed(&self, node: u32, clean: &Clean) -> u64 {
         let t = self.t;
-        let nd = t.node(node);
-        let bytes = match &clean {
+        match clean {
             Clean::OlderThan(days) => older_than(t, node, *days, self.env.now).into_iter().map(|c| t.exclusive_alloc(c)).sum(),
             Clean::None => 0,
             _ => t.exclusive_alloc(node),
-        };
+        }
+    }
+
+    fn item(&self, node: u32, clean: Clean, label: String, note: String, selected: bool) -> Item {
+        let nd = self.t.node(node);
+        let bytes = self.freed(node, &clean);
         let shared = match clean {
             Clean::Delete | Clean::Contents => nd.alloc.saturating_sub(bytes),
             _ => 0,
         };
-        Item { node, bytes, size: nd.alloc, label, note, mtime: nd.mtime, selected, clean, cmd: None, admin: false, shared }
+        Item { node, bytes, size: nd.alloc, label, note, mtime: nd.mtime, selected, clean, cmd: None, admin: false, shared, mode_label: String::new(), alts: Vec::new() }
     }
 
     fn location_rules(&mut self) {
@@ -533,10 +578,24 @@ impl<'a> Ctx<'a> {
         };
         let mut it = self.item(node, r.clean.clone(), label, note, selected);
         it.admin = r.admin;
-        if let Some(c) = r.cmd.filter(|c| !c.is_empty()) {
-            let shell = if r.scope == Scope::Linux { format!("wsl:{}", self.distro_of(node).unwrap_or_default()) } else { "powershell".to_string() };
-            let text = c.replace("{name}", self.t.name(node));
-            it.cmd = Some(Cmd { text, shell, admin: r.admin });
+        let cmd = |c: &str| {
+            let linux = r.scope == Scope::Linux;
+            let shell = if linux { format!("wsl:{}", self.distro_of(node).unwrap_or_default()) } else { "powershell".to_string() };
+            let mut text = c.replace("{name}", self.t.name(node));
+            if text.contains("{path}") {
+                let p = if linux { sh_arg(&self.t.linux_path(node).unwrap_or_default()) } else { ps_arg(&self.t.path(node)) };
+                text = text.replace("{path}", &p);
+            }
+            Cmd { text, shell, admin: r.admin }
+        };
+        it.cmd = r.cmd.filter(|c| !c.is_empty()).map(cmd);
+        if !r.alts.is_empty() {
+            it.mode_label = r.mode.to_string();
+            it.alts = r
+                .alts
+                .iter()
+                .map(|a| Alt { label: a.label.to_string(), note: a.note.to_string(), clean: a.clean.clone(), cmd: a.cmd.map(cmd), bytes: self.freed(node, &a.clean) })
+                .collect();
         }
         it
     }
@@ -824,7 +883,8 @@ impl<'a> Ctx<'a> {
                 idx.entry(it.node).or_insert((1, ei, ii));
             }
         }
-        let mut deductions: Vec<((u8, usize, usize), u64)> = Vec::new();
+        // (outer item, bytes, mtime of the outer's child the inner item sits in)
+        let mut deductions: Vec<((u8, usize, usize), u64, u32)> = Vec::new();
         for (&node, &loc) in &idx {
             // a kept item (nothing to clean) stays behind when the folder around it is swept
             let bytes = self.item_at(&keys, loc).map(|i| if i.clean == Clean::None { t.exclusive_alloc(i.node) } else { i.bytes }).unwrap_or(0);
@@ -835,29 +895,32 @@ impl<'a> Ctx<'a> {
             let mut cur = t.parent(node);
             while let Some(a) = cur {
                 if let Some(&outer) = idx.get(&a) {
-                    if let Some(oi) = self.item_at(&keys, outer) {
-                        let applies = match oi.clean {
-                            Clean::Delete | Clean::Contents => true,
-                            Clean::OlderThan(days) => t.node(prev).mtime < self.env.now.saturating_sub(days * DAY),
-                            _ => false,
-                        };
-                        if applies {
-                            deductions.push((outer, bytes));
-                        }
-                    }
+                    deductions.push((outer, bytes, t.node(prev).mtime));
                     break;
                 }
                 prev = a;
                 cur = t.parent(a);
             }
         }
-        for (loc, b) in deductions {
+        // every clean mode of the outer item that sweeps the inner one counts it out
+        let now = self.env.now;
+        let sweeps = |c: &Clean, mtime: u32| match c {
+            Clean::Delete | Clean::Contents => true,
+            Clean::OlderThan(days) => mtime < now.saturating_sub(days * DAY),
+            _ => false,
+        };
+        for (loc, b, mtime) in deductions {
             let it = match loc.0 {
                 0 => self.groups.get_mut(keys[loc.1]).and_then(|v| v.get_mut(loc.2)),
                 _ => self.extra.get_mut(loc.1).and_then(|i| i.items.get_mut(loc.2)),
             };
             if let Some(it) = it {
-                it.bytes = it.bytes.saturating_sub(b);
+                if sweeps(&it.clean, mtime) {
+                    it.bytes = it.bytes.saturating_sub(b);
+                }
+                for a in it.alts.iter_mut().filter(|a| sweeps(&a.clean, mtime)) {
+                    a.bytes = a.bytes.saturating_sub(b);
+                }
             }
         }
         for ins in self.extra.iter_mut() {
@@ -2151,6 +2214,15 @@ pub fn ps_arg(s: &str) -> String {
     }
 }
 
+/// One POSIX shell argument: as is when plain, single-quoted otherwise.
+pub fn sh_arg(s: &str) -> String {
+    if plain_token(s) {
+        s.to_string()
+    } else {
+        format!("'{}'", s.replace('\'', "'\\''"))
+    }
+}
+
 /// Text for inside a PowerShell "…" string: backtick-escapes every character
 /// PowerShell treats as special there, typographic quotes included.
 pub fn ps_dq_escape(s: &str) -> String {
@@ -2466,6 +2538,89 @@ mod tests {
         let n = t.resolve("Users\\me\\AppData\\Local\\Google\\Chrome\\User Data\\Profile 1\\Service Worker\\CacheStorage").unwrap();
         assert_eq!(explain(&t, n, &a).unwrap().title, "Chrome › Profile 1 › Service worker cache");
         assert_eq!(fill_label("CUDA {name}", None, "v12.4"), "CUDA v12.4");
+    }
+
+    /// Grafts a Linux tree built by `f` (given its root) into `vhdx` as `distro`.
+    fn graft(t: &mut Tree, vhdx: u32, distro: &str, f: impl FnOnce(&mut TreeBuilder, u32)) {
+        let mut lb = TreeBuilder::new(false);
+        let lr = lb.push(NONE, "/", flags::DIR | flags::FS_ROOT, 0, 0, 0);
+        lb.root = lr;
+        f(&mut lb, lr);
+        let info = crate::codec::HelperInfo { total_bytes: 1 << 40, free_bytes: (1 << 40) - (1 << 30), used_bytes: 1 << 30, ..Default::default() };
+        let alloc = t.node(vhdx).alloc;
+        t.graft(vhdx, &crate::wsl::wrap_for_graft(lb, &info, alloc, distro), distro);
+    }
+
+    /// Creates the folders of a '/'-separated path below `p` (always new ones).
+    fn mkdirs(b: &mut TreeBuilder, mut p: u32, path: &str) -> u32 {
+        for c in path.split('/') {
+            p = dir(b, p, c);
+        }
+        p
+    }
+
+    /// A node inside the (only) grafted distro by its Linux path.
+    fn lin(t: &Tree, p: &str) -> u32 {
+        p.split('/').try_fold(t.grafts[0].fs_root, |n, c| t.find_child_exact(n, c)).expect("linux path")
+    }
+
+    fn item_at(a: &Analysis, n: u32) -> &Item {
+        a.insights.iter().flat_map(|i| i.items.iter()).find(|i| i.node == n).expect("item for node")
+    }
+
+    #[test]
+    fn alternative_clean_modes() {
+        let (mut b, r) = win_tree();
+        let home = mkdirs(&mut b, r, "Users/me");
+        let st = mkdirs(&mut b, home, ".pnpm-store/v10");
+        file(&mut b, st, "blob", 400 * MB);
+        let local = mkdirs(&mut b, home, "AppData/Local");
+        let uv = mkdirs(&mut b, local, "uv/cache");
+        file(&mut b, uv, "wheel", 300 * MB);
+        let pip = mkdirs(&mut b, local, "pip/cache");
+        file(&mut b, pip, "http", 200 * MB);
+        let w = dir(&mut b, r, "wsl");
+        file(&mut b, w, "ext4.vhdx", 4096 * MB);
+        let mut t = b.finalize(TreeInfo { root_path: "C:\\".into(), ..Default::default() });
+        let vhdx = t.resolve("wsl\\ext4.vhdx").unwrap();
+        graft(&mut t, vhdx, "Ubuntu", |lb, lr| {
+            let me = mkdirs(lb, lr, "home/me");
+            let s = mkdirs(lb, me, ".local/share/pnpm/store/v10");
+            lb.push(s, "blob", 0, 500 * MB, 500 * MB, 20_000_000);
+            let u = mkdirs(lb, me, ".cache/uv");
+            lb.push(u, "wheel", 0, 600 * MB, 600 * MB, 20_000_000);
+            let apt = mkdirs(lb, lr, "var/cache/apt/archives");
+            lb.push(apt, "x.deb", 0, 700 * MB, 700 * MB, 20_000_000);
+        });
+        let a = analyze(&t, &env());
+        let ps = |text: &str| Some(Cmd { text: text.into(), shell: "powershell".into(), admin: false });
+        let wsl = |text: &str, admin: bool| Some(Cmd { text: text.into(), shell: "wsl:Ubuntu".into(), admin });
+
+        // pnpm: prune by default, delete the whole store as the alternative
+        let n = t.resolve("Users\\me\\.pnpm-store").unwrap();
+        let it = item_at(&a, n);
+        assert_eq!(it.mode(0), (Clean::Command, ps("pnpm store prune --store-dir 'C:\\Users\\me\\.pnpm-store'"), it.bytes));
+        assert_eq!(it.mode(1), (Clean::Delete, None, t.exclusive_alloc(n)));
+        assert_eq!((it.mode_name(0), it.mode_name(1)), ("prune unused", "delete entire store"));
+        assert!(it.alts[0].note.contains("next install"));
+        assert_eq!(it.mode(7), it.mode(0));
+        // uv: delete by default, prune as the alternative
+        let it = item_at(&a, t.resolve("Users\\me\\AppData\\Local\\uv\\cache").unwrap());
+        assert_eq!(it.clean, Clean::Delete);
+        assert_eq!(it.mode(1), (Clean::Command, ps("uv cache prune"), it.bytes));
+        assert_eq!((it.mode_name(0), it.mode_name(1)), ("delete entire cache", "prune unused"));
+        // a tool without another mode
+        let it = item_at(&a, t.resolve("Users\\me\\AppData\\Local\\pip\\cache").unwrap());
+        assert!(it.alts.is_empty() && it.mode_name(0).is_empty());
+        // inside WSL the commands run in the distro
+        let it = item_at(&a, lin(&t, "home/me/.local/share/pnpm/store"));
+        assert_eq!(it.cmd, wsl("pnpm store prune --store-dir /home/me/.local/share/pnpm/store", false));
+        assert_eq!(it.mode(1).0, Clean::Delete);
+        assert_eq!(item_at(&a, lin(&t, "home/me/.cache/uv")).mode(1).1, wsl("uv cache prune", false));
+        let it = item_at(&a, lin(&t, "var/cache/apt/archives"));
+        assert_eq!(it.mode(0).1, wsl("apt-get clean", true));
+        assert_eq!(it.mode(1).1, wsl("apt-get autoclean", true));
+        assert_eq!(sh_arg("/home/a b/it's"), "'/home/a b/it'\\''s'");
     }
 
     #[test]
