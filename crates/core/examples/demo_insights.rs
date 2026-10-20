@@ -41,7 +41,7 @@ fn main() {
                 tree.path(it.node)
             );
         }
-        if let Some(c) = &i.cmd {
+        for c in &i.cmds {
             println!("   cmd: {} ({})", c.text, c.shell);
         }
     }

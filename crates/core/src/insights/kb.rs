@@ -28,10 +28,19 @@ pub struct Group {
     pub what: &'static str,
     pub how: &'static str,
     pub cmd: Option<&'static str>,
+    /// Where `cmd` runs: "powershell" (Windows only), "wsl" (inside a distro)
+    /// or "any" (the same text works in both shells).
     pub shell: &'static str,
     pub admin: bool,
     pub link: Option<(&'static str, &'static str)>,
     pub project_based: bool,
+}
+
+impl Group {
+    /// The group with its command running in `shell` (see `shell`).
+    const fn runs_in(self, shell: &'static str) -> Group {
+        Group { shell, ..self }
+    }
 }
 
 pub struct LocRule {
@@ -175,11 +184,11 @@ pub static GROUPS: &[Group] = &[
     g("dotnet-caches", "NuGet caches", Category::PackageCaches, Safety::Safe,
       "Global packages folder and HTTP caches.",
       "`dotnet nuget locals all --clear`.",
-      Some("dotnet nuget locals all --clear"), false),
+      Some("dotnet nuget locals all --clear"), false).runs_in("any"),
     g("go-caches", "Go build & module caches", Category::PackageCaches, Safety::Safe,
       "Compiler build cache and downloaded modules.",
       "`go clean -cache` and `go clean -modcache`.",
-      Some("go clean -cache; go clean -modcache"), false),
+      Some("go clean -cache; go clean -modcache"), false).runs_in("any"),
     g("android", "Android emulators & SDK images", Category::VirtualMachines, Safety::Review,
       "Emulator disk images (AVDs) and downloaded system images, several GB each.",
       "Delete AVDs you no longer use from Android Studio's Device Manager; unused system images from the SDK Manager.",
@@ -284,7 +293,7 @@ pub static GROUPS: &[Group] = &[
     g("docker-linux", "Docker Engine data", Category::Wsl, Safety::Review,
       "Images, containers, volumes and build cache of a Docker engine installed inside the distro (not Docker Desktop).",
       "`docker system df` shows what is reclaimable; `docker system prune -f` removes stopped containers, dangling images and unused networks.",
-      Some("docker system df"), false),
+      Some("docker system df"), false).runs_in("wsl"),
 ];
 
 const W: Scope = Scope::Windows;

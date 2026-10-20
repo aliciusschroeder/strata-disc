@@ -170,7 +170,12 @@ pub struct Insight {
     pub safety: Safety,
     pub bytes: u64,
     pub items: Vec<Item>,
+    /// The card's command: the first of `cmds`.
     pub cmd: Option<Cmd>,
+    /// The card's command for every side its items are on (Windows first, then
+    /// each distro), each in that side's shell.
+    #[serde(default)]
+    pub cmds: Vec<Cmd>,
     /// ms-settings: URI or URL with the right switch.
     pub link: Option<(String, String)>,
     /// Ranking score (bytes adjusted by safety).
@@ -310,19 +315,7 @@ pub struct Analysis {
 
 pub fn analyze(t: &Tree, env: &Env) -> Analysis {
     let t0 = std::time::Instant::now();
-    let mut cx = Ctx {
-        t,
-        env,
-        windows_root: None,
-        profiles: Vec::new(),
-        linux: Vec::new(),
-        claimed: FxHashSet::default(),
-        hubs: Vec::new(),
-        docker_desktop: env.wsl.iter().any(|d| d.name.eq_ignore_ascii_case("docker-desktop")),
-        groups: FxHashMap::default(),
-        extra: Vec::new(),
-        known: FxHashMap::default(),
-    };
+    let mut cx = Ctx::new(t, env);
     cx.discover();
     cx.location_rules();
     cx.name_rules();
@@ -364,6 +357,22 @@ pub fn glob_match(pat: &str, name: &str) -> bool {
 }
 
 impl<'a> Ctx<'a> {
+    fn new(t: &'a Tree, env: &'a Env) -> Ctx<'a> {
+        Ctx {
+            t,
+            env,
+            windows_root: None,
+            profiles: Vec::new(),
+            linux: Vec::new(),
+            claimed: FxHashSet::default(),
+            hubs: Vec::new(),
+            docker_desktop: env.wsl.iter().any(|d| d.name.eq_ignore_ascii_case("docker-desktop")),
+            groups: FxHashMap::default(),
+            extra: Vec::new(),
+            known: FxHashMap::default(),
+        }
+    }
+
     fn live(&self, id: u32) -> bool {
         self.t.node(id).flags & (flags::DELETED | flags::VIRTUAL) == 0
     }
@@ -1066,6 +1075,7 @@ impl<'a> Ctx<'a> {
                 bytes: 0,
                 items,
                 cmd: g.cmd.map(|c| Cmd { text: c.to_string(), shell: g.shell.to_string(), admin: g.admin }),
+                cmds: Vec::new(),
                 link: g.link.map(|(a, b)| (a.to_string(), b.to_string())),
                 score: 0.0,
                 distro: None,
@@ -1112,25 +1122,44 @@ impl<'a> Ctx<'a> {
     /// the other way round. Cards about WSL itself (Category::Wsl) are one per
     /// distro either way. Bytes and summary are left to the caller.
     fn split(&self, mut ins: Insight) -> Vec<Insight> {
+        let template = ins.cmd.take();
         let sides: Vec<Option<String>> = ins.items.iter().map(|i| self.side(i.node)).collect();
         let mut kinds: Vec<Option<String>> = sides.clone();
         kinds.sort();
         kinds.dedup();
-        if kinds.is_empty() {
-            return vec![ins];
-        }
         let separate = ins.category == Category::Wsl || self.env.wsl_cards == WslCards::Separate;
-        if !separate && kinds.len() > 1 {
-            let cmd = if ins.cmd.as_ref().is_some_and(|c| c.shell != "url") { ins.cmd.take() } else { None };
+        if kinds.len() < 2 || !separate {
+            // one card: a command for each side its items are on
+            let on: Vec<Option<String>> = if kinds.is_empty() { vec![None] } else { kinds.clone() };
+            ins.cmds = template.iter().flat_map(|c| on.iter().filter_map(|s| cmd_on(c, s))).collect();
+            ins.cmd = ins.cmds.first().cloned();
             for (it, side) in ins.items.iter_mut().zip(&sides) {
-                if let Some(c) = cmd.as_ref().filter(|_| it.clean == Clean::Command && it.cmd.is_none()) {
-                    it.cmd = Some(Cmd { shell: shell_of(side), ..c.clone() });
+                if kinds.len() > 1 {
+                    // the card's command for this item's side goes with the item
+                    if it.clean == Clean::Command && it.cmd.is_none() {
+                        it.cmd = template.as_ref().and_then(|c| cmd_on(c, side));
+                    }
+                    if let Some(d) = side.as_ref().filter(|_| !it.note.contains("WSL")) {
+                        it.note = if it.note.is_empty() { format!("WSL {d}") } else { format!("WSL {d} · {}", it.note) };
+                    }
                 }
-                if let Some(d) = side.as_ref().filter(|_| !it.note.contains("WSL")) {
-                    it.note = if it.note.is_empty() { format!("WSL {d}") } else { format!("WSL {d} · {}", it.note) };
-                }
+                runnable(it, &ins.cmd, side);
             }
-            ins.how = with_space_note(&ins.how);
+            match kinds.as_slice() {
+                [Some(d)] => {
+                    if separate {
+                        ins.id = format!("{}@wsl:{d}", ins.id);
+                    }
+                    ins.title = format!("{} · WSL {d}", ins.title);
+                    ins.link = None;
+                    if ins.category != Category::Wsl {
+                        ins.how = with_space_note(&ins.how);
+                    }
+                    ins.distro = Some(d.clone());
+                }
+                [_, _, ..] => ins.how = with_space_note(&ins.how),
+                _ => {}
+            }
             return vec![ins];
         }
         let items = std::mem::take(&mut ins.items);
@@ -1139,13 +1168,13 @@ impl<'a> Ctx<'a> {
             .map(|side| {
                 let mut p = ins.clone();
                 p.items = items.iter().zip(&sides).filter(|(_, s)| **s == side).map(|(i, _)| i.clone()).collect();
-                if let Some(c) = p.cmd.as_mut().filter(|c| c.shell != "url") {
-                    c.shell = shell_of(&side);
+                p.cmds = template.iter().filter_map(|c| cmd_on(c, &side)).collect();
+                p.cmd = p.cmds.first().cloned();
+                for it in p.items.iter_mut() {
+                    runnable(it, &p.cmd, &side);
                 }
                 if let Some(d) = side {
-                    if separate {
-                        p.id = format!("{}@wsl:{d}", ins.id);
-                    }
+                    p.id = format!("{}@wsl:{d}", ins.id);
                     p.title = format!("{} · WSL {d}", ins.title);
                     // Windows settings pages say nothing about a distro
                     p.link = None;
@@ -1203,6 +1232,7 @@ impl<'a> Ctx<'a> {
             bytes: 0,
             items: Vec::new(),
             cmd: None,
+            cmds: Vec::new(),
             link: None,
             score: 0.0,
             distro: None,
@@ -1622,7 +1652,7 @@ impl<'a> Ctx<'a> {
                 }
             }
             ins.items.sort_by(|a, b| b.bytes.cmp(&a.bytes));
-            ins.cmd = Some(Cmd { text: "hf cache ls".into(), shell: "powershell".into(), admin: false });
+            ins.cmd = Some(Cmd { text: "hf cache ls".into(), shell: "any".into(), admin: false });
             let both: FxHashSet<String> = sides.into_iter().filter(|(_, v)| v.iter().any(|x| x.0) && v.iter().any(|x| !x.0)).map(|(k, _)| k).collect();
             self.push_split(ins, move |cx, ins| {
                 ins.bytes = ins.items.iter().map(|i| i.bytes).sum();
@@ -1680,7 +1710,7 @@ impl<'a> Ctx<'a> {
             self.claim(om);
         }
         if !ins.items.is_empty() {
-            ins.cmd = Some(Cmd { text: "ollama list   # then: ollama rm <model>".into(), shell: "powershell".into(), admin: false });
+            ins.cmd = Some(Cmd { text: "ollama list   # then: ollama rm <model>".into(), shell: "any".into(), admin: false });
             self.push_split(ins, move |_, ins| {
                 ins.bytes = ins.items.iter().map(|i| i.bytes).sum();
                 let mut names: Vec<&String> = ins.items.iter().filter_map(|i| names_of.get(&i.node)).flatten().collect();
@@ -2326,6 +2356,29 @@ fn shell_of(side: &Option<String>) -> String {
     match side {
         Some(d) => format!("wsl:{d}"),
         None => "powershell".into(),
+    }
+}
+
+/// The card command `c` as it runs for items on `side`, or None when its
+/// shell cannot reach that side: "powershell" is Windows only, "wsl" any
+/// distro, "wsl:<distro>" that one, "any" either.
+fn cmd_on(c: &Cmd, side: &Option<String>) -> Option<Cmd> {
+    let shell = match (c.shell.as_str(), side) {
+        ("url", _) | ("powershell", None) => c.shell.clone(),
+        ("any", s) => shell_of(s),
+        ("wsl", Some(d)) => format!("wsl:{d}"),
+        (sh, Some(d)) if sh.strip_prefix("wsl:") == Some(d.as_str()) => c.shell.clone(),
+        _ => return None,
+    };
+    Some(Cmd { shell, ..c.clone() })
+}
+
+/// A command item no command reaches is not offered: the card's command
+/// (`card`) stands in only for items on its own side.
+fn runnable(it: &mut Item, card: &Option<Cmd>, side: &Option<String>) {
+    let reached = it.cmd.is_some() || card.as_ref().is_some_and(|c| c.shell == "url" || c.shell == shell_of(side));
+    if it.clean == Clean::Command && !reached {
+        (it.clean, it.selected) = (Clean::None, false);
     }
 }
 
@@ -3038,14 +3091,25 @@ mod tests {
     /// Every command (card, item, alternative) runs in the shell of the side its items are on.
     fn assert_shells(t: &Tree, a: &Analysis) {
         for ins in &a.insights {
+            let mut sides: Vec<String> = Vec::new();
             for it in &ins.items {
                 let want = shell_of(&side_of(t, it.node));
                 for c in it.cmd.iter().chain(it.alts.iter().filter_map(|x| x.cmd.as_ref())).filter(|c| c.shell != "url") {
                     assert_eq!(c.shell, want, "{} / {}: {}", ins.id, it.label, c.text);
                 }
-                if let Some(c) = ins.cmd.as_ref().filter(|c| c.shell != "url") {
-                    assert_eq!(c.shell, want, "card {} with {}: {}", ins.id, it.label, c.text);
+                // a command item nothing can run is not offered
+                assert!(it.clean != Clean::Command || it.cmd.is_some() || ins.cmd.as_ref().is_some_and(|c| c.shell == want), "{} / {}", ins.id, it.label);
+                if !sides.contains(&want) {
+                    sides.push(want);
                 }
+            }
+            // card commands: the first one is `cmd`, at most one per side, each for a side the card has
+            assert_eq!(ins.cmd.as_ref(), ins.cmds.first(), "{}", ins.id);
+            let mut shells: Vec<&str> = ins.cmds.iter().map(|c| c.shell.as_str()).collect();
+            shells.dedup();
+            assert_eq!(shells.len(), ins.cmds.len(), "{}", ins.id);
+            for c in ins.cmds.iter().filter(|c| c.shell != "url" && !ins.items.is_empty()) {
+                assert!(sides.contains(&c.shell), "card {}: {} in {}", ins.id, c.text, c.shell);
             }
         }
     }
@@ -3100,7 +3164,7 @@ mod tests {
             assert!(!ins.id.contains("@wsl:") || ins.category == Category::Wsl, "{}", ins.id);
             let sides: FxHashSet<Option<String>> = ins.items.iter().map(|i| side_of(&t, i.node)).collect();
             if sides.len() > 1 {
-                assert!(ins.distro.is_none() && ins.cmd.is_none(), "{}", ins.id);
+                assert!(ins.distro.is_none(), "{}", ins.id);
                 assert!(ins.how.ends_with(kb::WSL_SPACE_NOTE));
                 for it in ins.items.iter().filter(|i| side_of(&t, i.node).is_some()) {
                     assert!(it.note.starts_with("WSL Ubuntu-24.04"), "{} / {}", ins.id, it.note);
@@ -3183,14 +3247,27 @@ mod tests {
         assert_eq!(card(&sep, "dotnet-caches@wsl:Debian").cmd.unwrap().shell, "wsl:Debian");
         assert_eq!(card(&sep, "ollama@wsl:Ubuntu").cmd.unwrap().shell, "wsl:Ubuntu");
         assert_eq!(card(&sep, "ollama@wsl:Ubuntu").title, "Ollama models · WSL Ubuntu");
-        // merged: one card; a command only for the items, each in its own shell
+        // merged: one card with the command once per side, each in its own shell
         let d = card(&merged, "dotnet-caches");
-        assert_eq!((d.items.len(), d.cmd.is_none(), d.distro.is_none()), (3, true, true));
+        assert_eq!((d.items.len(), d.distro.is_none()), (3, true));
+        let shells: Vec<&str> = d.cmds.iter().map(|c| c.shell.as_str()).collect();
+        assert_eq!(shells, ["powershell", "wsl:Debian", "wsl:Ubuntu"]);
+        assert!(d.cmds.iter().all(|c| c.text == "dotnet nuget locals all --clear"));
         let o = card(&merged, "ollama");
-        assert!(o.cmd.is_none());
+        assert_eq!(o.cmds.len(), 3);
+        // and with the command items, which run it for their own side
         let mut shells: Vec<String> = o.items.iter().map(|i| i.cmd.clone().expect("item command").shell).collect();
         shells.sort();
         assert_eq!(shells, ["powershell", "wsl:Debian", "wsl:Ubuntu"]);
+        // separate: the Windows-only command of a card is not offered on its WSL half
+        let wsl_only = Insight {
+            category: Category::PackageCaches,
+            cmd: Some(Cmd { text: "Clear-Thing".into(), shell: "powershell".into(), admin: false }),
+            ..card(&sep, "ollama@wsl:Ubuntu")
+        };
+        let cx = Ctx::new(&t, &e);
+        let parts = cx.split(wsl_only);
+        assert_eq!((parts.len(), parts[0].cmd.clone(), parts[0].items[0].clean.clone()), (1, None, Clean::None));
         // Linux system caches stay one card per distro
         for a in [&sep, &merged] {
             assert!(a.insights.iter().any(|i| i.id == "linux-system@wsl:Ubuntu"));

@@ -237,6 +237,7 @@ pub fn insight(t: &Tree, groups: &[DupGroup], now: u32) -> Option<Insight> {
         bytes: waste,
         items,
         cmd: None,
+        cmds: Vec::new(),
         link: None,
         score: waste as f64 * 0.5,
         // copies on both sides of the WSL boundary are the point: never split per distro
