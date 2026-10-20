@@ -310,6 +310,8 @@ pub struct History {
     pub error: std::sync::Arc<parking_lot::Mutex<Option<String>>>,
     /// Runs being written to the file.
     writing: std::sync::Arc<std::sync::atomic::AtomicUsize>,
+    /// Opened from Settings: closing the dialog goes back there.
+    pub from_settings: bool,
 }
 
 impl History {

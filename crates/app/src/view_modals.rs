@@ -254,6 +254,9 @@ impl StrataApp {
         }
         if close {
             self.cleanlog.open = false;
+            if std::mem::take(&mut self.cleanlog.from_settings) {
+                self.show_settings = true;
+            }
         }
     }
 
@@ -901,7 +904,10 @@ impl StrataApp {
                 }
             }
             if widgets::button(ui, &pal, Some(Icon::History), "Cleanup history…", 0, true).clicked() {
+                // in place of Settings, which come back when it closes (a modal over a modal goes under)
+                close = true;
                 self.cleanlog.show(false);
+                self.cleanlog.from_settings = true;
             }
             section(ui, &pal, "About");
             ui.label(egui::RichText::new(format!("Strata {} · fonts: {} / {}", env!("CARGO_PKG_VERSION"), self.fonts.ui, self.fonts.mono)).font(font(12.0)).color(pal.text3));
