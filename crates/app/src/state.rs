@@ -339,6 +339,9 @@ pub struct SearchState {
     pub nested: bool,
     /// Where the syntax help was drawn (kept open while the pointer is on it).
     pub help_rect: Option<egui::Rect>,
+    /// Result to pick again once the search ran on a changed tree: (volume,
+    /// path, the index picked meanwhile; another pick drops it).
+    pub keep: Option<(usize, String, usize)>,
 }
 
 #[derive(Clone, Debug)]

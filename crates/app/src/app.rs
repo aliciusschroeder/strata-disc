@@ -583,6 +583,9 @@ impl StrataApp {
 
     fn install_tree(&mut self, i: usize, tree: Tree, from_scan: bool) {
         let scope = self.side_scope(i);
+        if let Some(old) = self.vols[i].tree.clone() {
+            self.keep_search_pick(i, &old);
+        }
         let v = &mut self.vols[i];
         v.last_scan_ms = tree.info.scan_ms;
         match v.tree.take() {
@@ -657,6 +660,22 @@ impl StrataApp {
     /// Per-item sidebar state of volume `i` onto a new analysis (see `carry::carry_keys`).
     fn carry_items(&mut self, i: usize, from: Option<&Tree>, to: Option<(&Tree, &Analysis)>, settle: bool) {
         crate::carry::carry_keys(&mut self.item_sel, i, from, to, settle);
+    }
+
+    /// Remembers the search result picked, by path, before volume `i`'s tree
+    /// (`old`) is replaced and the search runs again.
+    fn keep_search_pick(&mut self, i: usize, old: &Tree) {
+        let sel = self.search.selected;
+        match &mut self.search.keep {
+            // still waiting for one from an earlier change
+            Some(k) if k.2 == sel => k.2 = 0,
+            keep => {
+                *keep = self.search.results.get(sel).and_then(|&(vi, n)| {
+                    let t = if vi == i { old } else { self.vols[vi].tree.as_deref()? };
+                    ((n as usize) < t.nodes.len()).then(|| (vi, t.path(n), 0))
+                });
+            }
+        }
     }
 
     fn maybe_save_history(&mut self, i: usize) {
@@ -853,6 +872,9 @@ impl StrataApp {
                     let applied = self.vols[i].gen == gen && self.vols[i].tree.is_some();
                     if applied {
                         let scope = self.side_scope(i);
+                        if let Some(old) = self.vols[i].tree.clone() {
+                            self.keep_search_pick(i, &old);
+                        }
                         let v = &mut self.vols[i];
                         if let Some(old) = v.tree.take() {
                             // grafts append and cleaning only marks nodes; a re-graft can reuse ids
@@ -1018,7 +1040,17 @@ impl StrataApp {
                     all.sort_by(|a, b| b.2.cmp(&a.2));
                     self.search.results = all.into_iter().map(|(v, n, _)| (v, n)).collect();
                     self.search.per_vol = res;
-                    self.search.selected = 0;
+                    // the result picked before the tree changed, unless another was picked meanwhile
+                    let keep = self.search.keep.take().filter(|k| k.2 == self.search.selected);
+                    let found = keep.as_ref().and_then(|(vi, p, _)| {
+                        let n = self.vols.get(*vi)?.tree.as_ref()?.resolve(p)?;
+                        self.search.results.iter().position(|r| *r == (*vi, n))
+                    });
+                    self.search.selected = found.unwrap_or(0);
+                    // inside a WSL disk that is not back yet: the next run tries again
+                    if found.is_none() {
+                        self.search.keep = keep.filter(|k| self.vols[k.0].awaits_changes());
+                    }
                     self.search.hl = Some(Arc::new(set));
                     self.search.hl_gen += 1;
                 }
