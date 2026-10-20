@@ -212,6 +212,7 @@ impl Restore {
     /// Puts back what tree `t` (generation `gen`) has now.
     fn apply(&mut self, t: &Tree, v: &mut View, gen: u64) {
         let find = |p: &str| t.resolve(p);
+        let target = v.selected.unwrap_or(v.location);
         if let Some(n) = self.location.as_deref().and_then(find).filter(|&n| t.is_dir(n) || t.node(n).child_count > 0) {
             v.location = n;
             self.location = None;
@@ -223,6 +224,10 @@ impl Restore {
         if let Some(n) = self.anchor.as_deref().and_then(find) {
             v.anchor = Some(n);
             self.anchor = None;
+        }
+        // a hold kept for the stand-in follows the selection back
+        if let Some(h) = v.hold.as_mut().filter(|h| h.target == target) {
+            h.target = v.selected.unwrap_or(v.location);
         }
         self.multi.retain(|p| find(p).map(|n| v.multi.insert(n)).is_none());
         self.expanded.retain(|p| find(p).map(|n| v.expanded.insert(n)).is_none());
@@ -531,6 +536,10 @@ mod tests {
         assert!(v.restore.is_some());
         let mut v2 = View { restore: None, ..view_at(&old, &format!("{LAPI}\\target")) };
         carry(&old, &fresh, &mut v2, 1, false, true);
+        let mut v4 = view_at(&old, &format!("{LAPI}\\target"));
+        v4.hold = Some(ScopeHold { gen: 1, target: sel, scope: old.root });
+        carry(&old, &fresh, &mut v4, 1, false, true);
+        assert_eq!(v4.hold, Some(ScopeHold { gen: 2, target: vhdx, scope: fresh.root }));
         // zoomed into the disk: its folder until the disk has an inside again
         let mut v3 = View { location: old.resolve("wsl\\ext4.vhdx").unwrap(), ..Default::default() };
         carry(&old, &fresh, &mut v3, 1, false, true);
@@ -553,6 +562,9 @@ mod tests {
         assert!(v.restore.is_none());
         carry(&fresh, &full, &mut v3, 2, true, true);
         assert_eq!(v3.location, at("wsl\\ext4.vhdx"));
+        // "Whole drive" held for a selection inside the disk lasts through both
+        carry(&fresh, &full, &mut v4, 2, true, true);
+        assert_eq!(v4.hold, Some(ScopeHold { gen: 3, target: at(&format!("{LAPI}\\target")), scope: full.root }));
         // what the user changed in between stays; the rest comes back
         assert_eq!(v2.selected, full.resolve("Users"));
         assert_eq!(v2.location, at(LAPI));
