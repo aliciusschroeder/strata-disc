@@ -32,6 +32,8 @@ impl StrataApp {
         let (mut close, mut copy, mut export) = (false, false, false);
         let offset = cleanlog::utc_offset();
         let demo = self.demo;
+        self.cleanlog.runs();
+        let file_error = self.cleanlog.error.lock().clone();
         let list_h = (ctx.content_rect().height() - 330.0).clamp(160.0, 560.0);
         let modal = egui::Modal::new(egui::Id::unique("history-modal"))
             .backdrop_color(Color32::from_black_alpha(if pal.dark { 110 } else { 60 }))
@@ -196,6 +198,9 @@ impl StrataApp {
                         if r.demo {
                             how.push("demo data, nothing was deleted".into());
                         }
+                        if r.closed {
+                            how.push("stopped because Strata was closed".into());
+                        }
                         notes.push((how.join(" · "), pal.text3));
                         for (n, c) in notes {
                             ui.horizontal(|ui| {
@@ -210,6 +215,10 @@ impl StrataApp {
             if demo {
                 ui.add_space(6.0);
                 modal_note(ui, &pal, Icon::Info, "Demo runs are kept only until Strata closes; nothing is written to disk.");
+            }
+            if let Some(e) = &file_error {
+                ui.add_space(6.0);
+                modal_note(ui, &pal, Icon::Warning, e);
             }
             ui.add_space(14.0);
             ui.horizontal(|ui| {
