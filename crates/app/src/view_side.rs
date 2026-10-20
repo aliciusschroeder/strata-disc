@@ -670,7 +670,7 @@ impl StrataApp {
                 let mut x = r.min.x + 4.0;
                 if selectable && it.clean != Clean::None {
                     let cb = Rect::from_min_size(pos2(x, r.center().y - 9.0), vec2(18.0, 18.0));
-                    let cresp = ui.interact(cb, ui.scope_id().with(("cb", &ins.id, it.node)), Sense::click());
+                    let cresp = ui.interact(cb, ui.scope_id().with(("cb", &ins.id, it.node)), Sense::click()).on_hover_cursor(egui::CursorIcon::PointingHand);
                     widgets::check(ui, &pal, sel, cb, cresp.hovered());
                     if cresp.clicked() {
                         self.item_sel.insert(sel_key(vi, ins, i), !sel);
