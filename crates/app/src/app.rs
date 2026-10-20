@@ -76,6 +76,10 @@ pub enum Act {
     RestartAdmin,
     /// Leave search mode, keeping the selection (Enter on a result).
     EndSearch,
+    /// Expand a folder and the folders below it, nearest levels first, up to a cap.
+    ExpandWithin(usize, u32),
+    /// Collapse a folder and everything below it; on the root, collapse all.
+    CollapseWithin(usize, u32),
 }
 
 pub struct Opts {
@@ -136,6 +140,10 @@ pub struct StrataApp {
     pub(crate) hwnd: Option<isize>,
     pub(crate) last_theme_check: f64,
 }
+
+/// Limits of "Expand all within", so a click on a drive root stays quick.
+const EXPAND_MAX_DIRS: usize = 5_000;
+const EXPAND_MAX_ROWS: usize = 100_000;
 
 /// Normalized rect of `n` (or its closest ancestor drawn) in a layout.
 pub(crate) fn node_uv(l: &crate::treemap::Layout, t: &Tree, n: u32) -> Option<Rect> {
@@ -1183,6 +1191,30 @@ impl StrataApp {
                         v.expanded.insert(n);
                     }
                     v.expand_gen += 1;
+                }
+                Act::ExpandWithin(vi, n) => {
+                    if let Some(t) = self.vols[vi].tree.clone() {
+                        let (dirs, capped) = crate::view_center::expand_within(&t, n, EXPAND_MAX_DIRS, EXPAND_MAX_ROWS);
+                        let v = &mut self.vols[vi].view;
+                        v.expanded.extend(t.ancestors(n));
+                        v.expanded.extend(dirs.iter().copied());
+                        v.expand_gen += 1;
+                        v.scroll_to = Some(n);
+                        if capped {
+                            self.toast(format!("Expanded the nearest {} folders; deeper ones stay collapsed", fmt::count(dirs.len() as u64)), false);
+                        }
+                    }
+                }
+                Act::CollapseWithin(vi, n) => {
+                    if let Some(t) = self.vols[vi].tree.clone() {
+                        let v = &mut self.vols[vi].view;
+                        v.expanded.retain(|&x| (x as usize) >= t.nodes.len() || !t.is_ancestor(n, x));
+                        // the top level stays open
+                        v.expanded.insert(t.root);
+                        v.expand_gen += 1;
+                        // "Collapse all" keeps the selection (or the folder now hiding it) in view
+                        v.scroll_to = Some(if n == t.root { v.selected.map_or(n, |s| crate::view_center::shown_row(&t, &v.expanded, s)) } else { n });
+                    }
                 }
                 Act::SetVolume(i) => {
                     self.cur = i;

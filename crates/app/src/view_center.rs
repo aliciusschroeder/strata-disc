@@ -364,11 +364,37 @@ impl StrataApp {
         true
     }
 
-    fn tree_header(&mut self, ui: &mut Ui, cols: &Cols) {
+    fn tree_header(&mut self, ui: &mut Ui, cols: &Cols, root: u32) {
         let pal = self.pal;
         let (rect, _) = ui.allocate_exact_size(vec2(ui.available_width(), 26.0), Sense::hover());
         let p = ui.painter();
         p.hline(rect.x_range(), rect.max.y - 0.5, Stroke::new(1.0, pal.border_soft));
+        // collapse all, at the right end of the name column
+        let name_x1 = cols.bar_x.min(cols.size_x1 - 90.0);
+        let wide = name_x1 - rect.min.x > 260.0;
+        let cr = Rect::from_min_max(pos2(name_x1 - if wide { 96.0 } else { 28.0 }, rect.min.y + 2.0), pos2(name_x1 - 4.0, rect.max.y - 2.0));
+        let can = self.vols[self.cur].view.expanded.len() > 1;
+        let cresp = ui.interact(cr, ui.scope_id().with("collapse-all"), if can { Sense::click() } else { Sense::hover() });
+        if cresp.hovered() && can {
+            ui.painter().rect_filled(cr, CornerRadius::same(5), pal.hover);
+        }
+        let ccol = if !can {
+            with_alpha(pal.text3, 0.5)
+        } else if cresp.hovered() {
+            pal.text
+        } else {
+            pal.text3
+        };
+        let ic = pos2(cr.min.x + 13.0, cr.center().y);
+        for dy in [-3.0, 3.0] {
+            icons::paint(ui.painter(), Rect::from_center_size(ic + vec2(0.0, dy), vec2(12.0, 12.0)), Icon::ChevronUp, ccol);
+        }
+        if wide {
+            ui.painter().text(pos2(cr.min.x + 24.0, cr.center().y), Align2::LEFT_CENTER, "Collapse all", font(12.0), ccol);
+        }
+        if cresp.on_hover_text("Collapse all folders").clicked() {
+            self.acts.push(Act::CollapseWithin(self.cur, root));
+        }
         let (sort, asc) = (self.vols[self.cur].view.sort, self.vols[self.cur].view.asc);
         let mut head = |x0: f32, x1: f32, label: &str, s: Sort, right: bool| {
             if x1 - x0 < 8.0 {
@@ -412,7 +438,7 @@ impl StrataApp {
                 }
             }
         };
-        head(rect.min.x + 8.0, cols.bar_x.min(cols.size_x1 - 90.0), "Name", Sort::Name, false);
+        head(rect.min.x + 8.0, cr.min.x - 4.0, "Name", Sort::Name, false);
         head(cols.size_x1 - 90.0, cols.size_x1, "Size on disk", Sort::Size, true);
         head(cols.size_x1, cols.files_x1, "Files", Sort::Files, true);
         head(cols.files_x1, cols.mod_x1, "Modified", Sort::Modified, true);
@@ -422,7 +448,7 @@ impl StrataApp {
         let rebuilt = self.rebuild_rows(t);
         let w = ui.available_width();
         let cols = Cols::new(ui.max_rect().min.x, w);
-        self.tree_header(ui, &cols);
+        self.tree_header(ui, &cols, t.root);
         let vi = self.cur;
         let nrows = self.vols[vi].view.rows.len();
         // scroll target; egui bounds the offset by last frame's content, so
@@ -587,6 +613,18 @@ impl StrataApp {
                 self.acts.push(Act::Zoom(vi, n, None));
                 ui.close();
             }
+            if nd.child_count > 0 {
+                if ui.button("Expand all within").clicked() {
+                    self.acts.push(Act::ExpandWithin(vi, n));
+                    ui.close();
+                }
+                // the root row stays open, so it doesn't count
+                let any = self.vols[vi].view.expanded.iter().any(|&x| x != t.root && (x as usize) < t.nodes.len() && t.is_ancestor(n, x));
+                if ui.add_enabled(any, egui::Button::new("Collapse all within")).clicked() {
+                    self.acts.push(Act::CollapseWithin(vi, n));
+                    ui.close();
+                }
+            }
             if ui.button("Show in Explorer").clicked() {
                 self.acts.push(Act::Explorer(path.clone()));
                 ui.close();
@@ -646,7 +684,7 @@ impl StrataApp {
     pub(crate) fn tree_keys(&mut self, ctx: &egui::Context) {
         let Some(t) = self.tree() else { return };
         let vi = self.cur;
-        let (up, down, left, right, enter, del, shift, pgup, pgdn, home, end, copy) = ctx.input(|i| {
+        let (up, down, left, right, enter, del, shift, pgup, pgdn, home, end, copy, star) = ctx.input(|i| {
             (
                 i.key_pressed(egui::Key::ArrowUp),
                 i.key_pressed(egui::Key::ArrowDown),
@@ -660,12 +698,18 @@ impl StrataApp {
                 i.key_pressed(egui::Key::Home),
                 i.key_pressed(egui::Key::End),
                 copy_pressed(i),
+                // numpad * as in Explorer (egui has no key for it, only the text)
+                i.events.iter().any(|e| matches!(e, egui::Event::Text(t) if t == "*")),
             )
         });
-        if !(up || down || left || right || enter || del || pgup || pgdn || home || end || copy) || self.search.active || self.plan.is_some() || self.show_settings {
+        if !(up || down || left || right || enter || del || pgup || pgdn || home || end || copy || star) || self.search.active || self.plan.is_some() || self.show_settings {
             return;
         }
         let v = &self.vols[vi].view;
+        if let Some(s) = v.selected.filter(|&s| star && t.node(s).child_count > 0) {
+            self.acts.push(Act::ExpandWithin(vi, s));
+            return;
+        }
         let rows = &v.rows;
         if rows.is_empty() {
             return;
@@ -1232,6 +1276,34 @@ pub fn display_name(t: &Tree, n: u32) -> String {
     t.name(n).to_string()
 }
 
+/// Folders to open for "Expand all within" `n`: `n` and the folders below
+/// it, breadth-first so the nearest levels come first, skipping free space,
+/// virtual and deleted nodes. Stops before `max_dirs` folders or about
+/// `max_rows` rows (true when it stopped early); `n` itself is always in.
+pub(crate) fn expand_within(t: &Tree, n: u32, max_dirs: usize, max_rows: usize) -> (Vec<u32>, bool) {
+    let mut out = Vec::new();
+    let mut rows = 0usize;
+    let mut queue = std::collections::VecDeque::from([n]);
+    while let Some(d) = queue.pop_front() {
+        let kids = t.children(d);
+        if !out.is_empty() && (out.len() >= max_dirs || rows + kids.len() > max_rows) {
+            return (out, true);
+        }
+        out.push(d);
+        rows += kids.len();
+        queue.extend(kids.iter().copied().filter(|&c| t.node(c).child_count > 0 && t.node(c).flags & (flags::VIRTUAL | flags::FREE | flags::DELETED) == 0));
+    }
+    (out, false)
+}
+
+/// The row showing `n` with the folders in `expanded` open: `n`, or its
+/// highest collapsed ancestor.
+pub(crate) fn shown_row(t: &Tree, expanded: &rustc_hash::FxHashSet<u32>, n: u32) -> u32 {
+    let mut chain: Vec<u32> = t.ancestors(n).collect();
+    chain.reverse();
+    chain.into_iter().find(|a| !expanded.contains(a)).unwrap_or(n)
+}
+
 type BadgeColor = fn(&crate::theme::Pal) -> Color32;
 
 pub fn node_badge(t: &Tree, n: u32) -> Option<(&'static str, BadgeColor)> {
@@ -1273,4 +1345,61 @@ fn copy_pressed(i: &egui::InputState) -> bool {
 /// modifiers decide).
 fn shift_delete(i: &egui::InputState) -> bool {
     i.modifiers.shift && !i.modifiers.command && i.events.iter().any(|e| matches!(e, egui::Event::Cut))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use rustc_hash::FxHashSet;
+    use strata_core::tree::{TreeBuilder, TreeInfo, NONE};
+
+    /// C:\ with a (a1 (a1x), a2 file), b (b1), a file, and a virtual node with a child.
+    fn tree() -> Tree {
+        let mut b = TreeBuilder::new(true);
+        let root = b.push(NONE, "C:", flags::DIR | flags::FS_ROOT, 0, 0, 0);
+        b.root = root;
+        let a = b.push(root, "a", flags::DIR, 0, 0, 0);
+        let a1 = b.push(a, "a1", flags::DIR, 0, 0, 0);
+        let a1x = b.push(a1, "a1x", flags::DIR, 0, 0, 0);
+        b.push(a1x, "f", 0, 1 << 20, 1 << 20, 0);
+        b.push(a, "a2", 0, 1 << 20, 1 << 20, 0);
+        let bb = b.push(root, "b", flags::DIR, 0, 0, 0);
+        let b1 = b.push(bb, "b1", flags::DIR, 0, 0, 0);
+        b.push(b1, "f", 0, 4096, 4096, 0);
+        b.push(root, "top.bin", 0, 4096, 4096, 0);
+        let mut t = b.finalize(TreeInfo { root_path: "C:\\".into(), ..Default::default() });
+        let v = t.add_virtual_child(t.root, "Unaccounted", 0, 0, 4096);
+        t.add_pseudo_child(v, "inside", 0, 4096);
+        t
+    }
+
+    #[test]
+    fn expand_within_goes_level_by_level_and_stops_at_the_caps() {
+        let t = tree();
+        let id = |p: &str| t.resolve(p).unwrap();
+        let (all, capped) = expand_within(&t, t.root, 100, 100);
+        // nearest levels first; files and virtual nodes are not folders to open
+        assert_eq!(all, vec![t.root, id("a"), id("b"), id("a\\a1"), id("b\\b1"), id("a\\a1\\a1x")]);
+        assert!(!capped);
+        assert_eq!(expand_within(&t, t.root, 3, 100), (vec![t.root, id("a"), id("b")], true));
+        // root (4 children) + a (2) fit in 6 rows, b would not
+        assert_eq!(expand_within(&t, t.root, 100, 6), (vec![t.root, id("a")], true));
+        // the folder itself always opens
+        assert_eq!(expand_within(&t, id("a"), 100, 0), (vec![id("a")], true));
+        assert_eq!(expand_within(&t, id("b"), 100, 100), (vec![id("b"), id("b\\b1")], false));
+    }
+
+    #[test]
+    fn shown_row_is_the_highest_collapsed_ancestor() {
+        let t = tree();
+        let id = |p: &str| t.resolve(p).unwrap();
+        let mut exp: FxHashSet<u32> = [t.root].into_iter().collect();
+        assert_eq!(shown_row(&t, &exp, id("a\\a1\\a1x")), id("a"));
+        assert_eq!(shown_row(&t, &exp, id("b")), id("b"));
+        exp.insert(id("a"));
+        assert_eq!(shown_row(&t, &exp, id("a\\a1\\a1x")), id("a\\a1"));
+        exp.insert(id("a\\a1"));
+        assert_eq!(shown_row(&t, &exp, id("a\\a1\\a1x")), id("a\\a1\\a1x"));
+        assert_eq!(shown_row(&t, &FxHashSet::default(), id("b\\b1")), t.root);
+    }
 }

@@ -31,11 +31,12 @@ impl StrataApp {
             ui.set_width(460.0);
             ui.label(egui::RichText::new("Keyboard and mouse").font(font_semi(17.0)).color(pal.text));
             ui.add_space(8.0);
-            let rows: [(&str, &str); 18] = [
+            let rows: [(&str, &str); 19] = [
                 ("F5", "rescan the drive (and look inside WSL again)"),
                 ("Ctrl+F", "search; Enter jumps to the first match"),
                 ("↑ ↓  PgUp PgDn  Home End", "move in the tree or search results"),
                 ("→ ←", "expand / collapse, go to parent"),
+                ("Numpad *", "expand all folders within the selected one"),
                 ("Enter, double-click (tree)", "zoom the treemap into the folder"),
                 ("Backspace", "zoom out one level"),
                 ("Alt+← Alt+→, mouse back/forward", "back / forward"),
