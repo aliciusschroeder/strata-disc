@@ -103,7 +103,7 @@ impl StrataApp {
     /// Selects `n` from the sidebar without moving the sidebar's scope.
     fn select_keep_scope(&mut self, vi: usize, n: u32) {
         let scope = self.side_scope(vi);
-        self.vols[vi].view.hold = Some(ScopeHold { gen: self.vols[vi].gen, target: n, scope, fresh: true });
+        self.vols[vi].view.hold = Some(ScopeHold { gen: self.vols[vi].gen, target: n, scope });
         self.acts.push(Act::Select(vi, n, true));
     }
 
@@ -112,7 +112,7 @@ impl StrataApp {
         let gen = self.vols[vi].gen;
         let v = &mut self.vols[vi].view;
         let target = v.selected.unwrap_or(v.location);
-        v.hold = Some(ScopeHold { gen, target, scope: root, fresh: false });
+        v.hold = Some(ScopeHold { gen, target, scope: root });
     }
 
     /// Insight items in the current sidebar scope (cached per volume, tree, analysis and scope).
@@ -1328,15 +1328,14 @@ mod tests {
 
     #[test]
     fn scope_hold_lasts_until_the_selection_moves() {
-        let h = ScopeHold { gen: 3, target: 7, scope: 2, fresh: true };
+        let h = ScopeHold { gen: 3, target: 7, scope: 2 };
         assert_eq!(h.scope_for(3, 7), Some(2));
         // another selection or a new tree follow the selection again
         assert_eq!(h.scope_for(3, 8), None);
         assert_eq!(h.scope_for(4, 7), None);
-        // the select the sidebar queued keeps it once; selecting again elsewhere ends it
-        let kept = h.after_select(7).unwrap();
-        assert!(!kept.fresh);
-        assert_eq!(kept.after_select(7), None);
-        assert_eq!(h.after_select(9), None);
+        // picking the held node again keeps it; moving anywhere else ends it
+        assert_eq!(h.kept_for(7), Some(h));
+        assert_eq!(h.kept_for(7).and_then(|h| h.kept_for(7)), Some(h));
+        assert_eq!(h.kept_for(9), None);
     }
 }

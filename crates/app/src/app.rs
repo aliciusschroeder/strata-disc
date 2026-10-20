@@ -1121,8 +1121,6 @@ impl StrataApp {
                     if vi != self.cur {
                         self.cur = vi;
                     }
-                    // a selection made outside the sidebar moves its scope
-                    self.vols[vi].view.hold = self.vols[vi].view.hold.and_then(|h| h.after_select(n));
                     if let Some(t) = self.vols[vi].tree.clone() {
                         let v = &mut self.vols[vi].view;
                         v.selected = Some(n);
@@ -1324,6 +1322,12 @@ impl StrataApp {
                     self.request_search();
                 }
             }
+        }
+        // a selection or location change made outside the sidebar moves its scope
+        // (checked once all acts ran: the sidebar's own select comes with its hold)
+        for v in self.vols.iter_mut() {
+            let target = v.view.selected.unwrap_or(v.view.location);
+            v.view.hold = v.view.hold.and_then(|h| h.kept_for(target));
         }
     }
 

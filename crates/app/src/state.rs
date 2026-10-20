@@ -439,15 +439,14 @@ pub enum SideTab {
 
 /// Scope the Insights and Types tabs keep while the selection is one the
 /// sidebar made itself (clicking an insight item) or after "Whole drive";
-/// any selection change made elsewhere ends it. Each volume has its own.
+/// it ends when the selection (or, with nothing selected, the location)
+/// moves anywhere else. Each volume has its own.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct ScopeHold {
     pub gen: u64,
-    /// `selected.unwrap_or(location)` when the hold was made.
+    /// `selected.unwrap_or(location)` the hold is for.
     pub target: u32,
     pub scope: u32,
-    /// Made for the `Act::Select` the sidebar just queued; any other select ends it.
-    pub fresh: bool,
 }
 
 impl ScopeHold {
@@ -456,9 +455,10 @@ impl ScopeHold {
         (self.gen == gen && self.target == target).then_some(self.scope)
     }
 
-    /// The hold after `n` is selected: it outlives only the select it was made for.
-    pub fn after_select(self, n: u32) -> Option<ScopeHold> {
-        (self.fresh && self.target == n).then_some(ScopeHold { fresh: false, ..self })
+    /// The hold once the view's target is `target`: picking the same node
+    /// again keeps it, anything else ends it for good.
+    pub fn kept_for(self, target: u32) -> Option<ScopeHold> {
+        (self.target == target).then_some(self)
     }
 }
 
