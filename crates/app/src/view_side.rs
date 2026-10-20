@@ -14,6 +14,11 @@ use strata_core::insights::{self, Category, Clean, Insight, Safety};
 use strata_core::kind::Kind;
 use strata_core::tree::{flags, Tree};
 
+/// Items an insight card lists before "Show next".
+const PAGE: usize = 8;
+/// Items "Show next" adds.
+const NEXT: usize = 20;
+
 fn cat_icon(c: Category) -> Icon {
     match c {
         Category::DevArtifacts => Icon::Package,
@@ -586,7 +591,7 @@ impl StrataApp {
             ui.add_space(6.0);
             // items
             let n = idx.len();
-            let listed = if self.show_all_items.contains(&ins.id) { n } else { n.min(8) };
+            let listed = self.card_shown.get(&ins.id).copied().unwrap_or(PAGE).min(n);
             let selectable = idx.iter().any(|&i| ins.items[i as usize].clean != Clean::None);
             for &i in &idx[..listed] {
                 let i = i as usize;
@@ -640,8 +645,29 @@ impl StrataApp {
                 let node = it.node;
                 resp.context_menu(|ui| self.node_menu(ui, t, node));
             }
-            if n > listed && widgets::link(ui, &pal, None, &format!("Show all {n}"), 12.0).clicked() {
-                self.show_all_items.insert(ins.id.clone());
+            // paging: next 20, all, or back to the first few
+            let rest = n - listed;
+            if rest > 0 || listed > PAGE {
+                ui.add_space(4.0);
+                ui.scope(|ui| {
+                    ui.spacing_mut().item_spacing.y = 2.0;
+                    if rest > NEXT && widgets::link(ui, &pal, None, &format!("Show next {NEXT}"), 12.0).clicked() {
+                        self.card_shown.insert(ins.id.clone(), listed + NEXT);
+                    }
+                    ui.horizontal(|ui| {
+                        if rest > 0 && widgets::link(ui, &pal, None, &format!("Show all {n}"), 12.0).clicked() {
+                            self.card_shown.insert(ins.id.clone(), usize::MAX);
+                        }
+                        if listed > PAGE {
+                            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                                if widgets::link(ui, &pal, None, "Show fewer", 12.0).clicked() {
+                                    self.card_shown.remove(&ins.id);
+                                    self.scroll_card = Some(ins.id.clone());
+                                }
+                            });
+                        }
+                    });
+                });
             }
             if ins.category == Category::LargeFiles && widgets::link(ui, &pal, None, "List every file over 500 MB", 12.0).clicked() {
                 self.search.text = ">500mb".into();

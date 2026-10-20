@@ -104,7 +104,8 @@ pub struct StrataApp {
     pub(crate) games: Vec<insights::Game>,
     pub(crate) show_settings: bool,
     pub(crate) open_cards: FxHashSet<String>,
-    pub(crate) show_all_items: FxHashSet<String>,
+    /// Items listed per insight card, by card id (8 until "Show next"/"Show all").
+    pub(crate) card_shown: FxHashMap<String, usize>,
     pub(crate) filter: Option<Safety>,
     pub(crate) hover_node: Option<(usize, u32)>,
     pub(crate) acts: Vec<Act>,
@@ -205,7 +206,7 @@ impl StrataApp {
             games: Vec::new(),
             show_settings: false,
             open_cards: FxHashSet::default(),
-            show_all_items: FxHashSet::default(),
+            card_shown: FxHashMap::default(),
             filter: None,
             hover_node: None,
             acts: Vec::new(),
