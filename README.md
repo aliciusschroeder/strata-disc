@@ -41,7 +41,7 @@ Space-separated terms; all must match.
 | Ctrl+F | search; Enter jumps to the first match |
 | ↑ ↓ PgUp PgDn Home End | move in the tree or search results |
 | → ← | expand / collapse, go to parent |
-| Enter | zoom the treemap into the folder |
+| Enter, double-click (tree) | zoom the treemap into the folder |
 | Backspace | zoom out one level |
 | Alt+← Alt+→, mouse back/forward | back / forward |
 | Ctrl+click, Shift+click | select several items |
@@ -50,7 +50,7 @@ Space-separated terms; all must match.
 | Ctrl+B | show or hide the insights panel |
 | Esc | clear search, type filter or selection |
 | Click (treemap) | select; click again to go one level deeper |
-| Double-click (treemap) | zoom into the folder |
+| Double-click (treemap) | select the item under the pointer |
 | Wheel (treemap) | zoom in / out |
 | Right-click | Explorer, terminal, WSL shell, copy, delete |
 | Drop a folder | scan only that folder |

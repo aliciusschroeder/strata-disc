@@ -325,13 +325,14 @@ impl StrataApp {
         }
     }
 
-    fn rebuild_rows(&mut self, t: &Tree) {
+    /// True when the rows changed.
+    fn rebuild_rows(&mut self, t: &Tree) -> bool {
         let vi = self.cur;
         let gen = self.vols[vi].gen;
         let v = &mut self.vols[vi].view;
         let key = (gen, v.expand_gen, v.sort, v.asc);
         if v.rows_key == key && !v.rows.is_empty() {
-            return;
+            return false;
         }
         v.rows_key = key;
         v.rows.clear();
@@ -360,6 +361,7 @@ impl StrataApp {
                 break;
             }
         }
+        true
     }
 
     fn tree_header(&mut self, ui: &mut Ui, cols: &Cols) {
@@ -417,15 +419,18 @@ impl StrataApp {
     }
 
     pub(crate) fn tree_table(&mut self, ui: &mut Ui, t: &Arc<Tree>) {
-        self.rebuild_rows(t);
+        let rebuilt = self.rebuild_rows(t);
         let w = ui.available_width();
         let cols = Cols::new(ui.max_rect().min.x, w);
         self.tree_header(ui, &cols);
         let vi = self.cur;
         let nrows = self.vols[vi].view.rows.len();
-        // scroll target
+        // scroll target; egui bounds the offset by last frame's content, so
+        // after the rows changed it waits a frame
         let mut force_offset = None;
-        if let Some(target) = self.vols[vi].view.scroll_to.take() {
+        if rebuilt && self.vols[vi].view.scroll_to.is_some() {
+            ui.ctx().request_repaint();
+        } else if let Some(target) = self.vols[vi].view.scroll_to.take() {
             if let Some(idx) = self.vols[vi].view.rows.iter().position(|r| r.0 == target) {
                 let v = &self.vols[vi].view;
                 let y = idx as f32 * ROW_H;
@@ -993,7 +998,9 @@ impl StrataApp {
                 }
                 self.treemap_tooltip(ui, pos, t, &layout, idx, loc);
                 if resp.clicked() {
-                    // first click picks the item at this level, each further click one level deeper
+                    // first click picks the item at this level, each further click one level deeper;
+                    // a double-click picks the item right under the pointer and does not zoom
+                    // (Enter, the tree and the wheel do); its first click only revealed an ancestor
                     let mut chain: Vec<u32> = Vec::with_capacity(path.len());
                     for &pi in path.iter().skip(1) {
                         let n = layout.items[pi].node;
@@ -1003,20 +1010,11 @@ impl StrataApp {
                     }
                     let sel = self.vols[vi].view.selected;
                     let pick = match sel.and_then(|s| chain.iter().position(|&n| n == s)) {
+                        _ if resp.double_clicked() => chain.last().copied().unwrap_or(it.node),
                         Some(k) => chain[(k + 1).min(chain.len() - 1)],
                         None => chain.first().copied().unwrap_or(it.node),
                     };
                     self.acts.push(Act::Select(vi, pick, true));
-                }
-                if resp.double_clicked() && path.len() > 1 {
-                    let target = layout.items[path[1]];
-                    if t.node(target.node).child_count > 0 && !target.lumped {
-                        let uv = Rect::from_min_max(
-                            pos2(target.r.x0 / layout.w as f32, target.r.y0 / layout.h as f32),
-                            pos2(target.r.x1 / layout.w as f32, target.r.y1 / layout.h as f32),
-                        );
-                        self.acts.push(Act::Zoom(vi, target.node, Some(uv)));
-                    }
                 }
                 let scroll: f32 = ui.input(|i| {
                     i.events
