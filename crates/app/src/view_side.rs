@@ -724,7 +724,7 @@ impl StrataApp {
                     ui.painter().text(pos2(r.max.x - 4.0, r.center().y), Align2::RIGHT_CENTER, format!("{on} of {} ticked", pickable.len()), font(11.5), pal.text3);
                 }
                 ui.painter().hline(r.min.x + 4.0..=r.max.x - 4.0, r.max.y + 1.5, Stroke::new(1.0, pal.border_soft));
-                if resp.clicked() {
+                if resp.on_hover_cursor(egui::CursorIcon::PointingHand).clicked() {
                     let to = state != Some(true);
                     for &i in &pickable {
                         self.item_sel.insert(sel_key(vi, ins, i), to);
