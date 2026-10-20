@@ -713,22 +713,34 @@ impl StrataApp {
                 }
             }
             ui.add_space(12.0);
+            // the choices and notes below follow what the plan lists, not what is ticked, so the
+            // dialog keeps its height while ticking; they are disabled while they do not apply
+            let win_listed: Vec<bool> = plan
+                .entries
+                .iter()
+                .filter(|e| e.linux.is_none() && !matches!(e.mode, Clean::Command) && (e.on || win_deletes == 0))
+                .map(|e| e.path.to_ascii_lowercase().contains("\\$recycle.bin"))
+                .collect();
+            let wsl_listed: rustc_hash::FxHashSet<String> =
+                plan.entries.iter().filter(|e| !matches!(e.mode, Clean::Command)).filter_map(|e| e.linux.as_ref().map(|l| l.0.clone())).collect();
+            let cmd_listed = plan.entries.iter().any(|e| matches!(e.mode, Clean::Command));
             // emptying a Recycle Bin is permanent by nature; no choice to offer
-            let bin_only =
-                win_deletes > 0 && on.iter().filter(|e| e.linux.is_none() && !matches!(e.mode, Clean::Command)).all(|e| e.path.to_ascii_lowercase().contains("\\$recycle.bin"));
+            let bin_only = !win_listed.is_empty() && win_listed.iter().all(|&b| b);
             if bin_only {
                 plan.permanent = true;
                 ui.label(egui::RichText::new("Emptying the Recycle Bin is permanent.").font(font(11.5)).color(pal.text3));
                 ui.add_space(4.0);
-            } else if win_deletes > 0 {
-                ui.horizontal(|ui| {
-                    if widgets::radio(ui, &pal, !plan.permanent, "Move to Recycle Bin", 13.0).clicked() {
-                        plan.permanent = false;
-                    }
-                    ui.add_space(12.0);
-                    if widgets::radio(ui, &pal, plan.permanent, "Delete permanently", 13.0).clicked() {
-                        plan.permanent = true;
-                    }
+            } else if !win_listed.is_empty() {
+                ui.add_enabled_ui(win_deletes > 0, |ui| {
+                    ui.horizontal(|ui| {
+                        if widgets::radio(ui, &pal, !plan.permanent, "Move to Recycle Bin", 13.0).clicked() {
+                            plan.permanent = false;
+                        }
+                        ui.add_space(12.0);
+                        if widgets::radio(ui, &pal, plan.permanent, "Delete permanently", 13.0).clicked() {
+                            plan.permanent = true;
+                        }
+                    });
                 });
                 let hint = if plan.permanent {
                     "Space is freed right away; deleted files cannot be restored."
@@ -740,17 +752,18 @@ impl StrataApp {
             }
             // distros something is deleted inside of: only those can be compacted
             let wsl_on: rustc_hash::FxHashSet<String> = on.iter().filter(|e| !matches!(e.mode, Clean::Command)).filter_map(|e| e.linux.as_ref().map(|l| l.0.clone())).collect();
-            if wsl_bytes > 0 {
+            if !wsl_listed.is_empty() {
                 modal_note(ui, &pal, Icon::Penguin, "Files inside WSL are deleted permanently. Windows gets the space back after the virtual disk is compacted.");
-                for c in plan.compact.iter_mut().filter(|c| wsl_on.contains(&c.distro)) {
-                    widgets::check_row(ui, &pal, &mut c.on, &format!("Compact the {} disk afterwards (stops WSL and Docker Desktop, needs admin)", c.distro), 12.5);
+                for c in plan.compact.iter_mut().filter(|c| wsl_listed.contains(&c.distro)) {
+                    let text = format!("Compact the {} disk afterwards (stops WSL and Docker Desktop, needs admin)", c.distro);
+                    ui.add_enabled_ui(wsl_on.contains(&c.distro), |ui| widgets::check_row(ui, &pal, &mut c.on, &text, 12.5));
                 }
             }
             let url_n = on.iter().filter(|e| matches!(e.mode, Clean::Command) && e.cmd.as_ref().is_some_and(|c| c.shell == "url")).count();
-            if cmd_n > 0 {
+            if cmd_listed {
                 let compacting = plan.compact.iter().any(|c| c.on && wsl_on.contains(&c.distro));
                 let deletes = on.iter().any(|e| !matches!(e.mode, Clean::Command));
-                let text = if url_n == cmd_n {
+                let text = if cmd_n > 0 && url_n == cmd_n {
                     "Steam opens its uninstall dialog for each game and asks to confirm."
                 } else if compacting {
                     "Commands, then the compaction, run one after another in one administrator PowerShell window."
