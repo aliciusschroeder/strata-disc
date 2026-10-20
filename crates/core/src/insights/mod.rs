@@ -2473,15 +2473,15 @@ fn group_summary(g: &Group, items: &[Item], now: u32) -> String {
         items[0].label.clone()
     } else {
         // the biggest few by name ("Chrome › Default › …" counts as Chrome), so the card says what is inside
+        let mut seen: FxHashSet<&str> = FxHashSet::default();
         let mut names: Vec<&str> = Vec::new();
         for it in items {
             let l = it.label.split(" \u{203a} ").next().unwrap_or(&it.label);
-            if !names.contains(&l) {
+            if seen.insert(l) && names.len() < 3 {
                 names.push(l);
             }
         }
-        let more = names.len().saturating_sub(3);
-        names.truncate(3);
+        let more = seen.len() - names.len();
         if more > 0 {
             format!("{} and {more} more", names.join(", "))
         } else {
