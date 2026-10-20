@@ -1011,7 +1011,7 @@ fn progress_view(ui: &mut egui::Ui, pal: &crate::theme::Pal, p: &crate::cleanup:
         ui.painter().text(r.left_center(), Align2::LEFT_CENTER, format!("{} of {}", fmt::size(bytes), fmt::size(bytes_total)), font_semi(12.5), pal.text2);
     }
     if items_total > 0 {
-        ui.painter().text(r.right_center(), Align2::RIGHT_CENTER, format!("{} of {}", fmt::count(items), fmt::count_of(items_total, "item", "items")), font(12.5), pal.text2);
+        ui.painter().text(r.right_center(), Align2::RIGHT_CENTER, format!("{} of {} files and folders", fmt::count(items), fmt::count(items_total)), font(12.5), pal.text2);
     }
     ui.add_space(8.0);
     let current = p.current.lock().clone();
