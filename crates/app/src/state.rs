@@ -196,6 +196,19 @@ pub struct Volume {
     pub history_pending: bool,
     /// The next install of a scan also rescans the WSL distros (F5).
     pub rescan_wsl: bool,
+    /// The insights shown before the tree was replaced, kept up (dimmed) until the new tree's arrive.
+    pub stale: Option<Stale>,
+}
+
+/// An analysis of an earlier tree, with what it takes to draw it as it was.
+pub struct Stale {
+    pub analysis: Arc<Analysis>,
+    /// The tree its node ids belong to.
+    pub tree: Arc<Tree>,
+    /// Its scope cache key: tree generation, analysis number, sidebar scope.
+    pub gen: u64,
+    pub seq: u64,
+    pub scope: u32,
 }
 
 /// A change applied to a volume's tree off the UI thread.
@@ -248,6 +261,7 @@ impl Volume {
             analysis_dirty: false,
             history_pending: false,
             rescan_wsl: false,
+            stale: None,
         }
     }
 

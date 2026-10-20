@@ -582,11 +582,18 @@ impl StrataApp {
     }
 
     fn install_tree(&mut self, i: usize, tree: Tree, from_scan: bool) {
+        let scope = self.side_scope(i);
         let v = &mut self.vols[i];
         v.last_scan_ms = tree.info.scan_ms;
         match v.tree.take() {
             // keep the view where it was: by path, and inside WSL once the interiors are back
-            Some(old) => crate::carry::carry(&old, &tree, &mut v.view, v.gen, false, true),
+            Some(old) => {
+                crate::carry::carry(&old, &tree, &mut v.view, v.gen, false, true);
+                // the insights stay up, dimmed, until the new tree's arrive
+                if let Some(a) = v.analysis.take() {
+                    v.stale = Some(Stale { analysis: a, tree: old, gen: v.gen, seq: v.analysis_seq, scope });
+                }
+            }
             None => {
                 v.view.location = tree.root;
                 v.view.selected = None;
@@ -840,6 +847,7 @@ impl StrataApp {
                     self.vols[i].mutating = false;
                     let applied = self.vols[i].gen == gen && self.vols[i].tree.is_some();
                     if applied {
+                        let scope = self.side_scope(i);
                         let v = &mut self.vols[i];
                         if let Some(old) = v.tree.take() {
                             // grafts append and cleaning only marks nodes; a re-graft can reuse ids
@@ -850,7 +858,9 @@ impl StrataApp {
                             // and a selection deleted stays empty
                             crate::carry::carry(&old, &t, &mut v.view, v.gen, stable, !cleaned);
                             if !stable {
-                                v.analysis = None;
+                                if let Some(a) = v.analysis.take() {
+                                    v.stale = Some(Stale { analysis: a, tree: old, gen: v.gen, seq: v.analysis_seq, scope });
+                                }
                                 v.cleanup = Arc::new(FxHashMap::default());
                                 v.dupes = None;
                             }
@@ -911,6 +921,7 @@ impl StrataApp {
                         v.analysis = Some(Arc::new(a));
                         v.analysis_gen = gen;
                         v.analysis_seq += 1;
+                        v.stale = None;
                     }
                     if start_dupes {
                         self.start_dupes(i);
@@ -1316,6 +1327,7 @@ impl StrataApp {
                         v.dupes_cancel.store(true, Ordering::Relaxed);
                         v.tree = None;
                         v.analysis = None;
+                        v.stale = None;
                         v.view.restore = None;
                         v.dupes = None;
                         v.gen += 1;

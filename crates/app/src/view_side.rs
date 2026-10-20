@@ -74,7 +74,8 @@ impl StrataApp {
 
     /// What "Review & clean" would delete on volume `vi` (commands not included).
     pub(crate) fn ready_bytes(&self, vi: usize) -> u64 {
-        let Some(a) = self.vols.get(vi).and_then(|v| v.analysis.clone()) else { return 0 };
+        // the insights still shown while a rescan is analyzed
+        let Some(a) = self.vols.get(vi).and_then(|v| v.analysis.clone().or_else(|| v.stale.as_ref().map(|s| s.analysis.clone()))) else { return 0 };
         let mut counted: rustc_hash::FxHashSet<u32> = rustc_hash::FxHashSet::default();
         let mut sum = 0;
         for ins in a.insights.iter().filter(|i| i.category != Category::LargeFiles && matches!(i.safety, Safety::Safe | Safety::Rebuild)) {
@@ -94,7 +95,7 @@ impl StrataApp {
 
     /// The node the Insights and Types tabs are about: the selection, or the
     /// location when nothing is selected (as in Details), unless a hold applies.
-    fn side_scope(&self, vi: usize) -> u32 {
+    pub(crate) fn side_scope(&self, vi: usize) -> u32 {
         let v = &self.vols[vi];
         let target = v.view.selected.unwrap_or(v.view.location);
         v.view.hold.and_then(|h| h.scope_for(v.gen, target)).unwrap_or(target)
@@ -117,7 +118,12 @@ impl StrataApp {
 
     /// Insight items in the current sidebar scope (cached per volume, tree, analysis and scope).
     fn scoped(&mut self, vi: usize, t: &Tree, a: &insights::Analysis) -> Arc<ScopeCache> {
-        let key = (vi, self.vols[vi].gen, self.vols[vi].analysis_seq, self.side_scope(vi));
+        let v = &self.vols[vi];
+        let key = match (&v.analysis, &v.stale) {
+            // the earlier insights as they were shown
+            (None, Some(s)) => (vi, s.gen, s.seq, s.scope),
+            _ => (vi, v.gen, v.analysis_seq, self.side_scope(vi)),
+        };
         if let Some(c) = self.scope_cache.as_ref().filter(|c| c.key == key) {
             return c.clone();
         }
@@ -170,19 +176,35 @@ impl StrataApp {
         let pal = self.pal;
         let vi = self.cur;
         let Some(v) = self.vols.get(vi) else { return };
-        let Some(a) = v.analysis.clone() else {
-            let msg = if v.tree.is_some() || v.analyzing { "Analyzing…" } else { "Insights appear after the scan." };
-            ui.add_space(30.0);
-            ui.vertical_centered(|ui| {
-                ui.label(egui::RichText::new(msg).font(font(13.0)).color(pal.text3));
-            });
-            return;
+        // after a rescan the earlier insights stay up, dimmed, until the new ones arrive
+        let (a, tree, stale) = match (v.analysis.clone(), v.tree.clone(), &v.stale) {
+            (Some(a), Some(t), _) => (a, t, false),
+            (None, Some(_), Some(s)) => (s.analysis.clone(), s.tree.clone(), true),
+            _ => {
+                let msg = if v.tree.is_some() || v.analyzing { "Analyzing…" } else { "Insights appear after the scan." };
+                ui.add_space(30.0);
+                ui.vertical_centered(|ui| {
+                    ui.label(egui::RichText::new(msg).font(font(13.0)).color(pal.text3));
+                });
+                return;
+            }
         };
-        let Some(tree) = v.tree.clone() else { return };
+        if stale {
+            // in the tab row, so nothing below moves
+            let clip = ui.clip_rect();
+            let p = ui.ctx().layer_painter(ui.layer_id());
+            let g = p.layout_no_wrap("Updating…".into(), font(12.0), pal.text3);
+            let x = clip.max.x - 14.0 - g.size().x;
+            let cy = clip.min.y - 23.0;
+            icons::spinner(&p, Rect::from_center_size(pos2(x - 12.0, cy), vec2(14.0, 14.0)), pal.accent, ui.input(|i| i.time));
+            p.galley(pos2(x, cy - g.size().y / 2.0), g, pal.text3);
+            ui.ctx().request_repaint_after(std::time::Duration::from_millis(50));
+            ui.disable();
+        }
         let sc = self.scoped(vi, &tree, &a);
         let scope = sc.key.3;
         let scoped = scope != tree.root;
-        top_on_change(ui, "insights", (vi, scope));
+        top_on_change(ui, "insights", (vi, path_key(&tree, scope)));
         // below the root, cards with nothing in scope stay out
         let cards: Vec<usize> = (0..a.insights.len()).filter(|&ii| !scoped || !sc.items[ii].is_empty()).collect();
         let inside = if tree.is_dir(scope) { "inside" } else { "for" };
@@ -1052,7 +1074,7 @@ impl StrataApp {
         let sel = self.side_scope(vi);
         let loc = if t.is_dir(sel) || t.node(sel).child_count > 0 { sel } else { t.parent(sel).unwrap_or(t.root) };
         let key = (vi, self.vols[vi].gen, loc);
-        top_on_change(ui, "types", (vi, loc));
+        top_on_change(ui, "types", (vi, path_key(&t, loc)));
         if self.types_cache.as_ref().map(|c| c.0) != Some(key) && self.types_pending != Some(key) {
             self.types_pending = Some(key);
             let t2 = t.clone();
@@ -1148,10 +1170,18 @@ pub(crate) fn sel_key(vi: usize, ins: &Insight, i: usize) -> (usize, u64, u32, u
     (vi, a.finish(), it.node, b.finish())
 }
 
+/// A node by path, the same across rescans.
+fn path_key(t: &Tree, n: u32) -> u64 {
+    use std::hash::{Hash, Hasher};
+    let mut h = rustc_hash::FxHasher::default();
+    t.path(n).hash(&mut h);
+    h.finish()
+}
+
 /// Scrolls a sidebar tab back to the top when the part of the volume it covers changes.
-fn top_on_change(ui: &mut Ui, tab: &str, key: (usize, u32)) {
+fn top_on_change(ui: &mut Ui, tab: &str, key: (usize, u64)) {
     let id = egui::Id::unique(("side-scope-seen", tab));
-    let seen = ui.ctx().data(|d| d.get_temp::<(usize, u32)>(id));
+    let seen = ui.ctx().data(|d| d.get_temp::<(usize, u64)>(id));
     if seen != Some(key) {
         ui.ctx().data_mut(|d| d.insert_temp(id, key));
         if seen.is_some() {
