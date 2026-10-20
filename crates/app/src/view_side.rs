@@ -843,8 +843,18 @@ impl StrataApp {
                         }
                     }
                 }
-                if let Some(c) = &ins.cmd {
-                    if widgets::button(ui, &pal, Some(Icon::Terminal), "Run command…", 0, true).on_hover_text(&c.text).clicked() {
+                // the card's command once per side, named by its side when there are several
+                for c in &ins.cmds {
+                    let label = match shell_side(&c.shell).filter(|_| ins.cmds.len() > 1) {
+                        Some(side) => format!("Run in {side}…"),
+                        None => "Run command…".into(),
+                    };
+                    // the button and its copy icon wrap together (as `widgets::button` and `icon_button` measure)
+                    let w = ui.fonts_mut(|f| f.layout_no_wrap(label.clone(), font_semi(13.0), Color32::PLACEHOLDER)).size().x + 46.0 + ui.spacing().item_spacing.x + 30.0;
+                    if ui.available_rect_before_wrap().width() < w {
+                        ui.end_row();
+                    }
+                    if widgets::button(ui, &pal, Some(Icon::Terminal), &label, 0, true).on_hover_text(&c.text).clicked() {
                         self.acts.push(Act::RunCmd(ins.title.clone(), c.clone()));
                     }
                     if widgets::icon_button(ui, &pal, Icon::Copy, "Copy command", 30.0).clicked() {
@@ -857,9 +867,18 @@ impl StrataApp {
                     }
                 }
             });
-            if let Some(c) = &ins.cmd {
+            if !ins.cmds.is_empty() {
                 ui.add_space(4.0);
-                ui.label(egui::RichText::new(&c.text).font(font_mono(11.5)).color(pal.text3));
+            }
+            for c in &ins.cmds {
+                use egui::text::{LayoutJob, TextFormat};
+                let mut job = LayoutJob::default();
+                if let Some(side) = shell_side(&c.shell).filter(|_| ins.cmds.len() > 1) {
+                    job.append(&format!("{side}: "), 0.0, TextFormat { font_id: font(11.5), color: pal.text3, ..Default::default() });
+                }
+                job.append(&c.text, 0.0, TextFormat { font_id: font_mono(11.5), color: pal.text3, ..Default::default() });
+                job.wrap.max_width = ui.available_width();
+                ui.label(job);
             }
         });
     }
@@ -1585,6 +1604,15 @@ fn paint_wsl_tag(ui: &Ui, pal: &Pal, right: egui::Pos2, text: &str, max_w: f32) 
     r.width() + 6.0
 }
 
+/// Where a command runs, for its button: "PowerShell", "WSL Ubuntu" or "WSL".
+fn shell_side(shell: &str) -> Option<String> {
+    match shell {
+        "powershell" => Some("PowerShell".into()),
+        "wsl" | "wsl:" => Some("WSL".into()),
+        _ => shell.strip_prefix("wsl:").map(|d| format!("WSL {d}")),
+    }
+}
+
 /// Width of a `wsl_tag` that reads `text`.
 fn wsl_tag_w(ui: &Ui, text: &str) -> f32 {
     ui.fonts_mut(|fo| fo.layout_no_wrap(text.to_string(), font_semi(10.5), Color32::PLACEHOLDER)).size().x + 26.0
@@ -1759,6 +1787,14 @@ mod tests {
         let snap = strata_core::history::Snapshot { ts: 0, key: String::new(), used: 0, total: 0, files: 0, dirs: vec![("C:\\Users\\sam".into(), 5, 1), ("C:\\".into(), 9, 2)] };
         assert_eq!(snap_alloc(&snap, "c:\\users\\SAM"), Some(5));
         assert_eq!(snap_alloc(&snap, "C:\\Users\\sam\\code"), None);
+    }
+
+    #[test]
+    fn commands_say_where_they_run() {
+        assert_eq!(shell_side("powershell").as_deref(), Some("PowerShell"));
+        assert_eq!(shell_side("wsl:Ubuntu-24.04").as_deref(), Some("WSL Ubuntu-24.04"));
+        assert_eq!(shell_side("wsl").as_deref(), Some("WSL"));
+        assert_eq!(shell_side("url"), None);
     }
 
     /// The demo app with its analysis in place (the app runs it on a worker).
