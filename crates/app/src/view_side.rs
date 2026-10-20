@@ -60,6 +60,20 @@ impl StrataApp {
             }
         });
         ui.add_space(8.0);
+        // the part of the volume Insights and Types cover stays in view above their lists
+        if let Some((vi, t, scope, prefix, stale)) = self.pinned_scope() {
+            let mut reset = false;
+            egui::Frame::NONE.inner_margin(Margin { left: 14, right: 14, top: 2, bottom: 8 }).show(ui, |ui| {
+                ui.set_width(ui.available_width());
+                if stale {
+                    ui.disable();
+                }
+                reset = self.scope_bar(ui, vi, &t, scope, prefix);
+            });
+            if reset {
+                self.unscope(vi, t.root);
+            }
+        }
         egui::ScrollArea::vertical().id_salt(("side", self.tab as u8)).auto_shrink([false, false]).show(ui, |ui| {
             egui::Frame::NONE.inner_margin(Margin { left: 14, right: 14, top: 2, bottom: 14 }).show(ui, |ui| {
                 ui.set_width(ui.available_width());
@@ -70,6 +84,24 @@ impl StrataApp {
                 }
             });
         });
+    }
+
+    /// The scope header of the Insights or Types tab when it covers part of the
+    /// volume: tree and node (those of the earlier insights while they are
+    /// shown dimmed), what the header says, and whether it is dimmed.
+    fn pinned_scope(&self) -> Option<(usize, Arc<Tree>, u32, &'static str, bool)> {
+        let vi = self.cur;
+        let v = self.vols.get(vi)?;
+        let (t, scope, prefix, stale) = match (self.tab, &v.analysis, v.tree.clone(), &v.stale) {
+            (SideTab::Insights, Some(_), Some(t), _) => (t, self.side_scope(vi), "In", false),
+            (SideTab::Insights, None, Some(_), Some(s)) => (s.tree.clone(), s.scope, "In", true),
+            (SideTab::Types, _, Some(t), _) => {
+                let loc = types_loc(&t, self.side_scope(vi));
+                (t, loc, "File types in", false)
+            }
+            _ => return None,
+        };
+        (scope != t.root).then_some((vi, t, scope, prefix, stale))
     }
 
     /// What "Review & clean" would delete on volume `vi` (commands not included).
@@ -244,43 +276,28 @@ impl StrataApp {
         // below the root, cards with nothing in scope stay out
         let cards: Vec<usize> = (0..a.insights.len()).filter(|&ii| !scoped || !sc.items[ii].is_empty()).collect();
         let inside = if tree.is_dir(scope) { "inside" } else { "for" };
-        if scoped {
-            if self.scope_bar(ui, vi, &tree, scope, "In") {
+        if scoped && cards.is_empty() {
+            let mut reset = false;
+            egui::Frame::new().fill(pal.card).stroke(Stroke::new(1.0, pal.border_soft)).corner_radius(CornerRadius::same(12)).inner_margin(Margin::same(16)).show(ui, |ui| {
+                ui.set_width(ui.available_width());
+                ui.horizontal(|ui| {
+                    let (r, _) = ui.allocate_exact_size(vec2(20.0, 20.0), Sense::hover());
+                    icons::paint(ui.painter(), r, Icon::Check, pal.safe);
+                    let w = ui.available_width();
+                    let (r, _) = ui.allocate_exact_size(vec2(w, 20.0), Sense::hover());
+                    widgets::text_trunc(ui, r.left_center(), Align2::LEFT_CENTER, &format!("No suggestions {inside} {}", display_name(&tree, scope)), font_semi(15.0), pal.text, w);
+                });
+                ui.add_space(4.0);
+                let msg = if tree.is_dir(scope) { "No caches, build output, installers or leftovers in this folder." } else { "Not a cache, build output, installer or leftover." };
+                ui.add(egui::Label::new(egui::RichText::new(msg).font(font(12.0)).color(pal.text3)).wrap());
+                ui.add_space(10.0);
+                let whole = if self.vols[vi].kind == VolKind::Folder { "Show the whole folder" } else { "Show the whole drive" };
+                reset = widgets::button(ui, &pal, None, whole, 0, true).clicked();
+            });
+            if reset {
                 self.unscope(vi, tree.root);
             }
-            ui.add_space(10.0);
-            if cards.is_empty() {
-                let mut reset = false;
-                egui::Frame::new().fill(pal.card).stroke(Stroke::new(1.0, pal.border_soft)).corner_radius(CornerRadius::same(12)).inner_margin(Margin::same(16)).show(ui, |ui| {
-                    ui.set_width(ui.available_width());
-                    ui.horizontal(|ui| {
-                        let (r, _) = ui.allocate_exact_size(vec2(20.0, 20.0), Sense::hover());
-                        icons::paint(ui.painter(), r, Icon::Check, pal.safe);
-                        let w = ui.available_width();
-                        let (r, _) = ui.allocate_exact_size(vec2(w, 20.0), Sense::hover());
-                        widgets::text_trunc(
-                            ui,
-                            r.left_center(),
-                            Align2::LEFT_CENTER,
-                            &format!("No suggestions {inside} {}", display_name(&tree, scope)),
-                            font_semi(15.0),
-                            pal.text,
-                            w,
-                        );
-                    });
-                    ui.add_space(4.0);
-                    let msg =
-                        if tree.is_dir(scope) { "No caches, build output, installers or leftovers in this folder." } else { "Not a cache, build output, installer or leftover." };
-                    ui.add(egui::Label::new(egui::RichText::new(msg).font(font(12.0)).color(pal.text3)).wrap());
-                    ui.add_space(10.0);
-                    let whole = if self.vols[vi].kind == VolKind::Folder { "Show the whole folder" } else { "Show the whole drive" };
-                    reset = widgets::button(ui, &pal, None, whole, 0, true).clicked();
-                });
-                if reset {
-                    self.unscope(vi, tree.root);
-                }
-                return;
-            }
+            return;
         }
         // ---- summary: what the selection frees, and where
         let [sel_win, sel_wsl, sel_cmd] = ticked_split(&tree, &a, &cards, Some(&sc), vi, &self.item_sel, &self.item_mode);
@@ -1246,9 +1263,7 @@ impl StrataApp {
         let pal = self.pal;
         let vi = self.cur;
         let Some(t) = self.tree() else { return };
-        // the same scope as Insights; a single file's breakdown says nothing, so its folder
-        let sel = self.side_scope(vi);
-        let loc = if t.is_dir(sel) || t.node(sel).child_count > 0 { sel } else { t.parent(sel).unwrap_or(t.root) };
+        let loc = types_loc(&t, self.side_scope(vi));
         let key = (vi, self.vols[vi].gen, loc);
         top_on_change(ui, "types", (vi, path_key(&t, loc)));
         if self.types_cache.as_ref().map(|c| c.0) != Some(key) && self.types_pending != Some(key) {
@@ -1275,13 +1290,9 @@ impl StrataApp {
         if ckey != key {
             ui.label(egui::RichText::new("Updating…").font(font(11.5)).color(pal.text3));
         }
+        // below the root the header above the list says where
         if loc == t.root {
             ui.label(egui::RichText::new(format!("File types in {}", display_name(&t, loc))).font(font_semi(13.5)).color(pal.text));
-        } else {
-            if self.scope_bar(ui, vi, &t, loc, "File types in") {
-                self.unscope(vi, t.root);
-            }
-            ui.add_space(6.0);
         }
         ui.label(egui::RichText::new("Click a type to highlight it in the treemap.").font(font(12.0)).color(pal.text3));
         ui.add_space(8.0);
@@ -1490,6 +1501,16 @@ fn ticked_split(
         }
     }
     out
+}
+
+/// The folder the Types tab covers for scope `sel`: the same as Insights; a
+/// single file's breakdown says nothing, so its folder.
+fn types_loc(t: &Tree, sel: u32) -> u32 {
+    if t.is_dir(sel) || t.node(sel).child_count > 0 {
+        sel
+    } else {
+        t.parent(sel).unwrap_or(t.root)
+    }
 }
 
 /// Seconds until `key` has been asked for `secs` in a row, 0 once it has; a
