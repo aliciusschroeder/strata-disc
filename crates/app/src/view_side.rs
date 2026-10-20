@@ -358,9 +358,9 @@ impl StrataApp {
                     "Review & clean…".to_string()
                 };
                 if (enabled || cleanable > 0) && widgets::button(ui, &pal, Some(Icon::Broom), &label, 1, enabled).clicked() {
-                    let plan = self.plan_from_insights(vi, &tree, &a, None, &sc);
-                    if let Some(p) = plan {
-                        self.acts.push(Act::Clean(p));
+                    match self.plan_from_insights(vi, &tree, &a, None, &sc) {
+                        Ok(p) => self.acts.push(Act::Clean(p)),
+                        Err(e) => self.toast(e, false),
                     }
                 }
             });
@@ -795,8 +795,9 @@ impl StrataApp {
                 if selectable {
                     let label = if sel_bytes > 0 { format!("Clean selected · {}", fmt::size(sel_bytes)) } else { "Clean selected".into() };
                     if widgets::button(ui, &pal, Some(Icon::Broom), &label, 1, any_sel).clicked() {
-                        if let Some(p) = self.plan_from_insights(vi, t, a, Some(&ins.id), sc) {
-                            self.acts.push(Act::Clean(p));
+                        match self.card_plan(vi, t, a, ii, sc) {
+                            Ok(p) => self.acts.push(Act::Clean(p)),
+                            Err(e) => self.toast(e, false),
                         }
                     }
                 }
@@ -821,49 +822,88 @@ impl StrataApp {
         });
     }
 
-    /// Builds a cleanup plan from selected insight items in the sidebar scope (one insight or all).
-    pub(crate) fn plan_from_insights(&self, vi: usize, t: &Arc<Tree>, a: &insights::Analysis, only: Option<&String>, sc: &ScopeCache) -> Option<CleanPlan> {
+    /// The cleanup entry for item `i` of `ins`, in the clean mode picked for it;
+    /// Err with the reason when it is refused (None: nothing to clean that way).
+    fn item_entry(&self, vi: usize, t: &Tree, ins: &Insight, i: usize) -> Result<CleanEntry, Option<String>> {
+        let it = &ins.items[i];
+        let m = self.mode_of(vi, ins, i);
+        let (clean, cmd, bytes) = it.mode(m);
+        let cmd = if clean == Clean::Command { cmd.or_else(|| ins.cmd.clone()) } else { None };
+        if clean == Clean::None || (clean == Clean::Command && cmd.is_none()) {
+            return Err(None);
+        }
+        // these finders pick by content, age or name anywhere, not in a known
+        // location: deleting what they found gets the checks of a delete by hand
+        let anywhere = clean != Clean::Command && matches!(ins.category, Category::Duplicates | Category::ColdData | Category::Downloads | Category::LargeFiles);
+        if anywhere {
+            if let Some(why) = self.refuse_reason(t, it.node) {
+                return Err(Some(why));
+            }
+        }
+        let mut e = self.entry_for(vi, t, it.node, bytes, mode_label(it, m), clean, cmd, it.admin);
+        e.group = ins.title.clone();
+        if anywhere {
+            e.danger = self.danger_of(t, it.node);
+        }
+        Ok(e)
+    }
+
+    /// The plan for "Clean selected" in card `ii`.
+    pub(crate) fn card_plan(&self, vi: usize, t: &Arc<Tree>, a: &insights::Analysis, ii: usize, sc: &ScopeCache) -> Result<CleanPlan, String> {
+        let ins = &a.insights[ii];
+        if ins.category != Category::LargeFiles {
+            return self.plan_from_insights(vi, t, a, Some(&ins.id), sc);
+        }
+        // files picked by size alone, anywhere: deleted as by hand, with all its checks
+        let nodes: Vec<u32> =
+            (0..ins.items.len()).filter(|&i| sc.has(ii, i) && self.item_selected(vi, ins, i) && ins.items[i].clean != Clean::None).map(|i| ins.items[i].node).collect();
+        self.plan_for_nodes(vi, &nodes, self.settings.permanent_default)
+    }
+
+    /// Builds a cleanup plan from selected insight items in the sidebar scope
+    /// (one insight or all); Err says why there is nothing to clean. Large files
+    /// are never in it (see `card_plan`).
+    pub(crate) fn plan_from_insights(&self, vi: usize, t: &Arc<Tree>, a: &insights::Analysis, only: Option<&String>, sc: &ScopeCache) -> Result<CleanPlan, String> {
         let mut entries: Vec<CleanEntry> = Vec::new();
         let mut seen = rustc_hash::FxHashSet::default();
         let mut cautious = false;
+        let mut refused = None;
         for (ii, ins) in a.insights.iter().enumerate() {
-            // "Review & clean" leaves large files to their own card
-            let large = ins.category == Category::LargeFiles;
             if let Some(o) = only {
                 if &ins.id != o {
                     continue;
                 }
-            } else if !matches!(ins.safety, Safety::Safe | Safety::Rebuild) || large {
+            } else if !matches!(ins.safety, Safety::Safe | Safety::Rebuild) {
                 continue;
             }
-            for (i, it) in ins.items.iter().enumerate() {
+            if ins.category == Category::LargeFiles {
+                continue;
+            }
+            for i in 0..ins.items.len() {
                 if !self.item_selected(vi, ins, i) || !sc.has(ii, i) {
                     continue;
                 }
-                // in the clean mode picked for the item
-                let m = self.mode_of(vi, ins, i);
-                let (clean, cmd, bytes) = it.mode(m);
-                let cmd = if clean == Clean::Command { cmd.or_else(|| ins.cmd.clone()) } else { None };
-                if clean == Clean::None || (clean == Clean::Command && cmd.is_none()) {
-                    continue;
-                }
+                let e = match self.item_entry(vi, t, ins, i) {
+                    Ok(e) => e,
+                    Err(why) => {
+                        refused = why.or(refused);
+                        continue;
+                    }
+                };
                 // each folder once per way of cleaning it
-                let key = (it.node, cmd.as_ref().map(|c| c.text.clone()).unwrap_or_default());
-                if !seen.insert(key) {
+                if !seen.insert((e.node, e.cmd.as_ref().map(|c| c.text.clone()).unwrap_or_default())) {
                     continue;
                 }
-                if !matches!(ins.safety, Safety::Safe | Safety::Rebuild) || large {
+                if !matches!(ins.safety, Safety::Safe | Safety::Rebuild) {
                     cautious = true;
                 }
-                let mut e = self.entry_for(vi, t, it.node, bytes, mode_label(it, m), clean, cmd, it.admin);
-                e.group = ins.title.clone();
                 entries.push(e);
             }
         }
         // nested entries stay separate: each item's size already leaves out the
         // items inside it, and the cleanup goes around unticked ones
         if entries.is_empty() {
-            return None;
+            return Err(refused.unwrap_or_else(|| "Nothing ticked can be cleaned".into()));
         }
         let title = match only {
             Some(id) => a.insights.iter().find(|i| &i.id == id).map(|i| i.title.clone()).unwrap_or_default(),
@@ -873,7 +913,7 @@ impl StrataApp {
         let permanent = self.settings.permanent_default || !cautious;
         let mut plan = CleanPlan::new(title, PlanKind::Insights, entries, permanent);
         plan.compact = self.compact_opts(&plan.entries);
-        Some(plan)
+        Ok(plan)
     }
 
     // ------------------------------------------------------------------
@@ -1017,7 +1057,7 @@ impl StrataApp {
                 let ins = &a.insights[ii];
                 let it = &ins.items[k];
                 let m = self.mode_of(vi, ins, k);
-                let (clean, cmd, bytes) = it.mode(m);
+                let (clean, bytes) = how(it, m);
                 let col = pal.safety(ins.safety);
                 ui.add_space(10.0);
                 egui::Frame::new().fill(pal.card).stroke(Stroke::new(1.0, pal.border_soft)).corner_radius(CornerRadius::same(10)).inner_margin(Margin::same(10)).show(ui, |ui| {
@@ -1041,14 +1081,16 @@ impl StrataApp {
                     });
                     ui.add_space(4.0);
                     ui.horizontal(|ui| {
-                        if clean != Clean::None && widgets::button(ui, &pal, Some(Icon::Broom), "Clean this…", 0, true).clicked() {
-                            let cmd = if clean == Clean::Command { cmd.or_else(|| ins.cmd.clone()) } else { None };
-                            let mut e = self.entry_for(vi, &t, it.node, bytes, mode_label(it, m), clean, cmd, it.admin);
-                            e.group = ins.title.clone();
-                            let permanent = self.settings.permanent_default || matches!(ins.safety, Safety::Safe | Safety::Rebuild);
-                            let mut plan = CleanPlan::new(ins.title.clone(), PlanKind::Insights, vec![e], permanent);
-                            plan.compact = self.compact_opts(&plan.entries);
-                            self.acts.push(Act::Clean(plan));
+                        if *clean != Clean::None && widgets::button(ui, &pal, Some(Icon::Broom), "Clean this…", 0, true).clicked() {
+                            match self.item_entry(vi, &t, ins, k) {
+                                Ok(e) => {
+                                    let permanent = self.settings.permanent_default || matches!(ins.safety, Safety::Safe | Safety::Rebuild);
+                                    let mut plan = CleanPlan::new(ins.title.clone(), PlanKind::Insights, vec![e], permanent);
+                                    plan.compact = self.compact_opts(&plan.entries);
+                                    self.acts.push(Act::Clean(plan));
+                                }
+                                Err(why) => self.toast(why.unwrap_or_else(|| "Nothing to clean that way".into()), false),
+                            }
                         }
                         if widgets::button(ui, &pal, None, "Show card", 3, true).clicked() {
                             self.open_cards.insert(ins.id.clone());
@@ -1644,6 +1686,61 @@ mod tests {
         assert!(paths("C:\\Users\\sam\\Down").is_empty());
         assert_eq!(paths("C:\\").len(), 3);
         assert_eq!(paths("\\\\wsl.localhost\\Ubuntu\\home"), ["\\\\wsl.localhost\\Ubuntu\\home\\sam\\.cache"]);
+    }
+
+    /// The demo app with its analysis in place (the app runs it on a worker).
+    fn demo_app() -> (StrataApp, Arc<Tree>, Arc<insights::Analysis>) {
+        let cc = eframe::CreationContext::_new_kittest(egui::Context::default());
+        let mut app = StrataApp::new(&cc, crate::app::Opts { demo: true, scan_paths: Vec::new(), no_autoscan: true });
+        let t = app.vols[0].tree.clone().unwrap();
+        let a = Arc::new(insights::analyze(&t, &app.vols[0].env));
+        app.vols[0].analysis = Some(a.clone());
+        (app, t, a)
+    }
+
+    #[test]
+    fn files_found_anywhere_get_the_checks_of_a_delete_by_hand() {
+        let (mut app, t, a) = demo_app();
+        let sc = scope_items(&t, &a, (0, 1, 1, t.root), &FxHashMap::default());
+        // a game file in the Largest files card (planted: the demo has none that big)
+        let mut f = t.resolve("Program Files (x86)\\Steam\\steamapps\\common\\Baldurs Gate 3").unwrap();
+        while t.is_dir(f) {
+            f = *t.children(f).iter().find(|&&c| !t.is_dir(c) || t.node(c).child_count > 0).unwrap();
+        }
+        let ii = a.insights.iter().position(|i| i.category == Category::LargeFiles && i.distro.is_none()).unwrap();
+        let mut b = (*a).clone();
+        let k = b.insights[ii].items.iter().position(|it| it.clean == Clean::Delete).unwrap();
+        b.insights[ii].items[k].node = f;
+        let ins = &b.insights[ii];
+        assert!(app.card_plan(0, &t, &b, ii, &sc).is_err(), "nothing is ticked by default");
+        // ticked, it goes as a delete by hand: flagged, so the dialog asks to type DELETE
+        app.item_sel.insert(sel_key(0, ins, k), true);
+        let plan = app.card_plan(0, &t, &b, ii, &sc).unwrap();
+        assert_eq!(plan.kind, PlanKind::Delete);
+        assert_eq!(plan.entries.len(), 1);
+        assert!(plan.entries[0].danger.is_some());
+        assert!(plan.entries[0].path.contains("Baldurs Gate 3"));
+        // cold folders and downloads are judged by their place too
+        let mut b = (*a).clone();
+        let cj = b.insights.iter().position(|i| matches!(i.category, Category::ColdData | Category::Downloads)).unwrap();
+        assert!(app.item_entry(0, &t, &b.insights[cj], 0).unwrap().danger.is_none());
+        b.insights[cj].items[0].node = f;
+        assert!(app.item_entry(0, &t, &b.insights[cj], 0).unwrap().danger.is_some());
+        b.insights[cj].items[0].node = t.grafts[0].container;
+        assert!(matches!(app.item_entry(0, &t, &b.insights[cj], 0), Err(Some(_))));
+        // known locations are not, even inside Windows or Program Files
+        let (wj, wi) = a
+            .insights
+            .iter()
+            .enumerate()
+            .find_map(|(j, i)| i.items.iter().position(|it| it.clean != Clean::None && t.path(it.node).to_ascii_lowercase().starts_with("c:\\windows\\")).map(|x| (j, x)))
+            .unwrap();
+        assert!(app.item_entry(0, &t, &a.insights[wj], wi).unwrap().danger.is_none());
+        // and the plan for the card says why it is empty
+        b.insights[cj].items.truncate(1);
+        b.insights[cj].items[0].selected = true;
+        let sc = scope_items(&t, &b, (0, 1, 1, t.root), &FxHashMap::default());
+        assert!(app.plan_from_insights(0, &t, &b, Some(&b.insights[cj].id.clone()), &sc).err().is_some_and(|e| e.contains("wsl --unregister")));
     }
 
     #[test]
