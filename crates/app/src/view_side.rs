@@ -581,8 +581,16 @@ impl StrataApp {
             let sw = sg.size().x;
             p.galley(pos2(hr.max.x - sw - 18.0, hr.min.y + 4.0), sg, pal.text);
             icons::paint(&p, Rect::from_min_size(pos2(hr.max.x - 14.0, hr.min.y + 6.0), vec2(14.0, 14.0)), if open { Icon::ChevronDown } else { Icon::ChevronRight }, pal.text3);
-            let tw = hr.width() - 44.0 - sw - 24.0;
-            widgets::text_trunc(ui, pos2(ic.max.x + 10.0, hr.min.y + 3.0), Align2::LEFT_TOP, &ins.title, font_semi(13.5), pal.text, tw);
+            let mut tw = hr.width() - 44.0 - sw - 24.0;
+            // a card about one WSL distro is tagged like its items, so a cut title still tells it from the Windows one
+            if let Some(d) = ins.distro.as_deref().filter(|d| !ins.plain_title().contains(d)) {
+                // the distro's name when the title fits beside it or other distros have cards too
+                let title_w = ui.fonts_mut(|f| f.layout_no_wrap(ins.plain_title().to_string(), font_semi(13.5), Color32::PLACEHOLDER)).size().x;
+                let several = a.insights.iter().any(|x| x.distro.as_deref().is_some_and(|x| x != d));
+                let text = if several || title_w + wsl_tag_w(ui, d) + 6.0 <= tw { d } else { "WSL" };
+                tw -= paint_wsl_tag(ui, &pal, pos2(ic.max.x + 10.0 + tw, hr.min.y + 3.0), text);
+            }
+            widgets::text_trunc(ui, pos2(ic.max.x + 10.0, hr.min.y + 3.0), Align2::LEFT_TOP, ins.plain_title(), font_semi(13.5), pal.text, tw);
             let summary = if idx.len() < ins.items.len() {
                 // the card's own summary names items that are not here
                 let names: Vec<&str> = idx.iter().take(3).map(|&i| ins.items[i as usize].label.as_str()).collect();
@@ -984,10 +992,14 @@ impl StrataApp {
                 ui.add_space(10.0);
                 egui::Frame::new().fill(pal.card).stroke(Stroke::new(1.0, pal.border_soft)).corner_radius(CornerRadius::same(10)).inner_margin(Margin::same(10)).show(ui, |ui| {
                     ui.set_width(ui.available_width());
-                    ui.horizontal(|ui| {
+                    ui.horizontal_wrapped(|ui| {
                         let (r, _) = ui.allocate_exact_size(vec2(8.0, 8.0), Sense::hover());
                         ui.painter().circle_filled(r.center(), 4.0, col);
-                        ui.label(egui::RichText::new(format!("Part of \u{201c}{}\u{201d}", ins.title)).font(font_semi(12.5)).color(pal.text));
+                        ui.label(egui::RichText::new(format!("Part of \u{201c}{}\u{201d}", ins.plain_title())).font(font_semi(12.5)).color(pal.text));
+                        if let Some(d) = &ins.distro {
+                            let (r, _) = ui.allocate_exact_size(vec2(wsl_tag_w(ui, d), 17.0), Sense::hover());
+                            paint_wsl_tag(ui, &pal, r.right_top(), d);
+                        }
                     });
                     let what = if it.node == n { it.label.clone() } else { format!("inside {}", it.label) };
                     ui.horizontal_wrapped(|ui| {
@@ -1383,15 +1395,24 @@ fn scope_items(t: &Tree, a: &insights::Analysis, key: (usize, u64, u64, u32), mo
 /// label line: penguin and distro name, or just "WSL" when the label needs the
 /// room (or names the distro already). Returns the width taken from the label.
 fn wsl_tag(ui: &Ui, pal: &Pal, right: egui::Pos2, distro: &str, label: &str, room: f32) -> f32 {
-    let f = font_semi(10.5);
-    let w_of = |s: &str| ui.fonts_mut(|fo| fo.layout_no_wrap(s.to_string(), f.clone(), Color32::PLACEHOLDER)).size().x + 26.0;
-    let text = if room - w_of(distro) >= 120.0 && !label.contains(distro) { distro } else { "WSL" };
-    let g = ui.fonts_mut(|fo| fo.layout_no_wrap(text.to_string(), f.clone(), Color32::PLACEHOLDER));
+    let text = if room - wsl_tag_w(ui, distro) >= 120.0 && !label.contains(distro) { distro } else { "WSL" };
+    paint_wsl_tag(ui, pal, right, text)
+}
+
+/// The pill of `wsl_tag` reading `text`, its right edge at `right.x` and top
+/// at `right.y`. Returns the width it takes, gap included.
+fn paint_wsl_tag(ui: &Ui, pal: &Pal, right: egui::Pos2, text: &str) -> f32 {
+    let g = ui.fonts_mut(|fo| fo.layout_no_wrap(text.to_string(), font_semi(10.5), Color32::PLACEHOLDER));
     let r = Rect::from_min_size(pos2(right.x - g.size().x - 26.0, right.y), vec2(g.size().x + 26.0, 17.0));
     ui.painter().rect_filled(r, CornerRadius::same(9), with_alpha(pal.text, 0.08));
     icons::paint(ui.painter(), Rect::from_min_size(pos2(r.min.x + 5.0, r.center().y - 7.0), vec2(14.0, 14.0)), Icon::Penguin, pal.text2);
     ui.painter().galley(pos2(r.min.x + 20.0, r.center().y - g.size().y / 2.0), g, pal.text2);
     r.width() + 6.0
+}
+
+/// Width of a `wsl_tag` that reads `text`.
+fn wsl_tag_w(ui: &Ui, text: &str) -> f32 {
+    ui.fonts_mut(|fo| fo.layout_no_wrap(text.to_string(), font_semi(10.5), Color32::PLACEHOLDER)).size().x + 26.0
 }
 
 fn note(ui: &mut Ui, pal: &Pal, icon: Icon, text: &str) {
