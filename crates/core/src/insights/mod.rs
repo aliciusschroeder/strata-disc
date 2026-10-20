@@ -506,7 +506,9 @@ impl<'a> Ctx<'a> {
     }
 
     fn loc_item(&self, r: &LocRule, node: u32, who: Option<String>, star: Option<String>) -> Item {
-        let label = if !r.label.is_empty() {
+        let label = if r.label.contains('{') {
+            fill_label(r.label, star.as_deref(), self.t.name(node))
+        } else if !r.label.is_empty() {
             r.label.to_string()
         } else if r.path.contains('*') {
             let nm = self.t.name(node);
@@ -1979,6 +1981,25 @@ impl<'a> Ctx<'a> {
     }
 }
 
+/// A rule label with `{star}` (what the rule's first `*` component matched)
+/// and `{name}` (the node's own name) filled in.
+fn fill_label(label: &str, star: Option<&str>, name: &str) -> String {
+    label.replace("{star}", star.unwrap_or(name)).replace("{name}", name)
+}
+
+/// What the first wildcard component of a location rule matched for `node`
+/// (the rule's components after the template map onto `node`'s ancestors).
+fn rule_star(t: &Tree, r: &LocRule, node: u32) -> Option<String> {
+    let rest = r.path.split_once(['\\', '/']).map(|x| x.1).unwrap_or("");
+    let comps: Vec<&str> = rest.split(['\\', '/']).filter(|c| !c.is_empty()).collect();
+    let i = comps.iter().position(|c| c.contains(['*', '?']))?;
+    let mut n = node;
+    for _ in i + 1..comps.len() {
+        n = t.parent(n)?;
+    }
+    Some(t.name(n).to_string())
+}
+
 /// Direct children of `dir` not modified for `days`, skipping entries that
 /// belong to running sessions in Linux temp folders (tmux, ssh-agent,
 /// systemd private dirs, X11 sockets).
@@ -2060,18 +2081,16 @@ fn group_summary(g: &Group, items: &[Item], now: u32) -> String {
     let mut s = if n == 1 {
         items[0].label.clone()
     } else {
-        // the biggest few by name, so the card says what is inside
+        // the biggest few by name ("Chrome › Default › …" counts as Chrome), so the card says what is inside
         let mut names: Vec<&str> = Vec::new();
         for it in items {
             let l = it.label.split(" \u{203a} ").next().unwrap_or(&it.label);
             if !names.contains(&l) {
                 names.push(l);
             }
-            if names.len() == 3 {
-                break;
-            }
         }
-        let more = n.saturating_sub(names.len());
+        let more = names.len().saturating_sub(3);
+        names.truncate(3);
         if more > 0 {
             format!("{} and {more} more", names.join(", "))
         } else {
@@ -2175,8 +2194,15 @@ pub fn explain(t: &Tree, id: u32, a: &Analysis) -> Option<Explanation> {
             Known::Loc(i) if i < kb::LOCATIONS.len() => {
                 let r = &kb::LOCATIONS[i];
                 let g = kb::GROUPS.iter().find(|g| g.id == r.group);
+                let title = if r.label.is_empty() {
+                    g.map(|g| g.title).unwrap_or("").to_string()
+                } else if r.label.contains('{') {
+                    fill_label(r.label, rule_star(t, r, id).as_deref(), t.name(id))
+                } else {
+                    r.label.to_string()
+                };
                 return Some(Explanation {
-                    title: if r.label.is_empty() { g.map(|g| g.title).unwrap_or("").to_string() } else { r.label.to_string() },
+                    title,
                     what: if r.what.is_empty() { g.map(|g| g.what).unwrap_or("").to_string() } else { r.what.to_string() },
                     how: if r.how.is_empty() { g.map(|g| g.how).unwrap_or("").to_string() } else { r.how.to_string() },
                     safety: Some(r.safety),
@@ -2389,6 +2415,57 @@ mod tests {
         assert!(!kept.selected);
         assert_eq!(cache.bytes, t.exclusive_alloc(pk) - t.exclusive_alloc(inst));
         assert_eq!(explain(&t, pk, &a).and_then(|e| e.safety), Some(Safety::Safe));
+    }
+
+    #[test]
+    fn browser_cache_items_name_their_browser() {
+        let (mut b, r) = win_tree();
+        let u = dir(&mut b, r, "Users");
+        let me = dir(&mut b, u, "me");
+        let ad = dir(&mut b, me, "AppData");
+        let local = dir(&mut b, ad, "Local");
+        let roaming = dir(&mut b, ad, "Roaming");
+        let g = dir(&mut b, local, "Google");
+        let ch = dir(&mut b, g, "Chrome");
+        let ud = dir(&mut b, ch, "User Data");
+        for prof in ["Default", "Profile 1"] {
+            let p = dir(&mut b, ud, prof);
+            let c = dir(&mut b, p, "Code Cache");
+            file(&mut b, c, "js", 300 * MB);
+            let sw = dir(&mut b, p, "Service Worker");
+            let cs = dir(&mut b, sw, "CacheStorage");
+            file(&mut b, cs, "x", 200 * MB);
+        }
+        let moz = dir(&mut b, local, "Mozilla");
+        let ff = dir(&mut b, moz, "Firefox");
+        let pr = dir(&mut b, ff, "Profiles");
+        let fp = dir(&mut b, pr, "x7k2m9qa.default-release");
+        let c2 = dir(&mut b, fp, "cache2");
+        file(&mut b, c2, "entries", 150 * MB);
+        let os = dir(&mut b, roaming, "Opera Software");
+        let gx = dir(&mut b, os, "Opera GX Stable");
+        let oc = dir(&mut b, gx, "Cache");
+        file(&mut b, oc, "data_1", 120 * MB);
+        let t = b.finalize(TreeInfo { root_path: "C:\\".into(), ..Default::default() });
+        let a = analyze(&t, &env());
+        let ins = a.insights.iter().find(|i| i.id == "browser-caches").expect("browser card");
+        let mut labels: Vec<&str> = ins.items.iter().map(|i| i.label.as_str()).collect();
+        labels.sort();
+        assert_eq!(
+            labels,
+            [
+                "Chrome › Default › Code cache",
+                "Chrome › Default › Service worker cache",
+                "Chrome › Profile 1 › Code cache",
+                "Chrome › Profile 1 › Service worker cache",
+                "Firefox › x7k2m9qa.default-release › HTTP cache",
+                "Opera GX Stable › HTTP cache",
+            ]
+        );
+        assert_eq!(ins.summary, "Chrome, Firefox, Opera GX Stable");
+        let n = t.resolve("Users\\me\\AppData\\Local\\Google\\Chrome\\User Data\\Profile 1\\Service Worker\\CacheStorage").unwrap();
+        assert_eq!(explain(&t, n, &a).unwrap().title, "Chrome › Profile 1 › Service worker cache");
+        assert_eq!(fill_label("CUDA {name}", None, "v12.4"), "CUDA v12.4");
     }
 
     #[test]
