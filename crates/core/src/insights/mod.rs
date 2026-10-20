@@ -1326,6 +1326,8 @@ impl<'a> Ctx<'a> {
             } else if is_docker {
                 self.docker_desktop = true;
                 let mut ins = self.mk("docker-disk", "Docker Desktop data disk".into(), Category::Wsl, Safety::Review, kb::DOCKER_WHAT, kb::DOCKER_HOW);
+                // an older layout's disk can sit next to the current one
+                ins.id = format!("docker-disk:{lp}");
                 let ps = |text: &str| Some(Cmd { text: text.to_string(), shell: "powershell".into(), admin: false });
                 if let Some(df) = self.env.docker.clone() {
                     for (label, bytes, cmd, note) in [
@@ -1373,10 +1375,12 @@ impl<'a> Ctx<'a> {
                     kb::WSL_ORPHAN_WHAT,
                     "If `wsl -l -v` does not list a distro using this file, it is a leftover from an uninstalled or unregistered distro. You can import it back with `wsl --import-in-place <Name> <path>` or delete it.",
                 );
-                // named by its folder, so the id survives a rescan
-                let folder = t.name(t.parent(id).unwrap_or(id)).to_string();
-                ins.id = format!("wsl-orphan:{folder}");
-                let it = self.item(id, Clean::Delete, folder, fmt::age(nd.mtime, self.env.now), false);
+                // named by its path, so the id survives a rescan and two disks never share it;
+                // a Store distro's disk sits in <package>\\LocalState
+                ins.id = format!("wsl-orphan:{lp}");
+                let parent = t.parent(id).unwrap_or(id);
+                let folder = if t.name(parent).eq_ignore_ascii_case("LocalState") { t.parent(parent).unwrap_or(parent) } else { parent };
+                let it = self.item(id, Clean::Delete, t.name(folder).to_string(), fmt::age(nd.mtime, self.env.now), false);
                 ins.bytes = it.bytes;
                 ins.summary = format!("{} not registered with WSL, last modified {}", fmt::size(nd.alloc), fmt::age(nd.mtime, self.env.now));
                 ins.items.push(it);
@@ -1810,8 +1814,17 @@ impl<'a> Ctx<'a> {
                 });
             }
         }
-        // JetBrains: old version folders
-        for (jb, _) in self.resolve_template("{local}\\JetBrains", Scope::Windows) {
+        // JetBrains: old version folders, one card for every profile
+        let many = self.profiles.len() > 1;
+        let mut ins = self.mk(
+            "jetbrains-old",
+            "Caches of old JetBrains IDE versions".into(),
+            Category::AppCaches,
+            Safety::Safe,
+            kb::JETBRAINS_WHAT,
+            "Each IDE upgrade copies settings to a new versioned folder and leaves the old caches and indexes behind. Folders for versions you no longer run can be deleted.",
+        );
+        for (jb, who) in self.resolve_template("{local}\\JetBrains", Scope::Windows) {
             let mut by_product: FxHashMap<String, Vec<u32>> = FxHashMap::default();
             for &c in t.children(jb) {
                 let nm = t.name(c);
@@ -1820,28 +1833,25 @@ impl<'a> Ctx<'a> {
                     by_product.entry(product).or_default().push(c);
                 }
             }
-            let mut ins = self.mk(
-                "jetbrains-old",
-                "Caches of old JetBrains IDE versions".into(),
-                Category::AppCaches,
-                Safety::Safe,
-                kb::JETBRAINS_WHAT,
-                "Each IDE upgrade copies settings to a new versioned folder and leaves the old caches and indexes behind. Folders for versions you no longer run can be deleted.",
-            );
             for (_, mut v) in by_product {
                 if v.len() < 2 {
                     continue;
                 }
                 v.sort_by(|&a, &b| t.name(b).cmp(t.name(a)));
                 for &old in &v[1..] {
-                    ins.items.push(self.item(old, Clean::Delete, t.name(old).to_string(), format!("last used {}", fmt::age(t.node(old).mtime, self.env.now)), true));
+                    let used = format!("last used {}", fmt::age(t.node(old).mtime, self.env.now));
+                    let note = match who.as_deref().filter(|_| many) {
+                        Some(w) => format!("{w} · {used}"),
+                        None => used,
+                    };
+                    ins.items.push(self.item(old, Clean::Delete, t.name(old).to_string(), note, true));
                 }
             }
-            if !ins.items.is_empty() {
-                ins.bytes = ins.items.iter().map(|i| i.bytes).sum();
-                ins.summary = format!("{} outdated version folders", ins.items.len());
-                self.push(ins);
-            }
+        }
+        if !ins.items.is_empty() {
+            ins.bytes = ins.items.iter().map(|i| i.bytes).sum();
+            ins.summary = format!("{} outdated version folders", ins.items.len());
+            self.push(ins);
         }
         // Squirrel-updated apps (Discord, Slack, Postman, GitHub Desktop…) keep old app-x.y.z folders
         let locals: Vec<u32> = self.profiles.iter().filter_map(|p| p.local).collect();
@@ -1872,22 +1882,23 @@ impl<'a> Ctx<'a> {
                 }
             }
         }
-        // Android: superseded NDKs and settings folders of old Android Studio versions
-        let homes: Vec<(Option<u32>, Option<u32>)> = self.profiles.iter().map(|p| (p.local, p.roaming)).collect();
-        for (local, roaming) in homes {
+        // Android: superseded NDKs (one card for every profile) and settings folders of old Android Studio versions
+        let homes: Vec<(Option<u32>, Option<u32>, String)> = self.profiles.iter().map(|p| (p.local, p.roaming, p.name.clone())).collect();
+        let mut ndks = self.mk("android-ndk", "Old Android NDK versions".into(), Category::VirtualMachines, Safety::Review, "Every NDK version Android Studio installed, 1-3 GB each.", "Projects that pin `ndkVersion` need that exact version; others use the newest. Remove old ones in Android Studio › SDK Manager › SDK Tools › NDK (Show Package Details).");
+        let mut newest: Vec<String> = Vec::new();
+        for (local, roaming, who) in homes {
             let Some(local) = local else { continue };
             if let Some(ndk) = t.resolve_from(local, &["Android", "Sdk", "ndk"]) {
                 let mut v: Vec<(Vec<u64>, u32)> = t.children(ndk).iter().copied().filter(|&c| t.is_dir(c)).map(|c| (version_key(t.name(c)), c)).collect();
                 v.sort();
                 if v.len() >= 2 {
-                    let mut ins = self.mk("android-ndk", "Old Android NDK versions".into(), Category::VirtualMachines, Safety::Review, "Every NDK version Android Studio installed, 1-3 GB each.", "Projects that pin `ndkVersion` need that exact version; others use the newest. Remove old ones in Android Studio › SDK Manager › SDK Tools › NDK (Show Package Details).");
                     for (_, k) in &v[..v.len() - 1] {
-                        ins.items.push(self.item(*k, Clean::Delete, format!("NDK {}", t.name(*k)), format!("installed {}", fmt::age(t.node(*k).mtime, self.env.now)), false));
+                        let installed = format!("installed {}", fmt::age(t.node(*k).mtime, self.env.now));
+                        let note = if many { format!("{who} · {installed}") } else { installed };
+                        ndks.items.push(self.item(*k, Clean::Delete, format!("NDK {}", t.name(*k)), note, false));
                     }
-                    ins.bytes = ins.items.iter().map(|i| i.bytes).sum();
-                    ins.summary = format!("{} older NDKs next to {}", v.len() - 1, t.name(v[v.len() - 1].1));
+                    newest.push(t.name(v[v.len() - 1].1).to_string());
                     self.claim(ndk);
-                    self.push(ins);
                 }
             }
             for base in [t.find_child_ci(local, "Google"), roaming.and_then(|r| t.find_child_ci(r, "Google"))].into_iter().flatten() {
@@ -1905,6 +1916,14 @@ impl<'a> Ctx<'a> {
                     }
                 }
             }
+        }
+        if !ndks.items.is_empty() {
+            ndks.bytes = ndks.items.iter().map(|i| i.bytes).sum();
+            ndks.summary = match newest.as_slice() {
+                [one] => format!("{} older NDKs next to {one}", ndks.items.len()),
+                _ => format!("{} older NDKs", ndks.items.len()),
+            };
+            self.push(ndks);
         }
     }
 
@@ -2919,6 +2938,58 @@ mod tests {
         let u = it("Users\\R&D\\AppData\\Local\\uv\\cache");
         assert!(u.clean == Clean::Delete && u.alts.is_empty() && u.mode_name(0).is_empty());
         assert_eq!(it("Users\\me\\AppData\\Local\\uv\\cache").alts.len(), 1);
+    }
+
+    #[test]
+    fn special_card_ids_are_unique() {
+        let (mut b, r) = win_tree();
+        let users = dir(&mut b, r, "Users");
+        for u in ["me", "other"] {
+            let local = mkdirs(&mut b, users, &format!("{u}/AppData/Local"));
+            let jb = dir(&mut b, local, "JetBrains");
+            for v in ["PyCharm2024.3", "PyCharm2025.2"] {
+                let d = dir(&mut b, jb, v);
+                file(&mut b, d, "caches.dat", 300 * MB);
+            }
+            let ndk = mkdirs(&mut b, local, "Android/Sdk/ndk");
+            for v in ["26.1.10909125", "27.0.12077973"] {
+                let d = dir(&mut b, ndk, v);
+                file(&mut b, d, "lib.so", 900 * MB);
+            }
+            if u == "me" {
+                // two Store distros no longer registered, and two Docker Desktop disks
+                let pk = dir(&mut b, local, "Packages");
+                for p in ["CanonicalGroupLimited.Ubuntu_79rhkp1fndgsc", "TheDebianProject.DebianGNULinux_76v4gfsz19hv4"] {
+                    let ls = mkdirs(&mut b, pk, &format!("{p}/LocalState"));
+                    file(&mut b, ls, "ext4.vhdx", 2048 * MB);
+                }
+                let dw = mkdirs(&mut b, local, "Docker/wsl");
+                let disk = dir(&mut b, dw, "disk");
+                file(&mut b, disk, "docker_data.vhdx", 4096 * MB);
+                let data = dir(&mut b, dw, "data");
+                file(&mut b, data, "ext4.vhdx", 1024 * MB);
+            }
+        }
+        let t = b.finalize(TreeInfo { root_path: "C:\\".into(), ..Default::default() });
+        let mut e = env();
+        e.wsl = vec![WslDistro { name: "Arch".into(), vhdx: "D:\\wsl\\ext4.vhdx".into(), version: 2, ..Default::default() }];
+        let a = analyze(&t, &e);
+        let mut ids: Vec<&str> = a.insights.iter().map(|i| i.id.as_str()).collect();
+        ids.sort();
+        let n = ids.len();
+        ids.dedup();
+        assert_eq!(ids.len(), n, "{ids:?}");
+        let orphans: Vec<&Insight> = a.insights.iter().filter(|i| i.id.starts_with("wsl-orphan:")).collect();
+        assert_eq!(orphans.len(), 2);
+        let mut labels: Vec<&str> = orphans.iter().map(|i| i.items[0].label.as_str()).collect();
+        labels.sort();
+        assert_eq!(labels, ["CanonicalGroupLimited.Ubuntu_79rhkp1fndgsc", "TheDebianProject.DebianGNULinux_76v4gfsz19hv4"]);
+        assert_eq!(a.insights.iter().filter(|i| i.id.starts_with("docker-disk:")).count(), 2);
+        // one card for every profile, each item saying whose it is
+        let jb = a.insights.iter().find(|i| i.id == "jetbrains-old").unwrap();
+        assert_eq!(jb.items.len(), 2);
+        assert!(jb.items.iter().any(|i| i.note.starts_with("other · ")));
+        assert_eq!(a.insights.iter().find(|i| i.id == "android-ndk").unwrap().items.len(), 2);
     }
 
     #[test]
