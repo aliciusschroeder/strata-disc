@@ -108,7 +108,8 @@ pub struct StrataApp {
     pub(crate) games: Vec<insights::Game>,
     pub(crate) show_settings: bool,
     pub(crate) open_cards: FxHashSet<String>,
-    pub(crate) show_all_items: FxHashSet<String>,
+    /// Items listed per insight card, by card id (8 until "Show next"/"Show all").
+    pub(crate) card_shown: FxHashMap<String, usize>,
     pub(crate) filter: Option<Safety>,
     pub(crate) hover_node: Option<(usize, u32)>,
     pub(crate) acts: Vec<Act>,
@@ -139,6 +140,10 @@ pub struct StrataApp {
     pub(crate) scan_queue: Vec<usize>,
     pub(crate) hwnd: Option<isize>,
     pub(crate) last_theme_check: f64,
+    /// Sidebar scope kept against the selection (see `ScopeHold`).
+    pub(crate) side_hold: Option<ScopeHold>,
+    /// Insight items in the sidebar scope, for the latest key asked for.
+    pub(crate) scope_cache: Option<Arc<ScopeCache>>,
 }
 
 /// Limits of "Expand all within", so a click on a drive root stays quick.
@@ -209,7 +214,7 @@ impl StrataApp {
             games: Vec::new(),
             show_settings: false,
             open_cards: FxHashSet::default(),
-            show_all_items: FxHashSet::default(),
+            card_shown: FxHashMap::default(),
             filter: None,
             hover_node: None,
             acts: Vec::new(),
@@ -233,6 +238,8 @@ impl StrataApp {
             scan_queue: Vec::new(),
             hwnd,
             last_theme_check: 0.0,
+            side_hold: None,
+            scope_cache: None,
         };
         if let Some(h) = app.hwnd {
             platform::set_dark_titlebar(h, dark);
@@ -824,7 +831,13 @@ impl StrataApp {
                             let stable = !regrafted
                                 && t.nodes.len() >= old.nodes.len()
                                 && old.grafts.iter().all(|g| t.grafts.iter().any(|h| h.container == g.container && h.first_node == g.first_node));
+                            let before = v.view.selected.unwrap_or(v.view.location);
                             carry_view(&old, &t, &mut v.view, stable);
+                            // a cleanup is no selection change: the sidebar keeps the scope it held
+                            if let Some(h) = self.side_hold.filter(|h| h.vol == i) {
+                                let keep = stable && h.gen == v.gen && h.target == before && t.node(h.scope).flags & flags::DELETED == 0;
+                                self.side_hold = keep.then(|| ScopeHold { gen: v.gen + 1, target: v.view.selected.unwrap_or(v.view.location), ..h });
+                            }
                             if !stable {
                                 v.analysis = None;
                                 v.cleanup = Arc::new(FxHashMap::default());
@@ -1110,6 +1123,8 @@ impl StrataApp {
                     if vi != self.cur {
                         self.cur = vi;
                     }
+                    // a selection made outside the sidebar moves its scope
+                    self.side_hold = self.side_hold.and_then(|h| h.after_select(vi, n));
                     if let Some(t) = self.vols[vi].tree.clone() {
                         let v = &mut self.vols[vi].view;
                         v.selected = Some(n);

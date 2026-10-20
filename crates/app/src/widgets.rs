@@ -60,6 +60,7 @@ pub fn icon_button(ui: &mut Ui, pal: &Pal, icon: Icon, tip: &str, size: f32) -> 
     ui.painter().rect_filled(rect, CornerRadius::same(6), bg);
     let col = if resp.hovered() { pal.text } else { pal.text2 };
     icons::paint(ui.painter(), rect.shrink(size * 0.24), icon, col);
+    let resp = resp.on_hover_cursor(egui::CursorIcon::PointingHand);
     if !tip.is_empty() {
         resp.on_hover_text(tip)
     } else {
@@ -101,6 +102,26 @@ pub fn button(ui: &mut Ui, pal: &Pal, icon: Option<Icon>, text: &str, kind: u8, 
     } else {
         resp
     }
+}
+
+/// Clickable text in the accent color, like a web link: never selectable,
+/// pointing-hand cursor and an underline on hover.
+pub fn link(ui: &mut Ui, pal: &Pal, icon: Option<Icon>, text: &str, size: f32) -> Response {
+    let g = ui.fonts_mut(|f| f.layout_no_wrap(text.to_string(), font_semi(size), Color32::PLACEHOLDER));
+    let iw = if icon.is_some() { size + 4.0 } else { 0.0 };
+    let (rect, resp) = ui.allocate_exact_size(vec2(g.size().x + iw, g.size().y + 4.0), Sense::click());
+    let hov = resp.hovered();
+    let col = if hov { crate::theme::mix(pal.accent, if pal.dark { Color32::WHITE } else { Color32::BLACK }, 0.18) } else { pal.accent };
+    let y = rect.center().y - g.size().y / 2.0;
+    if let Some(ic) = icon {
+        icons::paint(ui.painter(), Rect::from_center_size(pos2(rect.min.x + size / 2.0, rect.center().y), vec2(size, size)), ic, col);
+    }
+    if hov {
+        let base = y + g.size().y - 1.5;
+        ui.painter().hline(rect.min.x + iw..=rect.max.x, base, Stroke::new(1.0, with_alpha(col, 0.7)));
+    }
+    ui.painter().galley(pos2(rect.min.x + iw, y), g, col);
+    resp.on_hover_cursor(egui::CursorIcon::PointingHand)
 }
 
 /// Rounded pill with tinted background.
@@ -146,7 +167,10 @@ pub fn segmented(ui: &mut Ui, pal: &Pal, items: &[&str], selected: usize) -> Opt
     let mut out = None;
     for (i, (t, w)) in items.iter().zip(widths.iter()).enumerate() {
         let r = Rect::from_min_size(pos2(x, rect.min.y + 3.0), vec2(*w, 24.0));
-        let resp = ui.interact(r, ui.scope_id().with(("seg", i, *t)), Sense::click());
+        let mut resp = ui.interact(r, ui.scope_id().with(("seg", i, *t)), Sense::click());
+        if i != selected {
+            resp = resp.on_hover_cursor(egui::CursorIcon::PointingHand);
+        }
         if i == selected {
             ui.painter().rect(r, CornerRadius::same(6), pal.raised, Stroke::new(1.0, pal.border_soft), StrokeKind::Inside);
         } else if resp.hovered() {
@@ -170,6 +194,18 @@ pub fn check(ui: &mut Ui, pal: &Pal, on: bool, rect: Rect, hovered: bool) {
         icons::paint(ui.painter(), r.shrink(1.5), Icon::Check, pal.accent_text);
     } else {
         ui.painter().rect(r, CornerRadius::same(4), if hovered { pal.hover } else { Color32::TRANSPARENT }, Stroke::new(1.2, pal.text3), StrokeKind::Inside);
+    }
+}
+
+/// Checkbox with a third, mixed state (`None`) for "some of these".
+pub fn check3(ui: &mut Ui, pal: &Pal, on: Option<bool>, rect: Rect, hovered: bool) {
+    match on {
+        Some(on) => check(ui, pal, on, rect, hovered),
+        None => {
+            let r = Rect::from_center_size(rect.center(), vec2(16.0, 16.0));
+            ui.painter().rect_filled(r, CornerRadius::same(4), pal.accent);
+            ui.painter().hline(r.min.x + 4.0..=r.max.x - 4.0, r.center().y, Stroke::new(1.8, pal.accent_text));
+        }
     }
 }
 

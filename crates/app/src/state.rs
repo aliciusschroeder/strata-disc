@@ -431,3 +431,51 @@ pub enum SideTab {
     Details,
     Types,
 }
+
+/// Scope the Insights and Types tabs keep while the selection is one the
+/// sidebar made itself (clicking an insight item) or after "Whole drive";
+/// any selection change made elsewhere ends it.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct ScopeHold {
+    pub vol: usize,
+    pub gen: u64,
+    /// `selected.unwrap_or(location)` when the hold was made.
+    pub target: u32,
+    pub scope: u32,
+    /// Made for the `Act::Select` the sidebar just queued; any other select ends it.
+    pub fresh: bool,
+}
+
+impl ScopeHold {
+    /// The held scope, while the selection is still the one the hold was made for.
+    pub fn scope_for(&self, vol: usize, gen: u64, target: u32) -> Option<u32> {
+        (self.vol == vol && self.gen == gen && self.target == target).then_some(self.scope)
+    }
+
+    /// The hold after `n` is selected on `vol`: it outlives only the select it was made for.
+    pub fn after_select(self, vol: usize, n: u32) -> Option<ScopeHold> {
+        if self.vol != vol {
+            return Some(self);
+        }
+        (self.fresh && self.target == n).then_some(ScopeHold { fresh: false, ..self })
+    }
+}
+
+/// Insight items inside the sidebar scope: on the scope node, inside it, or
+/// around it. Built once per (volume, tree generation, analysis, scope).
+pub struct ScopeCache {
+    pub key: (usize, u64, u64, u32),
+    /// Per insight, in analysis order: indices of its items in scope, ascending.
+    pub items: Vec<Vec<u32>>,
+    /// Per insight: what its card shows as size for those items.
+    pub bytes: Vec<u64>,
+    /// Safe, rebuildable and review-first bytes in scope, each folder counted once.
+    pub totals: [u64; 3],
+}
+
+impl ScopeCache {
+    /// Whether item `i` of insight `ii` is in scope.
+    pub fn has(&self, ii: usize, i: usize) -> bool {
+        self.items.get(ii).is_some_and(|v| v.binary_search(&(i as u32)).is_ok())
+    }
+}
