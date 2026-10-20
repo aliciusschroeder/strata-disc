@@ -365,11 +365,18 @@ impl StrataApp {
                 }
             });
         }
-        // ---- growth
-        // nothing worth a card when the drive barely changed; it is about the whole drive
-        if let Some(g) = self.vols[vi].growth.clone().filter(|g| !scoped && (!g.changes.is_empty() || (g.used_after as i64 - g.used_before as i64).unsigned_abs() >= 64 << 20)) {
+        // ---- growth: the drive's, or what grew or shrank inside the scope
+        let growth = self.vols[vi].growth.clone().and_then(|mut g| {
+            if scoped {
+                g.changes = changes_in(&g.changes, &tree.path(scope));
+                return (!g.changes.is_empty()).then_some(g);
+            }
+            // nothing worth a card when the drive barely changed
+            (!g.changes.is_empty() || (g.used_after as i64 - g.used_before as i64).unsigned_abs() >= 64 << 20).then_some(g)
+        });
+        if let Some(g) = growth {
             ui.add_space(10.0);
-            self.growth_card(ui, &g, vi);
+            self.growth_card(ui, &g, vi, scoped.then(|| display_name(&tree, scope)));
         }
         ui.add_space(12.0);
         // ---- filters, when there is more than one group to choose from
@@ -478,9 +485,13 @@ impl StrataApp {
         }
     }
 
-    fn growth_card(&mut self, ui: &mut Ui, g: &strata_core::history::Growth, vi: usize) {
+    /// How the drive changed since the last scan, or with `scope` (its name) the rows of `g` inside it.
+    fn growth_card(&mut self, ui: &mut Ui, g: &strata_core::history::Growth, vi: usize, scope: Option<String>) {
         let pal = self.pal;
-        let delta = g.used_after as i64 - g.used_before as i64;
+        let delta = match scope {
+            Some(_) => g.changes.iter().map(|c| c.delta()).sum(),
+            None => g.used_after as i64 - g.used_before as i64,
+        };
         let age = (strata_core::fmt::now_secs() - g.since).max(0);
         // how far back the comparison goes, as it is
         let since = if age < 3600 {
@@ -496,9 +507,16 @@ impl StrataApp {
             ui.horizontal(|ui| {
                 let (r, _) = ui.allocate_exact_size(vec2(18.0, 18.0), Sense::hover());
                 icons::paint(ui.painter(), r, Icon::History, pal.accent);
-                ui.label(egui::RichText::new(format!("{} {}", fmt::delta(delta), since)).font(font_semi(13.5)).color(if delta > 0 { pal.text } else { pal.safe }));
+                let head = match &scope {
+                    Some(n) => format!("{} in {n} {since}", fmt::delta(delta)),
+                    None => format!("{} {since}", fmt::delta(delta)),
+                };
+                let w = ui.available_width();
+                let (r, _) = ui.allocate_exact_size(vec2(w, 18.0), Sense::hover());
+                widgets::text_trunc(ui, r.left_center(), Align2::LEFT_CENTER, &head, font_semi(13.5), if delta > 0 { pal.text } else { pal.safe }, w);
             });
-            if g.series.len() >= 3 {
+            // the line is the whole drive's
+            if scope.is_none() && g.series.len() >= 3 {
                 let (r, _) = ui.allocate_exact_size(vec2(ui.available_width(), 34.0), Sense::hover());
                 let mn = g.series.iter().map(|x| x.1).min().unwrap_or(0) as f64;
                 let mx = g.series.iter().map(|x| x.1).max().unwrap_or(1) as f64;
@@ -1364,6 +1382,19 @@ fn settle(ui: &Ui, what: &str, key: (usize, u64, u32), secs: f64) -> f64 {
     (secs - (now - since)).max(0.0)
 }
 
+/// The growth rows about folder `path` or inside it (paths compare case-insensitively).
+fn changes_in(changes: &[strata_core::history::Change], path: &str) -> Vec<strata_core::history::Change> {
+    let p = path.trim_end_matches('\\').to_ascii_lowercase();
+    changes
+        .iter()
+        .filter(|c| {
+            let l = c.path.to_ascii_lowercase();
+            l.strip_prefix(&p).is_some_and(|rest| rest.is_empty() || rest.starts_with('\\'))
+        })
+        .cloned()
+        .collect()
+}
+
 /// Scrolls a sidebar tab back to the top when the part of the volume it covers changes.
 fn top_on_change(ui: &mut Ui, tab: &str, key: (usize, u32)) {
     let id = egui::Id::unique(("side-scope-seen", tab));
@@ -1601,6 +1632,18 @@ mod tests {
         // and below the root a card is what its items there free
         let sc = scope_items(&t, &a, (0, 1, 1, it.node), &modes);
         assert_eq!(sc.bytes[ii], it.bytes / 4);
+    }
+
+    #[test]
+    fn growth_rows_inside_a_folder() {
+        let ch = |p: &str| strata_core::history::Change { path: p.into(), node: None, before: 0, after: 1, own: 1, label: None };
+        let rows = [ch("C:\\Users\\sam\\Downloads"), ch("C:\\Users\\sam\\code\\x\\target"), ch("C:\\Users\\samuel"), ch("\\\\wsl.localhost\\Ubuntu\\home\\sam\\.cache")];
+        let paths = |p: &str| changes_in(&rows, p).into_iter().map(|c| c.path).collect::<Vec<_>>();
+        assert_eq!(paths("c:\\users\\SAM"), ["C:\\Users\\sam\\Downloads", "C:\\Users\\sam\\code\\x\\target"]);
+        assert_eq!(paths("C:\\Users\\sam\\Downloads"), ["C:\\Users\\sam\\Downloads"]);
+        assert!(paths("C:\\Users\\sam\\Down").is_empty());
+        assert_eq!(paths("C:\\").len(), 3);
+        assert_eq!(paths("\\\\wsl.localhost\\Ubuntu\\home"), ["\\\\wsl.localhost\\Ubuntu\\home\\sam\\.cache"]);
     }
 
     #[test]
