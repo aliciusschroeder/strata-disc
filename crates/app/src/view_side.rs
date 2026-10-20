@@ -422,7 +422,7 @@ impl StrataApp {
         }
         let chips = groups >= 2 || self.filter.is_some();
         let any_open = cards.iter().any(|&ii| self.open_cards.contains(&a.insights[ii].id));
-        if chips || any_open {
+        if chips || !cards.is_empty() {
             ui.horizontal_wrapped(|ui| {
                 ui.spacing_mut().item_spacing.x = 6.0;
                 // click a chip to show only that kind of card, again to show all
@@ -446,15 +446,16 @@ impl StrataApp {
                         self.filter = if on { None } else { f };
                     }
                 }
-                if any_open {
-                    // right-aligned, on the chips' last line when it fits
+                if !cards.is_empty() {
+                    // right-aligned, on the chips' last line when it fits; always there (dimmed
+                    // while no card is open), so opening the first card moves nothing
                     let w = ui.fonts_mut(|fo| fo.layout_no_wrap("Collapse all".into(), font_semi(12.0), Color32::PLACEHOLDER)).size().x + 1.0;
                     // (available_width is the whole row width in a wrapping layout)
                     if ui.available_rect_before_wrap().width() < w {
                         ui.end_row();
                     }
                     ui.add_space((ui.available_rect_before_wrap().width() - w).max(0.0));
-                    if widgets::link(ui, &pal, None, "Collapse all", 12.0).on_hover_text("Close every open card").clicked() {
+                    if ui.add_enabled_ui(any_open, |ui| widgets::link(ui, &pal, None, "Collapse all", 12.0).on_hover_text("Close every open card")).inner.clicked() {
                         self.open_cards.clear();
                     }
                 }
