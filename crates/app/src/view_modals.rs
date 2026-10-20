@@ -828,7 +828,9 @@ impl StrataApp {
                 if widgets::button(ui, &pal, None, "Cancel", 0, true).clicked() {
                     close = true;
                 }
-                let kind = if plan.permanent && win_deletes > 0 || !dangers.is_empty() || (plan.kind == PlanKind::Delete && wsl_bytes > 0) { 2 } else { 1 };
+                // red whenever something goes for good: inside WSL that is always the case
+                let wsl_deletes = on.iter().any(|e| e.linux.is_some() && !matches!(e.mode, Clean::Command));
+                let kind = if plan.permanent && win_deletes > 0 || !dangers.is_empty() || wsl_deletes { 2 } else { 1 };
                 let enabled = !on.is_empty() && !blocked;
                 if widgets::button(ui, &pal, Some(if plan.kind == PlanKind::Delete { Icon::Trash } else { Icon::Broom }), &label, kind, enabled).clicked() {
                     confirm = true;
