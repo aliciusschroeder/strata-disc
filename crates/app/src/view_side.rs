@@ -1118,15 +1118,21 @@ impl StrataApp {
         let key = (vi, self.vols[vi].gen, loc);
         top_on_change(ui, "types", (vi, loc));
         if self.types_cache.as_ref().map(|c| c.0) != Some(key) && self.types_pending != Some(key) {
-            self.types_pending = Some(key);
-            let t2 = t.clone();
-            let tx = self.tx.clone();
-            let ctx = ui.ctx().clone();
-            rayon::spawn(move || {
-                let (kinds, exts) = type_stats(&t2, loc);
-                let _ = tx.send(crate::app::Msg::TypeStats(key, kinds, exts));
-                ctx.request_repaint();
-            });
+            // walk the folder once the scope settles, not for every folder arrowed past
+            let wait = settle(ui, "types", key, 0.15);
+            if wait > 0.0 {
+                ui.ctx().request_repaint_after(std::time::Duration::from_secs_f64(wait));
+            } else {
+                self.types_pending = Some(key);
+                let t2 = t.clone();
+                let tx = self.tx.clone();
+                let ctx = ui.ctx().clone();
+                rayon::spawn(move || {
+                    let (kinds, exts) = type_stats(&t2, loc);
+                    let _ = tx.send(crate::app::Msg::TypeStats(key, kinds, exts));
+                    ctx.request_repaint();
+                });
+            }
         }
         let Some((ckey, kinds, exts)) = self.types_cache.clone() else {
             ui.label(egui::RichText::new("Counting file types…").font(font(12.5)).color(pal.text3));
@@ -1341,6 +1347,21 @@ fn ticked_split(
         }
     }
     out
+}
+
+/// Seconds until `key` has been asked for `secs` in a row, 0 once it has; a
+/// different key starts the wait again.
+fn settle(ui: &Ui, what: &str, key: (usize, u64, u32), secs: f64) -> f64 {
+    let id = egui::Id::unique(("settle", what));
+    let now = ui.input(|i| i.time);
+    let since = ui.ctx().data_mut(|d| {
+        let w = d.get_temp_mut_or_insert_with(id, || (key, now));
+        if w.0 != key {
+            *w = (key, now);
+        }
+        w.1
+    });
+    (secs - (now - since)).max(0.0)
 }
 
 /// Scrolls a sidebar tab back to the top when the part of the volume it covers changes.

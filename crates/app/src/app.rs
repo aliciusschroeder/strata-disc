@@ -912,17 +912,18 @@ impl StrataApp {
                     }
                 }
                 Msg::Picked(p) => self.scan_path(p),
+                // only the latest walk asked for: an older one finishing late would show another folder
                 Msg::TypeStats(key, kinds, exts) => {
                     if self.types_pending == Some(key) {
                         self.types_pending = None;
+                        self.types_cache = Some((key, kinds, exts));
                     }
-                    self.types_cache = Some((key, kinds, exts));
                 }
                 Msg::DetailStats(key, excl, ages) => {
                     if self.details_pending == Some(key) {
                         self.details_pending = None;
+                        self.details_cache = Some((key, excl, ages));
                     }
-                    self.details_cache = Some((key, excl, ages));
                 }
                 Msg::Dupes(i, gen, groups) => {
                     let v = &mut self.vols[i];
