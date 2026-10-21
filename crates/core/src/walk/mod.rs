@@ -65,6 +65,50 @@ thread_local! {
     static SCRATCH: RefCell<(Vec<Entry>, Vec<u8>)> = RefCell::new((Vec::with_capacity(256), Vec::with_capacity(8192)));
 }
 
+/// One entry read on its own (a file scanned again by itself) as a one-node
+/// builder, ready to `adopt` or finalize.
+pub fn single(e: Entry, name: &str, windows: bool) -> TreeBuilder {
+    let mut b = TreeBuilder::new(windows);
+    let id = b.push(NONE, name, e.flags, e.size, e.alloc, e.mtime);
+    b.root = id;
+    if e.key != 0 {
+        b.link_keys.push((id, e.key));
+    }
+    b
+}
+
+/// What follows `folder` in `path`, when `path` lies inside it. Windows
+/// paths (`\\`) compare without case, Linux ones (`/`) exactly.
+pub fn below<'a>(path: &'a str, folder: &str, windows: bool) -> Option<&'a str> {
+    let rest = path.get(folder.len()..)?;
+    let head = &path[..folder.len()];
+    let same = if windows { head.eq_ignore_ascii_case(folder) } else { head == folder };
+    (same && rest.starts_with(if windows { '\\' } else { '/' })).then_some(rest)
+}
+
+/// Puts on the files among `disks` (paths) that walk `b` of `folder` holds
+/// the figures `stat` reads from each file itself: a running VM's disk is
+/// listed with those it had when it was opened. Returns how many it changed.
+pub fn restat_inside(b: &mut TreeBuilder, folder: &str, disks: &[String], stat: impl Fn(&str) -> Option<Entry>) -> usize {
+    let sep = if b.windows { '\\' } else { '/' };
+    let mut n = 0;
+    for d in disks {
+        let Some(rel) = below(d, folder, b.windows) else {
+            continue;
+        };
+        let rel: Vec<&str> = rel.split(sep).filter(|s| !s.is_empty()).collect();
+        let Some(id) = b.find_path(b.root, &rel).filter(|&id| b.nodes[id as usize].flags & flags::DIR == 0) else {
+            continue;
+        };
+        if let Some(own) = stat(d).filter(|e| e.flags & flags::DIR == 0) {
+            let nd = &mut b.nodes[id as usize];
+            (nd.size, nd.alloc, nd.mtime) = (own.size, own.alloc, own.mtime);
+            n += 1;
+        }
+    }
+    n
+}
+
 pub fn default_threads() -> usize {
     let n = std::thread::available_parallelism().map(|n| n.get()).unwrap_or(4);
     (n * 2).clamp(4, 64)
@@ -174,5 +218,110 @@ fn visit<'s, B: Backend>(s: &rayon::Scope<'s>, sh: &'s Shared, be: &'s B, dir: B
     });
     for (nid, cdir) in subdirs {
         s.spawn(move |s| visit(s, sh, be, cdir, nid, prog, threads));
+    }
+}
+
+#[cfg(test)]
+mod path_tests {
+    use super::*;
+
+    #[test]
+    fn disks_inside_a_folder_take_the_figures_of_the_file() {
+        assert_eq!(below("C:\\Users\\sam\\AppData\\x.vhdx", "C:\\users\\SAM", true), Some("\\AppData\\x.vhdx"));
+        assert_eq!(below("C:\\Users\\samuel\\x.vhdx", "C:\\Users\\sam", true), None);
+        assert_eq!(below("C:\\\u{e9}\\x", "C:\\a", true), None);
+        assert_eq!(below("/home/Sam/x.img", "/home/sam", false), None);
+        assert_eq!(below("/home/sam/vm/x.img", "/home/sam", false), Some("/vm/x.img"));
+        // a walk with figures from when the disks were opened
+        let walked = |windows: bool| {
+            let mut b = TreeBuilder::new(windows);
+            let r = b.push(NONE, "x", flags::DIR | flags::FS_ROOT, 0, 0, 0);
+            b.root = r;
+            let d = b.push(r, "Disk", flags::DIR, 0, 0, 0);
+            let f = b.push(d, "data.vhdx", 0, 1000, 4096, 5);
+            let g = b.push(r, "other.vhdx", 0, 1000, 4096, 5);
+            (b, f, g)
+        };
+        let stat = |p: &str| (!p.contains("missing")).then(|| Entry { size: 7000, alloc: 8192, mtime: 9, ..Default::default() });
+        let (mut b, f, g) = walked(true);
+        let disks = ["C:\\Box\\disk\\DATA.vhdx", "C:\\Box\\missing.vhdx", "C:\\Box\\Disk", "D:\\other.vhdx", "C:\\Box\\other.vhdx\\x"].map(String::from);
+        assert_eq!(restat_inside(&mut b, "C:\\box", &disks, stat), 1);
+        assert_eq!((b.nodes[f as usize].size, b.nodes[f as usize].alloc, b.nodes[f as usize].mtime), (7000, 8192, 9));
+        assert_eq!(b.nodes[g as usize].size, 1000);
+        // Linux paths match by case
+        let (mut b, f, g) = walked(false);
+        let disks = ["/srv/box/Disk/data.vhdx", "/srv/box/disk/data.vhdx", "/srv/box/other.vhdx"].map(String::from);
+        assert_eq!(restat_inside(&mut b, "/srv/box", &disks, stat), 2);
+        assert_eq!((b.nodes[f as usize].alloc, b.nodes[g as usize].alloc), (8192, 8192));
+        // a folder of that name is no disk, nor is a file that is a folder now
+        let (mut b, ..) = walked(true);
+        let dir = |_: &str| Some(Entry { flags: flags::DIR, ..Default::default() });
+        assert_eq!(restat_inside(&mut b, "C:\\Box", &["C:\\Box\\Disk".to_string(), "C:\\Box\\other.vhdx".to_string()], dir), 0);
+    }
+}
+
+#[cfg(all(test, unix))]
+mod tests {
+    use super::linux::{dir_path, stat_entry, LinuxFs};
+    use super::*;
+    use crate::tree::TreeInfo;
+
+    #[test]
+    fn a_file_read_on_its_own_matches_its_listing() {
+        let base = std::env::temp_dir().join(format!("strata-entry-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&base);
+        std::fs::create_dir_all(base.join("dir/sub")).unwrap();
+        std::fs::write(base.join("dir/sub/a.bin"), vec![7u8; 10_000]).unwrap();
+        std::fs::write(base.join("dir/.hidden"), b"x").unwrap();
+        std::fs::write(base.join("alone.bin"), vec![1u8; 70_000]).unwrap();
+        let s = |p: &str| base.join(p).to_string_lossy().into_owned();
+        let be = LinuxFs { root_dev: 0, one_fs: false };
+        let (mut entries, mut names) = (Vec::new(), Vec::new());
+        assert!(be.read_dir(&dir_path(&s("dir/sub")), &mut entries, &mut names));
+        let listed = entries[0];
+        let own = stat_entry(&s("dir/sub/a.bin")).unwrap();
+        assert_eq!((own.size, own.alloc, own.flags, own.mtime, own.key), (listed.size, listed.alloc, listed.flags, listed.mtime, listed.key));
+        assert_eq!(own.size, 10_000);
+        assert!(stat_entry(&s("dir/.hidden")).unwrap().flags & flags::HIDDEN != 0);
+        assert!(stat_entry(&s("dir/missing")).is_none());
+        // a rescan's shape: one child of the root per place, named by its path
+        let mut b = TreeBuilder::new(false);
+        let root = b.push(NONE, "", flags::DIR, 0, 0, 0);
+        b.root = root;
+        let walked = walk(&LinuxFs::for_path(&s("dir")).unwrap(), dir_path(&s("dir")), "dir", false, &Progress::default(), 2);
+        b.adopt(root, walked, &s("dir"));
+        let alone = stat_entry(&s("alone.bin")).unwrap();
+        b.adopt(root, single(alone, "alone.bin", false), &s("alone.bin"));
+        let t = b.finalize(TreeInfo::default());
+        let d = t.find_child_exact(t.root, &s("dir")).unwrap();
+        let f = t.find_child_exact(t.root, &s("alone.bin")).unwrap();
+        assert_eq!((t.node(d).files, t.node(f).size, t.node(f).alloc), (2, 70_000, alone.alloc));
+        assert!(t.node(d).flags & flags::FS_ROOT != 0);
+        assert_eq!(t.node(t.root).alloc, t.node(d).alloc + alone.alloc);
+        assert_eq!(t.node(t.resolve_from(d, &["sub", "a.bin"]).unwrap()).size, 10_000);
+        let _ = std::fs::remove_dir_all(&base);
+    }
+}
+
+#[cfg(all(test, windows))]
+mod win_tests {
+    use super::windows::{stat_entry, wide_path, WinFs};
+    use super::*;
+
+    #[test]
+    fn a_file_read_on_its_own_matches_its_listing() {
+        let base = std::env::temp_dir().join(format!("strata-entry-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&base);
+        std::fs::create_dir_all(base.join("sub")).unwrap();
+        std::fs::write(base.join("sub").join("a.bin"), vec![7u8; 10_000]).unwrap();
+        let dir = base.join("sub").to_string_lossy().into_owned();
+        let be = WinFs::new(true);
+        let (mut entries, mut names) = (Vec::new(), Vec::new());
+        assert!(be.read_dir(&wide_path(&dir), &mut entries, &mut names));
+        let listed = entries[0];
+        let own = stat_entry(&wide_path(&format!("{dir}\\a.bin")), true).unwrap();
+        assert_eq!((own.size, own.alloc, own.flags, own.mtime, own.key), (listed.size, listed.alloc, listed.flags, listed.mtime, listed.key));
+        assert!(stat_entry(&wide_path(&format!("{dir}\\missing")), true).is_none());
+        let _ = std::fs::remove_dir_all(&base);
     }
 }

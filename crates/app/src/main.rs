@@ -9,6 +9,8 @@ mod cleanup;
 mod dialogs;
 mod icons;
 mod platform;
+mod report;
+mod rescan;
 mod state;
 mod theme;
 mod treemap;
@@ -22,7 +24,7 @@ use std::sync::Arc;
 fn main() -> eframe::Result {
     let args: Vec<String> = std::env::args().collect();
     let has = |f: &str| args.iter().any(|a| a == f);
-    if has("--bench") || has("--bench-demo") {
+    if has("--bench") || has("--bench-demo") || has("--bench-delete") {
         bench::run(&args);
         return Ok(());
     }
