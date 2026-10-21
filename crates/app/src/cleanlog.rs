@@ -1,6 +1,6 @@
 //! Cleanup history: what each run removed, how much space it freed and how
 //! long it took, kept as JSON lines in the data folder; the totals, the text
-//! summary and the diagnostics export.
+//! summary, the diagnostics export and the saving of JSON files next to it.
 
 use crate::state::{CleanEntry, CleanPlan, Dest, PlanKind, VolKind};
 use rustc_hash::FxHashSet;
@@ -13,6 +13,10 @@ const KEEP_RUNS: usize = 300;
 const KEEP_BYTES: usize = 4 << 20;
 /// Errors kept per entry; the rest are only counted.
 const KEEP_ERRORS: usize = 40;
+
+/// What the diagnostics export holds, for its buttons.
+pub const DIAG_TIP: &str = "Saves a JSON file for a bug report: every cleanup in detail (paths, sizes, errors), the app version, Windows version, \
+     settings and WSL distro names. No passwords, tokens or environment variables.";
 
 /// One executed cleanup plan.
 #[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
@@ -427,28 +431,44 @@ impl crate::app::StrataApp {
         Run { title, kind: kind.into(), volumes, ..Default::default() }
     }
 
+    /// The volumes as the diagnostics and reports list them; `path` rewrites
+    /// their names and paths (reports replace user names in them).
+    pub(crate) fn volumes_json(&self, path: &mut dyn FnMut(&str) -> String) -> Vec<serde_json::Value> {
+        let mut out = Vec::new();
+        for v in self.vols.iter().filter(|v| !v.hidden) {
+            let info = v.tree.as_ref().map(|t| &t.info);
+            let tree = v.tree.as_deref().filter(|t| !t.is_empty());
+            out.push(serde_json::json!({
+                "name": path(&v.name),
+                "title": path(&v.title),
+                "kind": format!("{:?}", v.kind),
+                "root": path(&v.root_path),
+                "fs": info.map(|i| i.fs.clone()),
+                "total": info.map(|i| i.total_bytes),
+                "free": v.drive.as_ref().map(|d| d.free).or(info.map(|i| i.free_bytes)),
+                "scan_method": info.map(|i| format!("{:?}", i.method)),
+                "scanned": v.tree.is_some(),
+                "scan_ms": info.map(|i| i.scan_ms),
+                "files": tree.map(|t| t.node(t.root).files),
+                "nodes": tree.map(|t| t.len()),
+                "wsl": v.wsl.iter().map(|s| s.distro.name.clone()).collect::<Vec<_>>(),
+            }));
+        }
+        out
+    }
+
+    /// Shows a file just saved in Explorer, copies its path and says so.
+    pub(crate) fn saved(&mut self, what: &str, p: PathBuf) {
+        let p = p.to_string_lossy().into_owned();
+        crate::platform::show_in_explorer(&p);
+        self.ctx.copy_text(p.clone());
+        self.toast(format!("{what} saved; path copied: {p}"), true);
+    }
+
     /// Writes the diagnostics bundle, shows it in Explorer and copies its path.
     pub(crate) fn export_diagnostics(&mut self) {
         let offset = utc_offset();
-        let volumes: Vec<serde_json::Value> = self
-            .vols
-            .iter()
-            .filter(|v| !v.hidden)
-            .map(|v| {
-                let info = v.tree.as_ref().map(|t| &t.info);
-                serde_json::json!({
-                    "name": v.name,
-                    "title": v.title,
-                    "kind": format!("{:?}", v.kind),
-                    "root": v.root_path,
-                    "fs": info.map(|i| i.fs.clone()),
-                    "total": info.map(|i| i.total_bytes),
-                    "free": v.drive.as_ref().map(|d| d.free).or(info.map(|i| i.free_bytes)),
-                    "scan_method": info.map(|i| format!("{:?}", i.method)),
-                    "wsl": v.wsl.iter().map(|s| s.distro.name.clone()).collect::<Vec<_>>(),
-                })
-            })
-            .collect();
+        let volumes = self.volumes_json(&mut |s| s.to_string());
         let now = fmt::now_secs();
         let info = serde_json::json!({
             "app": "Strata",
@@ -468,12 +488,7 @@ impl crate::app::StrataApp {
             "totals": totals(self.cleanlog.runs()),
         });
         match export(self.cleanlog.runs(), info) {
-            Ok(p) => {
-                let p = p.to_string_lossy().into_owned();
-                crate::platform::show_in_explorer(&p);
-                self.ctx.copy_text(p.clone());
-                self.toast(format!("Diagnostics saved; path copied: {p}"), true);
-            }
+            Ok(p) => self.saved("Diagnostics", p),
             Err(e) => self.toast(format!("Could not save the diagnostics: {e}"), false),
         }
     }
@@ -568,12 +583,14 @@ pub fn os_info() -> serde_json::Value {
         let mut ubr = 0u32;
         let mut len = 4u32;
         let ubr_ok = unsafe { RegGetValueW(HKEY_LOCAL_MACHINE, &key, &HSTRING::from("UBR"), RRF_RT_REG_DWORD, None, Some(&mut ubr as *mut u32 as *mut _), Some(&mut len)) }.is_ok();
+        let build = s("CurrentBuild");
         serde_json::json!({
             "os": std::env::consts::OS,
             "arch": std::env::consts::ARCH,
             "product": s("ProductName"),
+            "windows": windows_major(build.as_deref()),
             "display_version": s("DisplayVersion"),
-            "build": s("CurrentBuild"),
+            "build": build,
             "ubr": ubr_ok.then_some(ubr),
         })
     }
@@ -583,20 +600,37 @@ pub fn os_info() -> serde_json::Value {
     }
 }
 
+/// "11" or "10" from the build number: Windows 11 keeps "Windows 10" in its
+/// product name.
+#[cfg_attr(not(windows), allow(dead_code))]
+fn windows_major(build: Option<&str>) -> Option<&'static str> {
+    match build?.trim().parse::<u32>().ok()? {
+        b if b >= 22000 => Some("11"),
+        b if b >= 10240 => Some("10"),
+        _ => None,
+    }
+}
+
 /// Writes the diagnostics bundle (`info` plus every run) as pretty JSON to a
 /// new file in the data folder; returns its path.
 pub fn export(runs: &[Run], mut info: serde_json::Value) -> Result<PathBuf, String> {
     info["runs"] = serde_json::to_value(runs).map_err(|e| e.to_string())?;
-    let dir = crate::platform::data_dir();
-    std::fs::create_dir_all(&dir).map_err(|e| e.to_string())?;
-    // to the second, and numbered if that is taken: an export never replaces another
-    let secs = fmt::now_secs() + utc_offset() * 60;
-    let stamp = format!("{}-{:02}{:02}{:02}", fmt::date((secs / 60).max(0) as u32), secs / 3600 % 24, secs / 60 % 60, secs % 60);
-    let p = (1..)
-        .map(|n| dir.join(if n == 1 { format!("strata-diagnostics-{stamp}.json") } else { format!("strata-diagnostics-{stamp}-{n}.json") }))
-        .find(|p| !p.exists())
-        .unwrap_or_default();
-    std::fs::write(&p, serde_json::to_string_pretty(&info).map_err(|e| e.to_string())?).map_err(|e| e.to_string())?;
+    save_json("strata-diagnostics", &info)
+}
+
+/// Writes `v` as pretty JSON to a new file in the data folder,
+/// `<prefix>-<local date and time>.json`; returns its path.
+pub fn save_json(prefix: &str, v: &impl Serialize) -> Result<PathBuf, String> {
+    save_json_in(&crate::platform::data_dir(), prefix, v, fmt::now_secs() + utc_offset() * 60)
+}
+
+/// `save_json` into `dir`, stamped with `local` (local time in Unix seconds).
+fn save_json_in(dir: &Path, prefix: &str, v: &impl Serialize, local: i64) -> Result<PathBuf, String> {
+    std::fs::create_dir_all(dir).map_err(|e| e.to_string())?;
+    // to the second, and numbered if that is taken: a file never replaces another
+    let stamp = format!("{}-{:02}{:02}{:02}", fmt::date((local / 60).max(0) as u32), local / 3600 % 24, local / 60 % 60, local % 60);
+    let p = (1..).map(|n| dir.join(if n == 1 { format!("{prefix}-{stamp}.json") } else { format!("{prefix}-{stamp}-{n}.json") })).find(|p| !p.exists()).unwrap_or_default();
+    std::fs::write(&p, serde_json::to_string_pretty(v).map_err(|e| e.to_string())?).map_err(|e| e.to_string())?;
     Ok(p)
 }
 
@@ -713,6 +747,34 @@ mod tests {
             e.add_error(ErrRec::new("p", "m"));
         }
         assert_eq!((e.errors.len(), e.error_count()), (KEEP_ERRORS, KEEP_ERRORS + 5));
+    }
+
+    #[test]
+    fn saved_files_never_replace_another() {
+        let dir = std::env::temp_dir().join(format!("strata-cleanlog-save-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let v = serde_json::json!({ "runs": [] });
+        // two saves in the same second: the second one is numbered
+        let a = save_json_in(&dir, "strata-diagnostics", &v, 1_760_000_007).unwrap();
+        let b = save_json_in(&dir, "strata-diagnostics", &v, 1_760_000_007).unwrap();
+        let c = save_json_in(&dir, "strata-system-report", &v, 1_760_000_007).unwrap();
+        let name = |p: &Path| p.file_name().unwrap().to_string_lossy().into_owned();
+        assert_eq!(name(&a), "strata-diagnostics-2025-10-09-085327.json");
+        assert_eq!(name(&b), "strata-diagnostics-2025-10-09-085327-2.json");
+        assert_eq!(name(&c), "strata-system-report-2025-10-09-085327.json");
+        let back: serde_json::Value = serde_json::from_str(&std::fs::read_to_string(&b).unwrap()).unwrap();
+        assert_eq!(back, v);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn windows_11_is_told_by_its_build() {
+        assert_eq!(windows_major(Some("26200")), Some("11"));
+        assert_eq!(windows_major(Some("22000")), Some("11"));
+        assert_eq!(windows_major(Some("19045")), Some("10"));
+        assert_eq!(windows_major(Some("9600")), None);
+        assert_eq!(windows_major(Some("")), None);
+        assert_eq!(windows_major(None), None);
     }
 
     #[test]

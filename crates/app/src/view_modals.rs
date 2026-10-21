@@ -80,7 +80,7 @@ impl StrataApp {
             ui.label(egui::RichText::new(line.join(" · ")).font(font(12.0)).color(pal.text2));
             ui.add_space(10.0);
             egui::Frame::new().fill(pal.card).stroke(Stroke::new(1.0, pal.border_soft)).corner_radius(CornerRadius::same(8)).inner_margin(Margin::same(6)).show(ui, |ui| {
-                egui::ScrollArea::vertical().max_height(list_h).auto_shrink([false, true]).show(ui, |ui| {
+                egui::ScrollArea::vertical().max_height(list_h).min_scrolled_height(list_h).auto_shrink([false, true]).show(ui, |ui| {
                     if runs.is_empty() {
                         ui.add_space(18.0);
                         ui.vertical_centered(|ui| ui.label(egui::RichText::new("No cleanups yet. What Strata removes for you is listed here.").font(font(12.5)).color(pal.text3)));
@@ -226,13 +226,7 @@ impl StrataApp {
                 if widgets::button(ui, &pal, Some(Icon::Copy), "Copy summary", 0, any).clicked() {
                     copy = true;
                 }
-                if widgets::button(ui, &pal, Some(Icon::Download), "Export diagnostics", 0, true)
-                    .on_hover_text(
-                        "Saves a JSON file for a bug report: every cleanup in detail (paths, sizes, errors), the app version, Windows version, \
-                         settings and WSL distro names. No passwords, tokens or environment variables.",
-                    )
-                    .clicked()
-                {
+                if widgets::button(ui, &pal, Some(Icon::Download), "Export diagnostics", 0, true).on_hover_text(cleanlog::DIAG_TIP).clicked() {
                     export = true;
                 }
                 ui.add_space((ui.available_width() - 70.0).max(0.0));
@@ -269,8 +263,9 @@ impl StrataApp {
             ui.set_width(460.0);
             ui.label(egui::RichText::new("Keyboard and mouse").font(font_semi(17.0)).color(pal.text));
             ui.add_space(8.0);
-            let rows: [(&str, &str); 19] = [
+            let rows: [(&str, &str); 20] = [
                 ("F5", "rescan the drive (and look inside WSL again)"),
+                ("Shift+F5", "rescan only the selected items"),
                 ("Ctrl+F", "search; Enter jumps to the first match"),
                 ("↑ ↓  PgUp PgDn  Home End", "move in the tree or search results"),
                 ("→ ←", "expand / collapse, go to parent"),
@@ -278,20 +273,21 @@ impl StrataApp {
                 ("Enter, double-click (tree)", "zoom the treemap into the folder"),
                 ("Backspace", "zoom out one level"),
                 ("Alt+← Alt+→, mouse back/forward", "back / forward"),
-                ("Ctrl+click, Shift+click", "select several items"),
+                ("Ctrl+click, Shift+click", "select several items in the tree or an insight card"),
                 ("Del, Shift+Del", "move to Recycle Bin / delete permanently"),
                 ("Ctrl+C", "copy the path"),
                 ("Ctrl+B", "show or hide the insights panel"),
-                ("Esc", "clear the search, the type filter or the extra selected items"),
+                ("Esc", "clear the search, the pinned color or the extra selected items"),
                 ("Click (treemap)", "select; click again to go one level deeper"),
                 ("Double-click (treemap)", "select the item under the pointer"),
                 ("Wheel (treemap)", "zoom in / out"),
-                ("Right-click", "Explorer, terminal, WSL shell, copy, delete"),
+                ("Right-click", "Explorer, terminal, WSL shell, copy, rescan, report, delete"),
                 ("Drop a folder", "scan just that folder"),
                 ("F1", "this list"),
             ];
             let max_h = (ctx.content_rect().height() - 140.0).max(160.0);
-            egui::ScrollArea::vertical().max_height(max_h).auto_shrink([false, true]).show(ui, |ui| {
+            // the minimum too, or the dialog stays at the size it opened with
+            egui::ScrollArea::vertical().max_height(max_h).min_scrolled_height(max_h).auto_shrink([false, true]).show(ui, |ui| {
                 // room for the scroll bar on the right
                 ui.set_max_width(ui.available_width() - 14.0);
                 egui::Grid::new("keys").num_columns(2).spacing(vec2(18.0, 3.0)).show(ui, |ui| {
@@ -313,6 +309,7 @@ impl StrataApp {
         let mut close = false;
         let mut confirm = false;
         let mut history = false;
+        let mut rescan = false;
         let mut follow: Option<Act> = None;
         // copying keeps the dialog open, unlike `follow`
         let mut copy_cmd: Option<String> = None;
@@ -349,6 +346,7 @@ impl StrataApp {
             let f = t.find_child_ci(b, sid.as_deref()?)?;
             Some((f, t.path(f), t.node(f).alloc))
         });
+        let rescan_label = self.plan.as_ref().map(|p| self.places_label(&p.rescan)).unwrap_or_default();
         let resp = modal.show(ctx, |ui| {
             ui.set_width(600.0);
             let Some(plan) = self.plan.as_mut() else { return };
@@ -447,20 +445,19 @@ impl StrataApp {
                                 on: true,
                                 danger: None,
                                 keep: Vec::new(),
+                                dup: None,
                             };
                             follow = Some(Act::Clean(CleanPlan::new("Empty the Recycle Bin".into(), PlanKind::Delete, vec![e], true)));
                         }
                     }
                     ui.add_space(4.0);
                 }
+                // places the commands work on, to look at again once they finished
+                let offer = !plan.rescan.is_empty();
                 for (d, b) in &done.wsl {
                     if done.compacting.contains(d) {
-                        modal_note(
-                            ui,
-                            &pal,
-                            Icon::Penguin,
-                            &format!("{} freed inside {d}. The disk is being compacted in a terminal window; rescan (F5) when it finishes.", fmt::size(*b)),
-                        );
+                        let then = if offer { "rescan it when that finishes" } else { "rescan (F5) when it finishes" };
+                        modal_note(ui, &pal, Icon::Penguin, &format!("{} freed inside {d}. The disk is being compacted in a terminal window; {then}.", fmt::size(*b)));
                     } else {
                         modal_note(ui, &pal, Icon::Penguin, &format!("{} freed inside {d}. Windows gets this space back once the virtual disk is compacted.", fmt::size(*b)));
                         if let Some(wd) = self.distros.iter().find(|x| &x.name == d && !x.vhdx.is_empty() && x.sparse != Some(true)) {
@@ -468,29 +465,57 @@ impl StrataApp {
                                 follow = Some(Act::RunCmd(
                                     format!("Compact the {d} disk"),
                                     strata_core::insights::Cmd { text: strata_core::insights::compact_script(d, &wd.vhdx), shell: "powershell".into(), admin: true },
+                                    vec![wd.vhdx.clone()],
                                 ));
                             }
                         }
                     }
                     ui.add_space(4.0);
                 }
-                if done.commands > 0 && demo && total > 0 {
-                    let what = if done.commands == 1 { "the command was".to_string() } else { format!("the {} commands were", done.commands) };
-                    modal_note(ui, &pal, Icon::Terminal, &format!("Demo: {what} not run."));
+                if done.commands > 0 && demo {
+                    let one = done.commands == 1;
+                    let what = if one { "the command was".to_string() } else { format!("the {} commands were", done.commands) };
+                    // the demo's rescans show what some commands do (the places offered), not the others
+                    let shown = if offer { crate::rescan::demo_shown(plan) } else { 0 };
+                    let shows = match shown {
+                        0 => None,
+                        n if n == done.commands => Some(format!("rescan shows what {} would have freed.", if one { "it" } else { "they" })),
+                        n if total > 0 => Some(format!("rescan shows what {n} of them would have freed.")),
+                        n => Some(format!("rescan shows what {n} of the {} commands would have freed.", done.commands)),
+                    };
+                    // the headline says they were not run when nothing else was done
+                    let text = match (total > 0, shows) {
+                        (true, Some(s)) => format!("Demo: {what} not run. A {s}"),
+                        (true, None) => format!("Demo: {what} not run."),
+                        (false, Some(s)) => format!("Demo: a {s}"),
+                        (false, None) => String::new(),
+                    };
+                    if !text.is_empty() {
+                        modal_note(ui, &pal, Icon::Terminal, &text);
+                    }
                 }
                 if done.commands > 0 && !demo {
+                    let (one, how) = (done.commands == 1, if offer { "rescan" } else { "rescan (F5)" });
                     modal_note(
                         ui,
                         &pal,
                         Icon::Terminal,
                         &format!(
-                            "{} command{} running in a terminal window. Rescan (F5) when {} finish{}.",
-                            done.commands,
-                            if done.commands == 1 { " is" } else { "s are" },
-                            if done.commands == 1 { "it" } else { "they" },
-                            if done.commands == 1 { "es" } else { "" }
+                            "{} running in a terminal window. When {} finish{}, {how} to see what {} freed.",
+                            if one { "1 command is".to_string() } else { format!("{} commands are", done.commands) },
+                            if one { "it" } else { "they" },
+                            if one { "es" } else { "" },
+                            if one { "it" } else { "they" },
                         ),
                     );
+                }
+                if offer {
+                    ui.add_space(2.0);
+                    let label = format!("Rescan {rescan_label}");
+                    if widgets::button(ui, &pal, Some(Icon::Refresh), &label, 0, true).on_hover_text(crate::rescan::AFTER_TIP).clicked() {
+                        rescan = true;
+                    }
+                    ui.add_space(4.0);
                 }
                 if !done.skipped.is_empty() {
                     ui.add_space(6.0);
@@ -573,7 +598,8 @@ impl StrataApp {
             }
             // ---------------- deletions and commands
             if !plan.running && plan.done.is_none() {
-                // biggest groups first; inside a group deletions before commands, biggest first
+                // biggest groups first; inside a group deletions before commands, biggest first,
+                // and the copies of a duplicate together in their own order
                 let mut gt: rustc_hash::FxHashMap<String, u64> = rustc_hash::FxHashMap::default();
                 for e in &plan.entries {
                     *gt.entry(e.group.clone()).or_default() += e.bytes;
@@ -582,6 +608,7 @@ impl StrataApp {
                     gt[&b.group]
                         .cmp(&gt[&a.group])
                         .then(a.group.cmp(&b.group))
+                        .then(a.dup.as_ref().map(|d| (d.set, d.copy)).cmp(&b.dup.as_ref().map(|d| (d.set, d.copy))))
                         .then(matches!(a.mode, Clean::Command).cmp(&matches!(b.mode, Clean::Command)))
                         .then(b.bytes.cmp(&a.bytes))
                 });
@@ -589,7 +616,14 @@ impl StrataApp {
             let on: Vec<CleanEntry> = plan.entries.iter().filter(|e| e.on).cloned().collect();
             let win_bytes: u64 = on.iter().filter(|e| e.linux.is_none() && !matches!(e.mode, Clean::Command)).map(|e| e.bytes).sum();
             let wsl_bytes: u64 = on.iter().filter(|e| e.linux.is_some() && !matches!(e.mode, Clean::Command)).map(|e| e.bytes).sum();
-            let cmd_n = on.iter().filter(|e| matches!(e.mode, Clean::Command)).count();
+            // entries that share a command run it once (cleanup::execute), so it counts once
+            let mut cmds: Vec<&strata_core::insights::Cmd> = Vec::new();
+            for c in on.iter().filter(|e| matches!(e.mode, Clean::Command)).filter_map(|e| e.cmd.as_ref()) {
+                if !cmds.iter().any(|x| x.text == c.text && x.shell == c.shell) {
+                    cmds.push(c);
+                }
+            }
+            let cmd_n = cmds.len();
             let cmd_bytes: u64 = on.iter().filter(|e| matches!(e.mode, Clean::Command)).map(|e| e.bytes).sum();
             let win_deletes = on.iter().filter(|e| e.linux.is_none() && !matches!(e.mode, Clean::Command)).count();
             let dangers: Vec<String> = on.iter().filter_map(|e| e.danger.clone()).collect();
@@ -623,6 +657,10 @@ impl StrataApp {
             let mut groups: rustc_hash::FxHashMap<&str, (usize, usize, u64, u64)> = rustc_hash::FxHashMap::default();
             for e in &plan.entries {
                 let g = groups.entry(e.group.as_str()).or_default();
+                // a duplicate's copy kept by default counts once it is ticked
+                if e.kept_copy() {
+                    continue;
+                }
                 g.1 += 1;
                 if e.on {
                     g.0 += 1;
@@ -637,6 +675,9 @@ impl StrataApp {
             let groups: rustc_hash::FxHashMap<String, (usize, usize, u64, u64)> =
                 if groups.len() > 1 { groups.into_iter().map(|(k, v)| (k.to_string(), v)).collect() } else { Default::default() };
             let mut tick: Option<(Option<String>, bool)> = None;
+            // duplicates of which no copy would be left: the plan does not run so
+            let all_copies = every_copy_goes(&plan.entries);
+            let fate = plan_fate(&plan.entries);
             egui::Frame::new().fill(pal.card).stroke(Stroke::new(1.0, pal.border_soft)).corner_radius(CornerRadius::same(8)).inner_margin(Margin::same(6)).show(ui, |ui| {
                 if plan.entries.len() > 1 {
                     if tick_row(ui, &pal, "Select all", all, font(13.0), pal.text) {
@@ -648,8 +689,17 @@ impl StrataApp {
                 }
                 let shown = egui::ScrollArea::vertical().max_height(list_h).auto_shrink([false, true]).show(ui, |ui| {
                     let mut last_group: Option<String> = None;
+                    let mut last_set: Option<u32> = None;
+                    // the copies of the set listed last that the plan leaves where they are, shown after it
+                    let mut stays: Option<(usize, Vec<DupStay>)> = None;
                     let running = plan.running;
                     for e in plan.entries.iter_mut() {
+                        let set = e.dup.as_ref().map(|d| d.set);
+                        if set != last_set {
+                            if let Some((vol, s)) = stays.take() {
+                                stay_rows(ui, &pal, &s, |up| left_by(&fate, vol, up));
+                            }
+                        }
                         if !e.group.is_empty() && last_group.as_deref() != Some(e.group.as_str()) {
                             ui.add_space(4.0);
                             match groups.get(&e.group) {
@@ -664,6 +714,13 @@ impl StrataApp {
                             }
                             last_group = Some(e.group.clone());
                         }
+                        if let Some(d) = e.dup.as_ref().filter(|d| last_set != Some(d.set)) {
+                            set_header(ui, &pal, d, all_copies.iter().any(|s| s.0 == d.set));
+                        }
+                        if let Some(d) = e.dup.as_ref().filter(|d| !d.stays.is_empty()) {
+                            stays = Some((e.vol, d.stays.clone()));
+                        }
+                        last_set = set;
                         let (r, resp) = ui.allocate_exact_size(vec2(ui.available_width(), 36.0), Sense::click());
                         if resp.hovered() {
                             ui.painter().rect_filled(r, CornerRadius::same(5), pal.hover);
@@ -681,11 +738,24 @@ impl StrataApp {
                         icons::paint(ui.painter(), Rect::from_min_size(pos2(r.min.x + 30.0, r.min.y + 9.0), vec2(16.0, 16.0)), icon, col);
                         let tx = r.min.x + 54.0;
                         let tw = r.width() - 150.0;
-                        widgets::text_trunc(ui, pos2(tx, r.min.y + 3.0), Align2::LEFT_TOP, &e.label, font(12.5), if e.on { pal.text } else { pal.text3 }, tw);
-                        let sub = match (&e.mode, &e.cmd) {
-                            (Clean::Command, Some(c)) => c.text.clone(),
-                            (Clean::Contents, _) => format!("contents of {}", e.path),
-                            (Clean::OlderThan(d), _) => format!("items older than {d} days in {}", e.path),
+                        let fg = if e.on { pal.text } else { pal.text3 };
+                        match &e.dup {
+                            // a copy's label is its path: the end tells copies apart
+                            Some(_) => {
+                                let short = widgets::middle_ellipsis(ui, &e.label, &font(12.5), tw);
+                                ui.painter().text(pos2(tx, r.min.y + 3.0), Align2::LEFT_TOP, short, font(12.5), fg);
+                            }
+                            None => {
+                                widgets::text_trunc(ui, pos2(tx, r.min.y + 3.0), Align2::LEFT_TOP, &e.label, font(12.5), fg, tw);
+                            }
+                        }
+                        let sub = match (&e.mode, &e.cmd, &e.dup) {
+                            // a copy says when and where it is, one a tool removes also which (the hover has the command)
+                            (Clean::Command, Some(c), Some(d)) => format!("{} · {}", d.detail, if c.text.contains("hf cache rm") { "hf cache rm" } else { "command" }),
+                            (_, _, Some(d)) => d.detail.clone(),
+                            (Clean::Command, Some(c), _) => c.text.clone(),
+                            (Clean::Contents, _, _) => format!("contents of {}", e.path),
+                            (Clean::OlderThan(d), _, _) => format!("items older than {d} days in {}", e.path),
                             _ => e.path.clone(),
                         };
                         let short = widgets::middle_ellipsis(ui, &sub, &font(11.0), tw);
@@ -693,7 +763,9 @@ impl StrataApp {
                         if !matches!(e.mode, Clean::Command) || e.bytes > 0 {
                             ui.painter().text(pos2(r.max.x - 6.0, r.min.y + 4.0), Align2::RIGHT_TOP, fmt::size(e.bytes), font_semi(12.5), if e.on { pal.text } else { pal.text3 });
                         }
-                        let tag = if e.danger.is_some() {
+                        let tag = if !e.on && e.dup.as_ref().is_some_and(|d| d.keep) {
+                            Some(("keep", pal.safe))
+                        } else if e.danger.is_some() {
                             Some(("system", pal.danger))
                         } else if e.admin && !elevated && !demo {
                             Some(("needs admin", pal.review))
@@ -705,13 +777,26 @@ impl StrataApp {
                         if let Some((t, c)) = tag {
                             ui.painter().text(pos2(r.max.x - 6.0, r.min.y + 21.0), Align2::RIGHT_TOP, t, font(10.5), c);
                         }
+                        // a copy's row is cut to fit: the hover has its whole path (and the command)
+                        match (&e.dup, &e.cmd) {
+                            (Some(_), Some(c)) => {
+                                resp.on_hover_text(format!("{}\n{}", e.path, c.text));
+                            }
+                            (Some(_), None) => {
+                                resp.on_hover_text(&e.path);
+                            }
+                            _ => {}
+                        }
+                    }
+                    if let Some((vol, s)) = stays.take() {
+                        stay_rows(ui, &pal, &s, |up| left_by(&fate, vol, up));
                     }
                 });
                 ui.ctx().data_mut(|d| d.insert_temp(list_key, shown.inner_rect.height()));
             });
             if let Some((g, on)) = tick.filter(|_| !plan.running) {
                 for e in plan.entries.iter_mut().filter(|e| g.as_ref().is_none_or(|g| &e.group == g)) {
-                    e.on = on;
+                    e.tick(on);
                 }
             }
             ui.add_space(12.0);
@@ -761,7 +846,7 @@ impl StrataApp {
                     ui.add_enabled_ui(wsl_on.contains(&c.distro), |ui| widgets::check_row(ui, &pal, &mut c.on, &text, 12.5));
                 }
             }
-            let url_n = on.iter().filter(|e| matches!(e.mode, Clean::Command) && e.cmd.as_ref().is_some_and(|c| c.shell == "url")).count();
+            let url_n = cmds.iter().filter(|c| c.shell == "url").count();
             if cmd_listed {
                 let compacting = plan.compact.iter().any(|c| c.on && wsl_on.contains(&c.distro));
                 let deletes = on.iter().any(|e| !matches!(e.mode, Clean::Command));
@@ -776,7 +861,29 @@ impl StrataApp {
                 };
                 modal_note(ui, &pal, Icon::Terminal, text);
             }
+            if plan.entries.iter().any(|e| e.dup.is_some()) {
+                let mut text = "Unticked copies stay. By default one copy of each stays, preferring one a cloud provider syncs, then one outside Downloads and Temp, then one on Windows rather than inside WSL, then the oldest.".to_string();
+                if plan.entries.iter().any(|e| e.dup.as_ref().is_some_and(|d| !d.stays.is_empty())) {
+                    text.push_str(" Copies shown without a tick are inside a duplicate folder, whose own set decides, cannot be deleted from here, or are listed above.");
+                }
+                modal_note(ui, &pal, Icon::Info, &text);
+            }
             let mut blocked = false;
+            // as ticked now (the list may have changed it this frame)
+            let all_copies = every_copy_goes(&plan.entries);
+            if let Some((_, name)) = all_copies.first() {
+                let text = match all_copies.len() {
+                    1 => format!("No copy of {name} would be left; untick the one to keep."),
+                    k => format!("No copy of {name} or of {} more would be left; untick one copy of each to keep.", k - 1),
+                };
+                ui.add_space(4.0);
+                ui.horizontal_top(|ui| {
+                    let (r, _) = ui.allocate_exact_size(vec2(16.0, 16.0), Sense::hover());
+                    icons::paint(ui.painter(), r, Icon::Warning, pal.danger);
+                    ui.add(egui::Label::new(egui::RichText::new(text).font(font_semi(12.0)).color(pal.danger)).wrap());
+                });
+                blocked = true;
+            }
             if !dangers.is_empty() {
                 ui.add_space(6.0);
                 egui::Frame::new()
@@ -797,7 +904,7 @@ impl StrataApp {
                         ui.label(egui::RichText::new("Type DELETE to confirm.").font(font(12.0)).color(pal.text2));
                         ui.add(egui::TextEdit::singleline(&mut plan.typed).desired_width(140.0).hint_text("DELETE"));
                     });
-                blocked = plan.typed.trim() != "DELETE";
+                blocked |= plan.typed.trim() != "DELETE";
             }
             ui.add_space(14.0);
             ui.horizontal(|ui| {
@@ -851,6 +958,14 @@ impl StrataApp {
         if history {
             self.cleanlog.show(true);
         }
+        // the places to look at again: now, or later from the status bar
+        let places = self.plan.as_ref().filter(|p| p.done.is_some()).map(|p| p.rescan.clone()).unwrap_or_default();
+        if rescan {
+            self.rescan_from_dialog(&places);
+            close = true;
+        } else if close || follow.is_some() {
+            self.offer_rescan(&places);
+        }
         if close {
             self.plan = None;
         }
@@ -861,15 +976,37 @@ impl StrataApp {
     }
 
     fn settings_modal(&mut self, ctx: &egui::Context) {
+        use crate::cleanlog;
         let pal = self.pal;
         let mut close = false;
         let mut theme_changed = None;
         let mut rescan_insights = false;
+        let (mut export_diag, mut open_history, mut open_data) = (false, false, false);
+        // the latest cleanup, and why the history could not be read or written
+        let offset = cleanlog::utc_offset();
+        let last = self.cleanlog.runs().last().map(|r| {
+            let size = if r.total() > 0 { format!(" · {}", fmt::size(r.total())) } else { String::new() };
+            format!("Last cleanup: {} · {}{size}", cleanlog::when(r.started, offset), r.title)
+        });
+        let history_error = self.cleanlog.error.lock().clone();
+        let data_dir = crate::platform::data_dir();
+        // the report of the tab on screen, named so the button says which one
+        let mut report = None;
+        let busy = self.report_busy;
+        let (cur, tab) = (self.cur, &self.vols[self.cur]);
+        let folder_tab = tab.kind == VolKind::Folder;
+        let short: String = if tab.name.chars().count() > 24 { tab.name.chars().take(23).chain(['…']).collect() } else { tab.name.clone() };
+        let tab_report = format!("Export {} report ({short})", if folder_tab { "folder" } else { "drive" });
+        let tab_ready = tab.tree.is_some();
+        // as tall as the window allows; the dialog grows to it (an area only grows
+        // when its content overflows, which a scroll area never does by itself)
+        let body_h = (ctx.content_rect().height() - 140.0).max(260.0);
         let modal = egui::Modal::new(egui::Id::unique("settings-modal"))
             .backdrop_color(Color32::from_black_alpha(if pal.dark { 140 } else { 80 }))
             .frame(egui::Frame::new().fill(pal.raised).stroke(Stroke::new(1.0, pal.border)).corner_radius(CornerRadius::same(14)).inner_margin(Margin::same(20)));
         let resp = modal.show(ctx, |ui| {
-            ui.set_width(520.0);
+            // the WSL row and the scroll bar fit
+            ui.set_width(580.0);
             ui.horizontal(|ui| {
                 ui.label(egui::RichText::new("Settings").font(font_semi(18.0)).color(pal.text));
                 ui.add_space(ui.available_width() - 30.0);
@@ -878,87 +1015,145 @@ impl StrataApp {
                 }
             });
             ui.add_space(8.0);
-            let s = &mut self.settings;
-            section(ui, &pal, "Appearance");
-            ui.horizontal(|ui| {
-                ui.label(egui::RichText::new("Theme").font(font(13.0)));
-                ui.add_space(20.0);
-                for (t, l) in [(ThemeChoice::System, "System"), (ThemeChoice::Dark, "Dark"), (ThemeChoice::Light, "Light")] {
-                    if widgets::radio(ui, &pal, s.theme == t, l, 13.0).clicked() && s.theme != t {
-                        s.theme = t;
-                        theme_changed = Some(t);
+            egui::ScrollArea::vertical().id_salt("settings-body").max_height(body_h).min_scrolled_height(body_h).auto_shrink([false, true]).show(ui, |ui| {
+                // room for the scroll bar on the right
+                ui.set_max_width(ui.available_width() - 14.0);
+                let s = &mut self.settings;
+                section(ui, &pal, "Appearance");
+                ui.horizontal(|ui| {
+                    ui.label(egui::RichText::new("Theme").font(font(13.0)));
+                    ui.add_space(20.0);
+                    for (t, l) in [(ThemeChoice::System, "System"), (ThemeChoice::Dark, "Dark"), (ThemeChoice::Light, "Light")] {
+                        if widgets::radio(ui, &pal, s.theme == t, l, 13.0).clicked() && s.theme != t {
+                            s.theme = t;
+                            theme_changed = Some(t);
+                        }
+                        ui.add_space(8.0);
                     }
-                    ui.add_space(8.0);
-                }
-            });
-            widgets::check_row(ui, &pal, &mut s.show_free, "Show free space in the treemap", 13.0);
-            section(ui, &pal, "Scanning");
-            widgets::check_row(ui, &pal, &mut s.scan_on_start, "Scan all fixed drives on startup", 13.0);
-            widgets::check_row(ui, &pal, &mut s.ask_admin, "Ask for administrator rights at startup (raw MFT scan, ~10× faster)", 13.0);
-            widgets::check_row(ui, &pal, &mut s.wsl_auto, "Look inside running WSL distros automatically", 13.0);
-            widgets::check_row(ui, &pal, &mut s.wsl_start_stopped, "Also start stopped distros to scan them", 13.0);
-            section(ui, &pal, "Cleaning");
-            widgets::check_row(ui, &pal, &mut s.permanent_default, "Deletes from the tree, treemap and search skip the Recycle Bin", 13.0);
-            ui.label(
-                egui::RichText::new("Cleaning caches and temp files from Insights deletes permanently by default, since recycling them frees nothing.")
-                    .font(font(11.5))
-                    .color(pal.text3),
-            );
-            ui.horizontal(|ui| {
-                ui.label(egui::RichText::new("Hide insights smaller than").font(font(13.0)));
-                let r = ui
-                    .add(egui::DragValue::new(&mut s.min_insight_mb).range(1..=10_000).suffix(" MB"))
-                    .on_hover_text("Items smaller than this are hidden unless the small ones on their side of a card (Windows, each WSL distro) add up to it. Good to know cards always show in full.");
-                if r.changed() {
-                    rescan_insights = true;
-                }
-            });
-            ui.horizontal(|ui| {
-                ui.label(egui::RichText::new("WSL items in insights").font(font(13.0)));
-                ui.add_space(12.0);
-                for (m, l) in [(WslCards::Separate, "Separate cards per distro"), (WslCards::Merged, "Together with Windows items")] {
-                    if widgets::radio(ui, &pal, s.wsl_cards == m, l, 13.0).clicked() && s.wsl_cards != m {
-                        s.wsl_cards = m;
+                });
+                widgets::check_row(ui, &pal, &mut s.show_free, "Show free space in the treemap", 13.0);
+                section(ui, &pal, "Scanning");
+                widgets::check_row(ui, &pal, &mut s.scan_on_start, "Scan all fixed drives on startup", 13.0);
+                widgets::check_row(ui, &pal, &mut s.ask_admin, "Ask for administrator rights at startup (raw MFT scan, ~10× faster)", 13.0);
+                widgets::check_row(ui, &pal, &mut s.wsl_auto, "Look inside running WSL distros automatically", 13.0);
+                widgets::check_row(ui, &pal, &mut s.wsl_start_stopped, "Also start stopped distros to scan them", 13.0);
+                section(ui, &pal, "Cleaning");
+                widgets::check_row(ui, &pal, &mut s.permanent_default, "Deletes from the tree, treemap and search skip the Recycle Bin", 13.0);
+                ui.label(
+                    egui::RichText::new("Cleaning caches and temp files from Insights deletes permanently by default, since recycling them frees nothing.")
+                        .font(font(11.5))
+                        .color(pal.text3),
+                );
+                ui.horizontal(|ui| {
+                    ui.label(egui::RichText::new("Hide insights smaller than").font(font(13.0)));
+                    let r = ui
+                        .add(egui::DragValue::new(&mut s.min_insight_mb).range(1..=10_000).suffix(" MB"))
+                        .on_hover_text("Items smaller than this are hidden unless the small ones on their side of a card (Windows, each WSL distro) add up to it. Good to know cards always show in full.");
+                    if r.changed() {
                         rescan_insights = true;
                     }
-                    ui.add_space(8.0);
-                }
-            });
-            if !s.excluded.is_empty() {
-                ui.add_space(4.0);
-                ui.label(egui::RichText::new("Excluded from insights").font(font_semi(12.5)).color(pal.text2));
-                let mut remove = None;
-                for (i, e) in s.excluded.iter().enumerate() {
-                    ui.horizontal(|ui| {
-                        ui.label(egui::RichText::new(e).font(font_mono(12.0)).color(pal.text2));
-                        if ui.small_button("Remove").clicked() {
-                            remove = Some(i);
+                });
+                ui.horizontal(|ui| {
+                    ui.label(egui::RichText::new("WSL items in insights").font(font(13.0)));
+                    ui.add_space(12.0);
+                    for (m, l) in [(WslCards::Separate, "Separate cards per distro"), (WslCards::Merged, "Together with Windows items")] {
+                        if widgets::radio(ui, &pal, s.wsl_cards == m, l, 13.0).clicked() && s.wsl_cards != m {
+                            s.wsl_cards = m;
+                            rescan_insights = true;
+                        }
+                        ui.add_space(8.0);
+                    }
+                });
+                if !s.excluded.is_empty() {
+                    ui.add_space(4.0);
+                    ui.label(egui::RichText::new(format!("Excluded from insights · {}", s.excluded.len())).font(font_semi(12.5)).color(pal.text2));
+                    let mut remove = None;
+                    // bulk exclusions make long lists: only the rows in view are laid out
+                    let row_h = 22.0;
+                    egui::ScrollArea::vertical().id_salt("excluded").max_height(180.0).auto_shrink([false, true]).show_rows(ui, row_h, s.excluded.len(), |ui, range| {
+                        for i in range {
+                            let e = &s.excluded[i];
+                            let (r, _) = ui.allocate_exact_size(vec2(ui.available_width(), row_h), Sense::hover());
+                            // Remove stays in reach; a long path gives up its middle
+                            let mut row = ui.new_child(egui::UiBuilder::new().max_rect(r).layout(egui::Layout::right_to_left(egui::Align::Center)));
+                            if row.small_button("Remove").clicked() {
+                                remove = Some(i);
+                            }
+                            let f = font_mono(12.0);
+                            let shown = widgets::middle_ellipsis(&row, e, &f, row.available_width() - 8.0);
+                            let cut = shown != *e;
+                            row.with_layout(egui::Layout::left_to_right(egui::Align::Center), |ui| {
+                                let l = ui.label(egui::RichText::new(shown).font(f).color(pal.text2));
+                                if cut {
+                                    l.on_hover_text(e);
+                                }
+                            });
                         }
                     });
+                    if let Some(i) = remove {
+                        s.excluded.remove(i);
+                        rescan_insights = true;
+                    }
                 }
-                if let Some(i) = remove {
-                    s.excluded.remove(i);
-                    rescan_insights = true;
+                section(ui, &pal, "Diagnostics");
+                ui.horizontal(|ui| {
+                    if widgets::button(ui, &pal, Some(Icon::Download), "Export diagnostics", 0, true).on_hover_text(cleanlog::DIAG_TIP).clicked() {
+                        export_diag = true;
+                    }
+                    if widgets::button(ui, &pal, Some(Icon::History), "Cleanup history…", 0, true).clicked() {
+                        open_history = true;
+                    }
+                    if widgets::button(ui, &pal, Some(Icon::Folder), "Open data folder", 0, true).on_hover_text(data_dir.display().to_string()).clicked() {
+                        open_data = true;
+                    }
+                });
+                ui.add_space(4.0);
+                // no runs because the file could not be read is not "none yet"
+                if let Some(l) = last.as_deref().or(history_error.is_none().then_some("No cleanups recorded yet.")) {
+                    ui.label(egui::RichText::new(l).font(font(12.0)).color(pal.text3));
                 }
-            }
-            if widgets::button(ui, &pal, Some(Icon::History), "Cleanup history…", 0, true).clicked() {
-                // in place of Settings, which come back when it closes (a modal over a modal goes under)
-                close = true;
-                self.cleanlog.show(false);
-                self.cleanlog.from_settings = true;
-            }
-            section(ui, &pal, "About");
-            ui.label(egui::RichText::new(format!("Strata {} · fonts: {} / {}", env!("CARGO_PKG_VERSION"), self.fonts.ui, self.fonts.mono)).font(font(12.0)).color(pal.text3));
-            ui.label(egui::RichText::new(format!("Data: {}", crate::platform::data_dir().display())).font(font(12.0)).color(pal.text3));
-            ui.label(
-                egui::RichText::new(format!(
-                    "WSL helper: {} embedded · {}",
-                    fmt::size(crate::platform::HELPER.len() as u64),
-                    if self.elevated { "running as administrator" } else { "standard user" }
-                ))
-                .font(font(12.0))
-                .color(pal.text3),
-            );
+                if let Some(e) = &history_error {
+                    ui.add(egui::Label::new(egui::RichText::new(e).font(font(11.5)).color(pal.review)).wrap());
+                }
+                ui.add_space(6.0);
+                let why = if busy { "A report is being written" } else { "Scan it first" };
+                ui.horizontal(|ui| {
+                    let tip = "Saves a JSON inventory of every scanned drive, with Windows, WSL and Docker details and the cache folders moved by environment variables. \
+                               Sizes, names and paths only.";
+                    if widgets::button(ui, &pal, Some(Icon::Layers), "Export system report", 0, !busy).on_hover_text(if busy { why } else { tip }).clicked() {
+                        report = Some(crate::report::ReportScope::System);
+                    }
+                    let ok = tab_ready && !busy;
+                    let tip = if ok { crate::report::tip(!folder_tab) } else { why.to_string() };
+                    if widgets::button(ui, &pal, Some(if folder_tab { Icon::Folder } else { Icon::Drive }), &tab_report, 0, ok).on_hover_text(tip).clicked() {
+                        report = Some(crate::report::ReportScope::Drive(cur));
+                    }
+                });
+                ui.add(
+                    egui::Label::new(
+                        egui::RichText::new(
+                            "Reports list file types by extension, which of Strata's rules matched, and the large folders and frequent folder names \
+                             Strata cannot identify yet. Sizes, names and paths only, never file contents. A folder's report is in its right-click menu.",
+                        )
+                        .font(font(11.5))
+                        .color(pal.text3),
+                    )
+                    .wrap(),
+                );
+                widgets::check_row(ui, &pal, &mut s.anonymize_reports, "Replace user names in report paths", 13.0);
+                section(ui, &pal, "About");
+                ui.label(egui::RichText::new(format!("Strata {} · fonts: {} / {}", env!("CARGO_PKG_VERSION"), self.fonts.ui, self.fonts.mono)).font(font(12.0)).color(pal.text3));
+                ui.label(egui::RichText::new(format!("Data: {}", data_dir.display())).font(font(12.0)).color(pal.text3));
+                ui.label(
+                    egui::RichText::new(format!(
+                        "WSL helper: {} embedded · {}",
+                        fmt::size(crate::platform::HELPER.len() as u64),
+                        if self.elevated { "running as administrator" } else { "standard user" }
+                    ))
+                    .font(font(12.0))
+                    .color(pal.text3),
+                );
+            });
         });
         if resp.should_close() {
             close = true;
@@ -977,6 +1172,25 @@ impl StrataApp {
                     self.run_analysis(i);
                 }
             }
+        }
+        if export_diag {
+            self.export_diagnostics();
+        }
+        if let Some(r) = report {
+            self.start_report(r);
+        }
+        if open_data {
+            // there before anything was saved too; real in demo mode as well
+            match std::fs::create_dir_all(&data_dir) {
+                Ok(()) => crate::platform::open_path(&data_dir.to_string_lossy()),
+                Err(e) => self.toast(format!("Could not open the data folder: {e}"), false),
+            }
+        }
+        if open_history {
+            // in place of Settings, which come back when it closes (a modal over a modal goes under)
+            close = true;
+            self.cleanlog.show(false);
+            self.cleanlog.from_settings = true;
         }
         if close {
             self.show_settings = false;
@@ -1025,8 +1239,14 @@ fn progress_view(ui: &mut egui::Ui, pal: &crate::theme::Pal, p: &crate::cleanup:
     let (r, _) = ui.allocate_exact_size(vec2(ui.available_width(), 16.0), Sense::hover());
     if !current.is_empty() {
         icons::paint(ui.painter(), Rect::from_min_size(r.min, vec2(14.0, 14.0)), Icon::Trash, pal.text3);
-        let short = widgets::middle_ellipsis(ui, &current, &font(11.5), r.width() - 22.0);
-        ui.painter().text(pos2(r.min.x + 22.0, r.center().y), Align2::LEFT_CENTER, short, font(11.5), pal.text3);
+        // a permanent item begins as those under way near their end: small ones go several at a time
+        let more = match p.under_way.load(Relaxed) {
+            0 | 1 => String::new(),
+            n => format!(" and {} more", fmt::count(n - 1)),
+        };
+        let more_w = if more.is_empty() { 0.0 } else { ui.fonts_mut(|f| f.layout_no_wrap(more.clone(), font(11.5), Color32::PLACEHOLDER).size().x) };
+        let short = widgets::middle_ellipsis(ui, &current, &font(11.5), r.width() - 22.0 - more_w);
+        ui.painter().text(pos2(r.min.x + 22.0, r.center().y), Align2::LEFT_CENTER, short + &more, font(11.5), pal.text3);
     }
     ui.add_space(4.0);
     // a rough rate and time left once there is something to go by
@@ -1048,8 +1268,9 @@ fn progress_view(ui: &mut egui::Ui, pal: &crate::theme::Pal, p: &crate::cleanup:
             ui.label(egui::RichText::new("Stopping…").font(font(13.0)).color(pal.text2));
         } else if widgets::button(ui, pal, None, "Cancel", 0, true)
             .on_hover_text(
-                "Starts nothing new: no more deletions, commands or compaction. What is being deleted right now still finishes: one subfolder of each folder \
-             being emptied, the batch moving to the Recycle Bin (a big folder goes alone), and inside WSL the current item and at most one more.",
+                "Starts nothing new: no more deletions, commands or compaction. Items not begun stay whole; those being deleted (one big item, or \
+             several small ones) stop part-way and keep the rest. Still finishing: the files on their way out, the batch moving to the Recycle Bin \
+             (a big folder goes alone), and inside WSL the current item and at most one more.",
             )
             .clicked()
         {
@@ -1093,6 +1314,53 @@ fn tick_row(ui: &mut egui::Ui, pal: &crate::theme::Pal, label: &str, (on, total,
     let sr = ui.painter().text(pos2(r.max.x - 6.0, r.center().y), Align2::RIGHT_CENTER, stat, font(11.5), pal.text3);
     widgets::text_trunc(ui, pos2(r.min.x + 30.0, r.center().y), Align2::LEFT_CENTER, label, f, color, sr.min.x - r.min.x - 42.0);
     resp.on_hover_cursor(egui::CursorIcon::PointingHand).clicked()
+}
+
+/// The line over the copies of one duplicate in the clean dialog: its name,
+/// count and size, and a warning while no copy would be left.
+fn set_header(ui: &mut egui::Ui, pal: &crate::theme::Pal, d: &DupRef, none_left: bool) {
+    ui.add_space(2.0);
+    let (r, _) = ui.allocate_exact_size(vec2(ui.available_width(), 22.0), Sense::hover());
+    let y = r.center().y;
+    let mut right = r.max.x - 6.0;
+    if none_left {
+        right = ui.painter().text(pos2(right, y), Align2::RIGHT_CENTER, "no copy left", font_semi(11.0), pal.danger).min.x - 12.0;
+    }
+    let rest = format!("  ·  {}  ·  {} each", d.head, fmt::size(d.each));
+    let rest_w = ui.fonts_mut(|f| f.layout_no_wrap(rest.clone(), font(11.5), Color32::PLACEHOLDER)).size().x;
+    let x = r.min.x + 8.0;
+    let name = widgets::text_trunc(ui, pos2(x, y), Align2::LEFT_CENTER, &d.name, font_semi(12.0), pal.text2, (right - x - rest_w).max(80.0));
+    widgets::text_trunc(ui, pos2(name.max.x, y), Align2::LEFT_CENTER, &rest, font(11.5), pal.text3, (right - name.max.x).max(0.0));
+}
+
+/// The copies of a duplicate a plan does not list to tick, under the ones it
+/// does: where each is and why it has no tick. `left` says whether the plan
+/// leaves it (a ticked folder around it takes it along).
+fn stay_rows(ui: &mut egui::Ui, pal: &crate::theme::Pal, stays: &[DupStay], left: impl Fn(&[u32]) -> bool) {
+    for s in stays {
+        let (r, resp) = ui.allocate_exact_size(vec2(ui.available_width(), 36.0), Sense::hover());
+        let (tag, col) = match (left(&s.up), s.listed) {
+            (true, _) => ("stays", pal.safe),
+            (false, true) => ("ticked above", pal.danger),
+            (false, false) => ("in a ticked folder", pal.danger),
+        };
+        icons::paint(ui.painter(), Rect::from_min_size(pos2(r.min.x + 5.0, r.center().y - 8.0), vec2(16.0, 16.0)), Icon::Shield, col);
+        if s.linux {
+            icons::paint(ui.painter(), Rect::from_min_size(pos2(r.min.x + 30.0, r.min.y + 9.0), vec2(16.0, 16.0)), Icon::Penguin, pal.text3);
+        }
+        let tx = r.min.x + 54.0;
+        let tw = r.width() - 150.0;
+        let label = widgets::middle_ellipsis(ui, &s.label, &font(12.5), tw);
+        ui.painter().text(pos2(tx, r.min.y + 3.0), Align2::LEFT_TOP, label, font(12.5), pal.text3);
+        let sub = widgets::middle_ellipsis(ui, &format!("{} · {}", s.why, s.detail), &font(11.0), tw);
+        ui.painter().text(pos2(tx, r.min.y + 20.0), Align2::LEFT_TOP, sub, font(11.0), pal.text3);
+        ui.painter().text(pos2(r.max.x - 6.0, r.min.y + 4.0), Align2::RIGHT_TOP, fmt::size(s.bytes), font_semi(12.5), pal.text3);
+        ui.painter().text(pos2(r.max.x - 6.0, r.min.y + 21.0), Align2::RIGHT_TOP, tag, font(10.5), col);
+        match &s.reason {
+            Some(why) => resp.on_hover_text(format!("{}\n{why}", s.path)),
+            None => resp.on_hover_text(&s.path),
+        };
+    }
 }
 
 fn modal_note(ui: &mut egui::Ui, pal: &crate::theme::Pal, icon: Icon, text: &str) {

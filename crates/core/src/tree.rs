@@ -6,8 +6,10 @@
 
 use crate::kind::{self, Kind};
 use rayon::prelude::*;
-use rustc_hash::FxHashMap;
+use rustc_hash::{FxHashMap, FxHashSet};
 use serde::{Deserialize, Serialize};
+use std::cmp::Reverse;
+use std::collections::BinaryHeap;
 
 pub const NONE: u32 = u32::MAX;
 
@@ -141,6 +143,52 @@ pub struct Graft {
     pub files: u64,
 }
 
+/// What a rescan changed at one place (see `Tree::splice`).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct Spliced {
+    /// Allocated bytes of the place before and after (0 once it is gone).
+    pub before: u64,
+    pub after: u64,
+    pub gone: bool,
+    /// Folders below it the rescan could not read: they keep what the tree had.
+    pub unread: u32,
+    /// Bytes the place let go of that stay on disk through hard links elsewhere.
+    pub linked: u64,
+}
+
+/// Attributes a node carries itself; a walked folder's root reports none.
+const ATTRS: u32 = flags::HIDDEN
+    | flags::SYSTEM
+    | flags::READONLY
+    | flags::COMPRESSED
+    | flags::ENCRYPTED
+    | flags::SPARSE
+    | flags::REPARSE
+    | flags::SYMLINK
+    | flags::CLOUD
+    | flags::OFFLINE
+    | flags::PINNED
+    | flags::WOF;
+
+/// How a file is stored: compaction, compression and dehydration change one of these.
+const STORAGE: u32 = flags::WOF | flags::COMPRESSED | flags::SPARSE | flags::CLOUD | flags::OFFLINE | flags::PINNED;
+
+/// What a node adds to its folder's totals (size, alloc, files), as `aggregate` adds it.
+fn counted(nd: &Node) -> (u64, u64, u32) {
+    if nd.flags & (flags::DELETED | flags::IN_USE) != flags::IN_USE || nd.flags & (flags::FREE | flags::LINK_DUP) == flags::FREE {
+        (0, 0, 0)
+    } else if nd.flags & flags::LINK_DUP != 0 {
+        (0, 0, nd.files)
+    } else {
+        (nd.size, nd.alloc, nd.files)
+    }
+}
+
+/// `v` moved by a signed difference, kept within its range.
+fn shift<T: TryFrom<i128> + Into<i128> + Copy>(v: T, d: i128) -> T {
+    T::try_from((v.into() + d).max(0)).unwrap_or(v)
+}
+
 #[derive(Default, Clone)]
 pub struct Tree {
     pub nodes: Vec<Node>,
@@ -201,6 +249,34 @@ pub fn unix_to_minutes(secs: i64) -> u32 {
     }
 }
 
+/// Age bucket for files without a modification time.
+pub const AGE_UNKNOWN: u8 = 6;
+
+/// Age bucket of a modification time (minutes): 0 past week, 1 past month,
+/// 2 past 3 months, 3 past year, 4 one to two years, 5 older.
+pub fn age_bucket(mtime: u32, now: u32) -> u8 {
+    if mtime == 0 {
+        return AGE_UNKNOWN;
+    }
+    match now.saturating_sub(mtime) / 1440 {
+        0..=7 => 0,
+        8..=30 => 1,
+        31..=90 => 2,
+        91..=365 => 3,
+        366..=730 => 4,
+        _ => 5,
+    }
+}
+
+/// One disjoint piece of a subtree (see `Tree::breakdown`).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Piece {
+    pub node: u32,
+    pub bytes: u64,
+    /// A folder's own allocation (index blocks), not its contents.
+    pub own: bool,
+}
+
 impl TreeBuilder {
     pub fn new(windows: bool) -> Self {
         TreeBuilder { windows, ..Default::default() }
@@ -232,6 +308,56 @@ impl TreeBuilder {
             ext: 0,
         });
         id
+    }
+
+    /// The node at `rel` below `from` (names from the top down), found before
+    /// `finalize` builds the children lists, in one pass over the nodes. Names
+    /// compare without case in a Windows tree.
+    pub fn find_path(&self, from: u32, rel: &[&str]) -> Option<u32> {
+        let name = |id: u32| {
+            let n = &self.nodes[id as usize];
+            &self.names[n.name_off as usize..n.name_off as usize + n.name_len as usize]
+        };
+        let eq = |a: &[u8], b: &str| if self.windows { a.eq_ignore_ascii_case(b.as_bytes()) } else { a == b.as_bytes() };
+        let (leaf, up) = rel.split_last()?;
+        (0..self.nodes.len() as u32).find(|&id| {
+            if id == from || !eq(name(id), leaf) {
+                return false;
+            }
+            let mut cur = self.nodes[id as usize].parent;
+            for seg in up.iter().rev() {
+                if cur as usize >= self.nodes.len() || cur == from || !eq(name(cur), seg) {
+                    return false;
+                }
+                cur = self.nodes[cur as usize].parent;
+            }
+            cur == from
+        })
+    }
+
+    /// Adds the nodes of `sub` below `parent`, its root named `name` (a rescan
+    /// puts several scans under one root). Returns the new id of `sub`'s root.
+    pub fn adopt(&mut self, parent: u32, sub: TreeBuilder, name: &str) -> u32 {
+        let TreeBuilder { nodes, names, link_keys, root, .. } = sub;
+        if root as usize >= nodes.len() {
+            return NONE;
+        }
+        let base = self.nodes.len() as u32;
+        let nbase = self.names.len() as u32;
+        self.names.extend_from_slice(&names);
+        self.nodes.extend(nodes.into_iter().map(|mut nd| {
+            nd.parent = if nd.parent == NONE { NONE } else { nd.parent + base };
+            nd.name_off += nbase;
+            nd
+        }));
+        let r = base + root;
+        let (off, len) = self.push_name(name);
+        let rn = &mut self.nodes[r as usize];
+        rn.parent = parent;
+        rn.name_off = off;
+        rn.name_len = len;
+        self.link_keys.extend(link_keys.into_iter().map(|(n, k)| (n + base, k)));
+        r
     }
 
     /// Builds CSR children, resolves hard links, aggregates sizes and sorts.
@@ -1137,7 +1263,12 @@ impl Tree {
             return 0;
         }
         let nd = self.nodes[id as usize];
-        let (ds, da, df) = if nd.flags & flags::NO_TOTALS != 0 { (0, 0, 0) } else { (nd.size, nd.alloc, nd.files) };
+        // a second name of a hard link counts as a file; its bytes are the other name's
+        let (ds, da, df) = match nd.flags & flags::NO_TOTALS {
+            0 => (nd.size, nd.alloc, nd.files),
+            flags::LINK_DUP => (0, 0, nd.files),
+            _ => (0, 0, 0),
+        };
         // Mark deleted, collect hard-link primaries that need reassignment.
         let mut reassign = Vec::new();
         let mut stack = vec![id];
@@ -1359,42 +1490,810 @@ impl Tree {
         }
     }
 
-    /// The file type holding the most bytes below each folder (files carry
-    /// their own), as `Kind as u8`. Children always have higher ids than their
-    /// parent (depth-first numbering, grafts and pseudo nodes appended), so one
-    /// reverse pass sees every folder's children first.
+    /// The file type holding the most bytes below each node (see
+    /// `dominant_by`), as `Kind as u8`. Unused space inside a virtual disk
+    /// counts as a disk image; other pseudo nodes as other files.
     pub fn dominant_kinds(&self) -> Vec<u8> {
+        let leaf = |id: u32, nd: &Node| {
+            if nd.flags & flags::SLACK != 0 {
+                Kind::DiskImage as u8
+            } else if nd.flags & (flags::DIR | flags::VIRTUAL) == 0 {
+                self.kind(id) as u8
+            } else {
+                Kind::Other as u8
+            }
+        };
+        let own = |nd: &Node| if nd.flags & flags::CONTAINER != 0 { Kind::DiskImage as u8 } else { Kind::Other as u8 };
+        self.dominant_by(Kind::Other as u8, leaf, |nd| nd.flags & flags::NO_TOTALS == 0, own)
+    }
+
+    /// Per node, the file types (bit `Kind as u8`) of the files at or below
+    /// it, classed as in `dominant_kinds`; a virtual disk file is a disk
+    /// image whatever it holds, and other pseudo nodes are no type. One
+    /// reverse pass, as children have higher ids than their parent.
+    pub fn kinds_below(&self) -> Vec<u16> {
         let n = self.nodes.len();
-        let mut dom = vec![Kind::Other as u8; n];
+        let mut m = vec![0u16; n];
         for id in (0..n).rev() {
             let nd = &self.nodes[id];
             if nd.flags & flags::DELETED != 0 {
                 continue;
             }
+            if nd.flags & flags::SLACK != 0 || nd.flags & flags::CONTAINER != 0 {
+                m[id] |= 1 << Kind::DiskImage as u8;
+            } else if nd.child_count == 0 && nd.flags & (flags::DIR | flags::VIRTUAL) == 0 {
+                m[id] |= 1 << (self.kind(id as u32) as u8 & 15);
+            }
+            if nd.flags & flags::NO_TOTALS == 0 {
+                if let Some(p) = self.parent(id as u32).filter(|&p| (p as usize) < id) {
+                    m[p as usize] |= m[id];
+                }
+            }
+        }
+        m
+    }
+
+    /// The age bucket (`age_bucket`) holding the most bytes below each node
+    /// (see `dominant_by`); files carry their own, unused space inside a
+    /// virtual disk the disk file's. Other pseudo nodes have no age and do
+    /// not count.
+    pub fn dominant_ages(&self, now: u32) -> Vec<u8> {
+        let leaf = |id: u32, nd: &Node| {
+            if nd.flags & flags::SLACK != 0 {
+                self.parent(id).map(|p| age_bucket(self.nodes[p as usize].mtime, now)).unwrap_or(AGE_UNKNOWN)
+            } else if nd.flags & flags::VIRTUAL != 0 {
+                AGE_UNKNOWN
+            } else {
+                age_bucket(nd.mtime, now)
+            }
+        };
+        let counts = |nd: &Node| nd.flags & flags::NO_TOTALS == 0 && !(nd.flags & flags::VIRTUAL != 0 && nd.flags & flags::SLACK == 0 && nd.child_count == 0);
+        self.dominant_by(AGE_UNKNOWN, leaf, counts, |nd| age_bucket(nd.mtime, now))
+    }
+
+    /// Per node, the class (< 16) holding the most bytes below it, summed
+    /// over the whole subtree rather than voted level by level, so a folder's
+    /// colour says what most of its bytes are. `leaf` classes a node without
+    /// children, `counts` says whether a node's bytes go to its parent, and
+    /// `own` classes a folder with nothing counted below it and the part of
+    /// a virtual disk file its interior does not fill. Children have higher
+    /// ids than their parent (depth-first numbering, grafts and pseudo nodes
+    /// appended), so one reverse pass completes a folder's sums before it
+    /// gets there; only the folders on the way down hold sums at a time.
+    fn dominant_by(&self, init: u8, leaf: impl Fn(u32, &Node) -> u8, counts: impl Fn(&Node) -> bool, own: impl Fn(&Node) -> u8) -> Vec<u8> {
+        /// Makes `acc` the sums of folder `p`, putting back the ones it held.
+        fn hold(sums: &mut FxHashMap<u32, [u64; 16]>, cur: &mut u32, acc: &mut [u64; 16], p: u32) {
+            if *cur != p {
+                if *cur != NONE {
+                    sums.insert(*cur, *acc);
+                }
+                *cur = p;
+                *acc = sums.remove(&p).unwrap_or_default();
+            }
+        }
+        let n = self.nodes.len();
+        let mut dom = vec![init; n];
+        let mut sums: FxHashMap<u32, [u64; 16]> = FxHashMap::default();
+        // the sums being added to stay out of the map: siblings mostly come in a row
+        let (mut cur, mut acc) = (NONE, [0u64; 16]);
+        for id in (0..n).rev() {
+            let nd = &self.nodes[id];
+            if nd.flags & flags::DELETED != 0 {
+                continue;
+            }
+            let up = if counts(nd) { self.parent(id as u32).filter(|&p| (p as usize) < id) } else { None };
             if nd.child_count == 0 {
-                if nd.flags & flags::DIR == 0 && nd.flags & flags::VIRTUAL == 0 {
-                    dom[id] = self.kind(id as u32) as u8;
+                let k = leaf(id as u32, nd);
+                dom[id] = k;
+                if let Some(p) = up {
+                    hold(&mut sums, &mut cur, &mut acc, p);
+                    acc[k as usize & 15] += nd.alloc;
                 }
                 continue;
             }
-            let mut h = [0u64; 16];
-            for &c in self.children(id as u32) {
-                let cn = &self.nodes[c as usize];
-                if cn.flags & (flags::DELETED | flags::LINK_DUP | flags::FREE) != 0 || (c as usize) <= id {
-                    continue;
-                }
-                let k = if cn.flags & flags::SLACK != 0 { Kind::DiskImage as u8 } else { dom[c as usize] };
-                h[(k as usize) & 15] += cn.alloc;
+            let mut h = if cur == id as u32 {
+                cur = NONE;
+                std::mem::take(&mut acc)
+            } else {
+                sums.remove(&(id as u32)).unwrap_or_default()
+            };
+            let mine = own(nd);
+            if nd.flags & flags::CONTAINER != 0 {
+                // the disk file keeps space its interior gave back until it is compacted
+                let inside: u64 = h.iter().sum();
+                h[mine as usize & 15] += nd.alloc.saturating_sub(inside);
             }
-            let mut best = (Kind::Other as usize, 0u64);
+            let mut best = (mine, 0u64);
             for (k, &b) in h.iter().enumerate() {
                 if b > best.1 {
-                    best = (k, b);
+                    best = (k as u8, b);
                 }
             }
-            dom[id] = best.0 as u8;
+            dom[id] = best.0;
+            if let Some(p) = up {
+                hold(&mut sums, &mut cur, &mut acc, p);
+                for (a, b) in acc.iter_mut().zip(h) {
+                    *a += b;
+                }
+            }
         }
         dom
+    }
+
+    /// Splits the space below `start` into disjoint pieces: files, folders
+    /// left closed, and the folders' own allocation. The largest folder opens
+    /// first, until `max_open` folders are open or opening one would make more
+    /// than `max_pieces` pieces. Pieces sum to the starts' allocation (a
+    /// virtual disk whose interior outgrows the file can exceed it).
+    pub fn breakdown(&self, start: &[u32], max_open: usize, max_pieces: usize) -> Vec<Piece> {
+        let mut pieces = Vec::new();
+        let mut heap = BinaryHeap::new();
+        let put = |c: u32, pieces: &mut Vec<Piece>, heap: &mut BinaryHeap<(u64, Reverse<u32>)>| {
+            let nd = &self.nodes[c as usize];
+            if nd.flags & flags::NO_TOTALS != 0 {
+                return;
+            }
+            if nd.child_count > 0 {
+                heap.push((nd.alloc, Reverse(c)));
+            } else {
+                pieces.push(Piece { node: c, bytes: nd.alloc, own: false });
+            }
+        };
+        for &s in start {
+            put(s, &mut pieces, &mut heap);
+        }
+        let mut opened = 0usize;
+        while let Some((alloc, Reverse(d))) = heap.pop() {
+            let kids = self.children(d);
+            // every folder still queued becomes at least one piece
+            if opened >= max_open || pieces.len() + heap.len() + kids.len() + 1 > max_pieces {
+                pieces.push(Piece { node: d, bytes: alloc, own: false });
+                continue;
+            }
+            opened += 1;
+            let mut sum = 0u64;
+            for &c in kids {
+                let cn = &self.nodes[c as usize];
+                if cn.flags & flags::NO_TOTALS == 0 {
+                    sum += cn.alloc;
+                }
+                put(c, &mut pieces, &mut heap);
+            }
+            if alloc > sum {
+                pieces.push(Piece { node: d, bytes: alloc - sum, own: true });
+            }
+        }
+        pieces
+    }
+
+    /// A node's own size and allocation: a folder's without what is below it.
+    fn own_values(&self, id: u32) -> (u64, u64) {
+        let nd = &self.nodes[id as usize];
+        let (mut s, mut a) = (nd.size, nd.alloc);
+        for &k in self.children(id) {
+            let (cs, ca, _) = counted(&self.nodes[k as usize]);
+            s = s.saturating_sub(cs);
+            a = a.saturating_sub(ca);
+        }
+        (s, a)
+    }
+
+    /// The members of `f`'s hard-link ring, `f` first. Walks at most 1<<16
+    /// steps and stops at a repeat: deletions leave rings open until `renumber`.
+    fn ring(&self, f: u32) -> Vec<u32> {
+        let mut v = vec![f];
+        let mut seen: FxHashSet<u32> = FxHashSet::default();
+        let mut cur = f;
+        while let Some(&n) = self.links.get(&cur) {
+            if n == f || v.len() >= 1 << 16 {
+                break;
+            }
+            // short rings are the rule; index only long ones
+            if v.len() < 32 {
+                if v.contains(&n) {
+                    break;
+                }
+            } else {
+                if seen.is_empty() {
+                    seen.extend(v.iter().copied());
+                }
+                if !seen.insert(n) {
+                    break;
+                }
+            }
+            v.push(n);
+            cur = n;
+        }
+        v
+    }
+
+    /// The link of `f`'s file that holds its bytes.
+    fn link_holder(&self, f: u32) -> u32 {
+        let mut cur = f;
+        for _ in 0..1 << 16 {
+            if self.nodes[cur as usize].flags & flags::LINK_DUP == 0 {
+                return cur;
+            }
+            match self.links.get(&cur) {
+                Some(&n) if n != f => cur = n,
+                _ => break,
+            }
+        }
+        f
+    }
+
+    /// The link that should hold the bytes: the highest `link_priority`, ties to the first.
+    fn best_link(&self, cands: &[u32]) -> Option<u32> {
+        let mut best: Option<(u32, i32)> = None;
+        for &c in cands {
+            let p = self.link_priority(c, true);
+            if best.is_none_or(|(_, b)| p > b) {
+                best = Some((c, p));
+            }
+        }
+        best.map(|b| b.0)
+    }
+
+    /// Links `members` into one ring with `primary` holding the bytes. A lone
+    /// member is no hard link any more (unless nothing held its bytes before).
+    fn set_ring(&mut self, members: &[u32], primary: Option<u32>) {
+        if members.len() < 2 {
+            for &m in members {
+                self.links.remove(&m);
+                if primary == Some(m) {
+                    self.nodes[m as usize].flags &= !(flags::HARDLINK | flags::LINK_DUP);
+                }
+            }
+            return;
+        }
+        for (i, &m) in members.iter().enumerate() {
+            self.links.insert(m, members[(i + 1) % members.len()]);
+            let nd = &mut self.nodes[m as usize];
+            nd.flags |= flags::HARDLINK;
+            match primary {
+                Some(p) if p == m => nd.flags &= !flags::LINK_DUP,
+                Some(_) => nd.flags |= flags::LINK_DUP,
+                None => {}
+            }
+        }
+    }
+
+    /// The virtual disk file `id` lies in, if any.
+    fn disk_of(&self, id: u32) -> Option<u32> {
+        self.ancestors(id).find(|&a| self.nodes[a as usize].flags & flags::CONTAINER != 0)
+    }
+
+    /// Sets the unused space of virtual disk `c` to what its interior leaves of
+    /// the file; adds that node when there is none and the gap is worth showing.
+    fn fit_slack(&mut self, c: u32) {
+        let mut slack = None;
+        let mut used = 0u64;
+        for &k in self.children(c) {
+            let kn = &self.nodes[k as usize];
+            if kn.flags & flags::DELETED != 0 {
+                continue;
+            }
+            if kn.flags & flags::SLACK != 0 {
+                slack.get_or_insert(k);
+            } else {
+                used += kn.alloc;
+            }
+        }
+        let gap = self.nodes[c as usize].alloc.saturating_sub(used);
+        match slack {
+            Some(s) => {
+                self.nodes[s as usize].alloc = gap;
+                self.sort_children_of(c);
+            }
+            None if gap > 64 << 20 => {
+                self.add_pseudo_child(c, "Unused space inside the virtual disk", flags::SLACK, gap);
+            }
+            None => {}
+        }
+    }
+
+    /// Adds a hard link's bytes to the folders above it (it now holds them).
+    fn promote(&mut self, m: u32, dirty: &mut Vec<u32>) -> u64 {
+        let (sz, al) = (self.nodes[m as usize].size, self.nodes[m as usize].alloc);
+        self.nodes[m as usize].flags &= !flags::LINK_DUP;
+        let mut a = self.parent(m);
+        while let Some(c) = a {
+            dirty.push(c);
+            let cn = &mut self.nodes[c as usize];
+            if cn.flags & flags::CONTAINER != 0 {
+                break;
+            }
+            cn.size += sz;
+            cn.alloc += al;
+            a = self.parent(c);
+        }
+        al
+    }
+
+    /// Copies node `id` and everything below it into `b` under `parent`, its
+    /// root named `name`, as a fresh scan of that place would deliver it: own
+    /// sizes (folders without their contents), hard-link keys (the link that
+    /// holds the bytes, + 1), no LINK_DUP / CONTAINER / LINKS_BELOW / LINUX;
+    /// virtual and deleted nodes are left out and a WSL disk is copied as its
+    /// file alone. A copied folder root gets FS_ROOT like a walked one. `edit`
+    /// may change a node's own values or return false to leave it (and what is
+    /// below) out. Returns the copy's root, NONE when it was left out.
+    pub fn copy_into(&self, id: u32, b: &mut TreeBuilder, parent: u32, name: &str, edit: &mut dyn FnMut(&Tree, u32, &mut Node) -> bool) -> u32 {
+        const DROP: u32 = flags::HARDLINK | flags::LINK_DUP | flags::CONTAINER | flags::LINKS_BELOW | flags::LINUX | flags::FS_ROOT | flags::IN_USE;
+        let mut out = NONE;
+        let mut stack = vec![(id, parent)];
+        while let Some((o, p)) = stack.pop() {
+            let nd = self.nodes[o as usize];
+            if nd.flags & (flags::DELETED | flags::VIRTUAL) != 0 {
+                continue;
+            }
+            let disk = nd.flags & flags::CONTAINER != 0;
+            let (size, alloc) = if disk { (nd.size, nd.alloc) } else { self.own_values(o) };
+            let mut c = Node { size, alloc, mtime: nd.mtime, flags: nd.flags & !DROP, ..Default::default() };
+            if o == id && nd.is_dir() {
+                c.flags |= flags::FS_ROOT;
+            }
+            if !edit(self, o, &mut c) {
+                continue;
+            }
+            let n = b.push(p, if o == id { name } else { self.name(o) }, c.flags, c.size, c.alloc, c.mtime);
+            if o == id {
+                out = n;
+            }
+            if nd.flags & flags::HARDLINK != 0 {
+                b.link_keys.push((n, self.link_holder(o) as u64 + 1));
+            }
+            if !disk {
+                stack.extend(self.children(o).iter().rev().map(|&k| (k, n)));
+            }
+        }
+        out
+    }
+
+    /// Whether a rescan can put `id` back by its path: not the root, not "/"
+    /// of a grafted disk (look inside the distro again instead), nothing
+    /// virtual or below a virtual folder, no mount point, no NTFS metafile
+    /// (`$…` files at a drive root, `$Extend` and what is in it: listings do
+    /// not show them), and no name on the way that lost bytes to UTF-8
+    /// (U+FFFD) or holds a `\` (a Linux name a path cannot carry).
+    pub fn rescannable(&self, id: u32) -> bool {
+        if id == self.root || id as usize >= self.nodes.len() || self.nodes[id as usize].flags & (flags::FS_ROOT | flags::MOUNT) != 0 {
+            return false;
+        }
+        let drive = !self.info.linux && self.info.root_path.ends_with(":\\");
+        let mut cur = id;
+        loop {
+            let nd = &self.nodes[cur as usize];
+            let nm = self.name_bytes(cur);
+            if nd.flags & (flags::VIRTUAL | flags::DELETED) != 0 || nm.contains(&b'\\') || nm.windows(3).any(|w| w == "\u{FFFD}".as_bytes()) {
+                return false;
+            }
+            match self.parent(cur) {
+                Some(p) if p == self.root => {
+                    let meta = nm.first() == Some(&b'$') && (!nd.is_dir() || nm.eq_ignore_ascii_case(b"$Extend"));
+                    return !(drive && nd.flags & flags::LINUX == 0 && meta);
+                }
+                Some(p) => cur = p,
+                None => return false,
+            }
+        }
+    }
+
+    /// Puts what rescans found in place of what the tree had. Each part is a
+    /// fresh tree (its root holds one child per place rescanned) with pairs
+    /// `(at, Some(sub))`: node `sub` of the fresh tree and everything below it
+    /// replace `at` (which keeps its name), or `(at, None)`: `at` is gone.
+    /// Folders around get their totals updated (inside a grafted disk up to
+    /// the disk file, whose unused space takes what the place lost or gained);
+    /// hard links to places outside, the own allocation of folders (a
+    /// directory walk reports none), the allocation of files nothing says
+    /// changed, WSL disks inside and folders the walk could not open keep
+    /// what the tree knew, matched by path.
+    /// Pairs that are not `rescannable`, lie inside another pair (a disk's
+    /// interior is not inside the disk: rescanning the disk keeps it) or whose
+    /// place could not be read are left out (None). Returns one result per
+    /// pair, in order. The tree is numbered anew once at the end.
+    pub fn splice(&mut self, parts: &[(&Tree, &[(u32, Option<u32>)])]) -> Vec<Option<Spliced>> {
+        let mut out = Vec::new();
+        for &(fresh, pairs) in parts {
+            let at = out.len();
+            out.resize(at + pairs.len(), None);
+            self.splice_part(fresh, pairs, &mut out[at..]);
+        }
+        self.renumber();
+        for g in &mut self.grafts {
+            if g.fs_root != g.container && (g.fs_root as usize) < self.nodes.len() {
+                g.files = self.nodes[g.fs_root as usize].files as u64;
+            }
+        }
+        out
+    }
+
+    fn splice_part(&mut self, fresh: &Tree, pairs: &[(u32, Option<u32>)], res: &mut [Option<Spliced>]) {
+        let valid = |t: &Tree, &(at, sub): &(u32, Option<u32>)| {
+            t.rescannable(at) && sub.is_none_or(|s| (s as usize) < fresh.nodes.len() && fresh.nodes[s as usize].flags & (flags::DELETED | flags::ERROR) == 0)
+        };
+        let cand: FxHashSet<u32> = pairs.iter().filter(|p| valid(self, p)).map(|p| p.0).collect();
+        let mut taken: FxHashSet<u32> = FxHashSet::default();
+        let mut gone = Vec::new();
+        let mut keep = Vec::new();
+        for (i, p) in pairs.iter().enumerate() {
+            if !valid(self, p) || !taken.insert(p.0) {
+                continue;
+            }
+            // inside another place of this rescan; a disk's interior is not inside the disk
+            let inside = self.ancestors(p.0).take_while(|&a| self.nodes[a as usize].flags & flags::CONTAINER == 0).any(|a| cand.contains(&a));
+            if inside {
+                continue;
+            }
+            match p.1 {
+                None => gone.push(i),
+                Some(s) => keep.push((i, p.0, s)),
+            }
+        }
+        let before: Vec<u64> = pairs.iter().map(|p| self.nodes.get(p.0 as usize).map_or(0, |n| n.alloc)).collect();
+        let mut touched: Vec<u32> = Vec::new();
+        let mut dirty: Vec<u32> = Vec::new();
+
+        // 1. places that are gone
+        for i in gone {
+            let at = pairs[i].0;
+            touched.extend(self.disk_of(at));
+            let freed = self.remove_subtree(at);
+            // what stays with links elsewhere, all of it for a second name of a hard link
+            res[i] = Some(Spliced { before: before[i], gone: true, linked: before[i].saturating_sub(freed), ..Default::default() });
+        }
+        keep.retain(|&(_, at, _)| self.nodes[at as usize].flags & flags::DELETED == 0);
+        let old_cnt: Vec<(u64, u64, u32)> = keep.iter().map(|&(_, at, _)| counted(&self.nodes[at as usize])).collect();
+
+        // 2. copy each fresh subtree to the end, depth-first (parents before children)
+        let first = self.nodes.len() as u32;
+        let mut new_of = vec![NONE; fresh.nodes.len()];
+        let mut src: Vec<u32> = Vec::new();
+        let mut own: Vec<(u64, u64)> = Vec::new();
+        let mut unread = vec![0u32; keep.len()];
+        let mut roots = vec![NONE; keep.len()];
+        let mut ranges = vec![(0u32, 0u32); keep.len()];
+        let ext_map: Vec<u16> = fresh.exts.iter().map(|e| if e.is_empty() { 0 } else { self.intern_ext(e) }).collect();
+        for (k, &(_, at, sub)) in keep.iter().enumerate() {
+            if new_of[sub as usize] != NONE {
+                continue;
+            }
+            let atn = self.nodes[at as usize];
+            let start = self.nodes.len() as u32;
+            let mut stack = vec![sub];
+            while let Some(f) = stack.pop() {
+                let fnd = fresh.nodes[f as usize];
+                if fnd.flags & flags::DELETED != 0 {
+                    continue;
+                }
+                let id = self.nodes.len() as u32;
+                new_of[f as usize] = id;
+                let mut nd = fnd;
+                let mut fl = fnd.flags & !(flags::FS_ROOT | flags::CONTAINER | flags::LINKS_BELOW | flags::LINUX);
+                if f == sub {
+                    nd.parent = atn.parent;
+                    (nd.name_off, nd.name_len, nd.ext) = (atn.name_off, atn.name_len, atn.ext);
+                    // a walked folder's root reports no attributes of its own
+                    if fnd.flags & flags::FS_ROOT != 0 {
+                        fl = (fl & !ATTRS) | (atn.flags & ATTRS);
+                    }
+                    if nd.mtime == 0 {
+                        nd.mtime = atn.mtime;
+                    }
+                } else {
+                    nd.parent = new_of[fnd.parent as usize];
+                    nd.name_off = self.names.len() as u32;
+                    self.names.extend_from_slice(fresh.name_bytes(f));
+                    nd.ext = ext_map.get(fnd.ext as usize).copied().unwrap_or(0);
+                }
+                nd.flags = fl | (atn.flags & flags::LINUX) | flags::IN_USE;
+                (nd.first_child, nd.child_count) = (0, 0);
+                if fl & (flags::DIR | flags::ERROR) == flags::DIR | flags::ERROR {
+                    unread[k] += 1;
+                }
+                self.nodes.push(nd);
+                src.push(f);
+                own.push(fresh.own_values(f));
+                stack.extend(fresh.children(f).iter().rev());
+            }
+            // children slices, while `new_of` holds this copy
+            for id in start..self.nodes.len() as u32 {
+                let cs = self.children.len();
+                for &c in fresh.children(src[(id - first) as usize]) {
+                    if new_of[c as usize] != NONE {
+                        self.children.push(new_of[c as usize]);
+                    }
+                }
+                let nd = &mut self.nodes[id as usize];
+                nd.first_child = cs as u32;
+                nd.child_count = (self.children.len() - cs) as u32;
+            }
+            roots[k] = start;
+            ranges[k] = (start, self.nodes.len() as u32);
+        }
+        // the fresh tree's hard links among what was copied, the main tree's rule for which link holds the bytes
+        let mut ringed: FxHashSet<u32> = FxHashSet::default();
+        for &f in &src {
+            if fresh.nodes[f as usize].flags & flags::HARDLINK == 0 || ringed.contains(&f) {
+                continue;
+            }
+            let ring = fresh.ring(f);
+            ringed.extend(ring.iter().copied());
+            let group: Vec<u32> = ring.iter().map(|&m| new_of[m as usize]).filter(|&n| n != NONE).collect();
+            let p = self.best_link(&group);
+            self.set_ring(&group, p);
+        }
+
+        // 3. match the old places to the new ones by path
+        let mut extra = vec![0u64; src.len()];
+        let mut link_match: FxHashMap<u32, u32> = FxHashMap::default();
+        let mut disks: Vec<(u32, u32)> = Vec::new();
+        let mut held: Vec<(u32, u32)> = Vec::new();
+        for (k, &(_, at, _)) in keep.iter().enumerate() {
+            if roots[k] == NONE {
+                continue;
+            }
+            let mut stack = vec![(at, roots[k])];
+            while let Some((o, n)) = stack.pop() {
+                let (on, nn) = (&self.nodes[o as usize], &self.nodes[n as usize]);
+                let j = (n - first) as usize;
+                if on.flags & flags::CONTAINER != 0 {
+                    if !nn.is_dir() && nn.child_count == 0 {
+                        disks.push((o, n));
+                    }
+                } else if on.is_dir() {
+                    if !nn.is_dir() {
+                        continue;
+                    }
+                    // a folder the walk could not read keeps what the tree had in it
+                    if nn.flags & flags::ERROR != 0 && nn.child_count == 0 {
+                        held.push((o, n));
+                        continue;
+                    }
+                    // the folder's own allocation (NTFS index blocks) that a directory walk does not report
+                    let own_old = self.own_values(o).1;
+                    if own[j].1 == 0 && own_old > 0 {
+                        extra[j] += own_old;
+                    }
+                    let kids = self.children(n);
+                    let index: Option<FxHashMap<&[u8], u32>> = (kids.len() > 32).then(|| kids.iter().map(|&c| (self.name_bytes(c), c)).collect());
+                    let mut folded: Option<FxHashMap<Vec<u8>, u32>> = None;
+                    for &oc in self.children(o) {
+                        if self.nodes[oc as usize].flags & (flags::DELETED | flags::VIRTUAL) != 0 {
+                            continue;
+                        }
+                        let nm = self.name_bytes(oc);
+                        let hit = match &index {
+                            Some(m) => m.get(nm).copied(),
+                            None => kids.iter().copied().find(|&c| self.name_bytes(c) == nm),
+                        };
+                        // Windows names ignore case; Linux names do not
+                        let hit = hit.or_else(|| {
+                            if on.flags & flags::LINUX != 0 || self.info.linux {
+                                return None;
+                            }
+                            if kids.len() <= 32 {
+                                return kids.iter().copied().find(|&c| self.name_bytes(c).eq_ignore_ascii_case(nm));
+                            }
+                            let m = folded.get_or_insert_with(|| kids.iter().map(|&c| (self.name_bytes(c).to_ascii_lowercase(), c)).collect());
+                            m.get(&nm.to_ascii_lowercase()).copied()
+                        });
+                        if let Some(nc) = hit {
+                            stack.push((oc, nc));
+                        }
+                    }
+                } else if !nn.is_dir() {
+                    // a directory listing and the MFT count a file's streams differently
+                    // (WOF, alternate streams): keep the tree's figure while nothing says it changed
+                    let same = on.size == nn.size && on.mtime == nn.mtime && (on.flags ^ nn.flags) & STORAGE == 0 && on.flags & (flags::SPARSE | flags::WOF) != flags::SPARSE;
+                    if same {
+                        own[j].1 = on.alloc;
+                    }
+                    if on.flags & flags::HARDLINK != 0 {
+                        link_match.insert(o, n);
+                    }
+                }
+            }
+        }
+
+        // 4. the old places go (not into a disk's interior, nor what unread folders hold), their hard links noted
+        let held_old: FxHashSet<u32> = held.iter().map(|h| h.0).collect();
+        let mut old_linked: Vec<u32> = Vec::new();
+        let mut pair_of: FxHashMap<u32, usize> = FxHashMap::default();
+        for (k, &(_, at, _)) in keep.iter().enumerate() {
+            if roots[k] == NONE {
+                continue;
+            }
+            let mut stack = vec![at];
+            while let Some(c) = stack.pop() {
+                let cn = &mut self.nodes[c as usize];
+                cn.flags |= flags::DELETED;
+                if cn.flags & flags::HARDLINK != 0 {
+                    old_linked.push(c);
+                    pair_of.insert(c, k);
+                }
+                if cn.flags & flags::CONTAINER == 0 && !held_old.contains(&c) {
+                    let s = cn.first_child as usize;
+                    stack.extend_from_slice(&self.children[s..s + cn.child_count as usize]);
+                }
+            }
+        }
+
+        // 5. WSL disks inside keep their interior and their graft, unread folders their content
+        let mut moved: FxHashMap<u32, u32> = FxHashMap::default();
+        let mut kept = vec![(0u64, 0u64, 0u32, 0u32); src.len()];
+        for &(o, n) in disks.iter().chain(&held) {
+            let on = self.nodes[o as usize];
+            let nn = &mut self.nodes[n as usize];
+            (nn.first_child, nn.child_count) = (on.first_child, on.child_count);
+            if on.flags & flags::CONTAINER != 0 {
+                nn.flags |= flags::CONTAINER | (on.flags & flags::LINKS_BELOW);
+                for g in self.grafts.iter_mut().filter(|g| g.container == o) {
+                    g.container = n;
+                }
+                moved.insert(o, n);
+                touched.push(n);
+            } else {
+                // the folder's figures as the tree had them, its own allocation included
+                nn.mtime = nn.mtime.max(on.mtime);
+                let j = (n - first) as usize;
+                (own[j], extra[j], kept[j]) = ((0, 0), 0, (on.size, on.alloc, on.files, on.flags & flags::LINKS_BELOW));
+            }
+            for i in on.first_child..on.first_child + on.child_count {
+                let c = self.children[i as usize];
+                self.nodes[c as usize].parent = n;
+            }
+        }
+
+        // 6. hard links that reach outside the old places
+        let mut linked = vec![0u64; keep.len()];
+        let mut seen: FxHashSet<u32> = FxHashSet::default();
+        let mut claimed: FxHashSet<u32> = FxHashSet::default();
+        for &o in &old_linked {
+            if seen.contains(&o) {
+                continue;
+            }
+            let ring = self.ring(o);
+            seen.extend(ring.iter().copied());
+            let outside: Vec<u32> = ring.iter().copied().filter(|&m| self.nodes[m as usize].flags & flags::DELETED == 0).collect();
+            if outside.is_empty() {
+                continue; // the file lived inside and went with it
+            }
+            let dup = |t: &Tree, m: u32| t.nodes[m as usize].flags & flags::LINK_DUP != 0;
+            let p_out = outside.iter().copied().find(|&m| !dup(self, m));
+            let p_in = ring.iter().copied().find(|&m| pair_of.contains_key(&m) && !dup(self, m));
+            // the new copies of the links that were inside, with the links they have among themselves
+            let mut fresh_m = Vec::new();
+            for m in p_in.into_iter().chain(ring.iter().copied().filter(|m| pair_of.contains_key(m))) {
+                let Some(&n) = link_match.get(&m) else { continue };
+                if claimed.insert(n) {
+                    fresh_m.push(n);
+                    for x in self.ring(n) {
+                        if claimed.insert(x) {
+                            fresh_m.push(x);
+                        }
+                    }
+                }
+            }
+            for &m in &ring {
+                if self.nodes[m as usize].flags & flags::DELETED != 0 {
+                    self.links.remove(&m);
+                    self.nodes[m as usize].flags &= !flags::HARDLINK;
+                }
+            }
+            // a link outside that holds the bytes keeps them, so totals outside stay put
+            let primary = if p_out.is_some() {
+                p_out
+            } else if !fresh_m.is_empty() {
+                self.best_link(&fresh_m)
+            } else if let (Some(pi), Some(b)) = (p_in, self.best_link(&outside)) {
+                // the link that held the bytes is gone: one outside holds them now
+                linked[pair_of[&pi]] += self.promote(b, &mut dirty);
+                Some(b)
+            } else {
+                None
+            };
+            let members: Vec<u32> = outside.into_iter().chain(fresh_m).collect();
+            self.set_ring(&members, primary);
+        }
+
+        // 7. totals of the copies, bottom-up (a disk inside counts as its file)
+        for &(s, e) in &ranges {
+            for id in s..e {
+                let (sz, al) = own[(id - first) as usize];
+                let ex = extra[(id - first) as usize];
+                let (ks, ka, kf, kl) = kept[(id - first) as usize];
+                let nd = &mut self.nodes[id as usize];
+                if nd.is_dir() {
+                    (nd.size, nd.alloc, nd.files) = (sz + ks, al + ex + ka, kf);
+                    nd.flags = (nd.flags & !flags::LINKS_BELOW) | kl;
+                } else {
+                    (nd.size, nd.alloc) = (sz, al);
+                    nd.files = if nd.flags & flags::VIRTUAL != 0 { 0 } else { 1 };
+                }
+            }
+            for id in (s + 1..e).rev() {
+                let nd = self.nodes[id as usize];
+                if nd.flags & flags::NO_TOTALS != 0 && nd.flags & flags::LINK_DUP == 0 {
+                    continue;
+                }
+                let pn = &mut self.nodes[nd.parent as usize];
+                pn.files = pn.files.saturating_add(nd.files);
+                pn.mtime = pn.mtime.max(nd.mtime);
+                if nd.flags & (flags::HARDLINK | flags::LINKS_BELOW) != 0 {
+                    pn.flags |= flags::LINKS_BELOW;
+                }
+                if nd.flags & flags::LINK_DUP == 0 {
+                    pn.size += nd.size;
+                    pn.alloc += nd.alloc;
+                }
+            }
+            for id in s..e {
+                if self.nodes[id as usize].is_dir() && self.nodes[id as usize].child_count > 1 {
+                    self.sort_children_of(id);
+                }
+            }
+        }
+
+        // 8. into place: the folders above take the difference, up to a disk file
+        for (k, &(i, at, _)) in keep.iter().enumerate() {
+            let r = roots[k];
+            if r == NONE {
+                continue;
+            }
+            let p = self.nodes[at as usize].parent;
+            let pn = self.nodes[p as usize];
+            let s = pn.first_child as usize;
+            if let Some(pos) = self.children[s..s + pn.child_count as usize].iter().position(|&c| c == at) {
+                self.children[s + pos] = r;
+            }
+            let rn = self.nodes[r as usize];
+            let (now, was) = (counted(&rn), old_cnt[k]);
+            let d = (now.0 as i128 - was.0 as i128, now.1 as i128 - was.1 as i128, now.2 as i128 - was.2 as i128);
+            let links = rn.flags & (flags::HARDLINK | flags::LINKS_BELOW) != 0;
+            let mut inside = true;
+            let mut cur = Some(p);
+            while let Some(c) = cur {
+                let cn = &mut self.nodes[c as usize];
+                if inside {
+                    dirty.push(c);
+                    if cn.flags & flags::CONTAINER != 0 {
+                        inside = false;
+                        touched.push(c);
+                    } else {
+                        cn.size = shift(cn.size, d.0);
+                        cn.alloc = shift(cn.alloc, d.1);
+                        cn.files = shift(cn.files, d.2);
+                        cn.mtime = cn.mtime.max(rn.mtime);
+                    }
+                }
+                if links {
+                    cn.flags |= flags::LINKS_BELOW;
+                } else if !inside {
+                    break;
+                }
+                cur = self.parent(c);
+            }
+            res[i] = Some(Spliced { before: before[i], after: rn.alloc, gone: false, unread: unread[k], linked: linked[k] });
+        }
+
+        // 9. the unused space of each disk touched, then the order of every folder that changed
+        touched.sort_unstable();
+        touched.dedup();
+        for c in touched {
+            let c = moved.get(&c).copied().unwrap_or(c);
+            if self.nodes[c as usize].flags & flags::DELETED == 0 {
+                self.fit_slack(c);
+            }
+        }
+        dirty.sort_unstable();
+        dirty.dedup();
+        for c in dirty {
+            if self.nodes[c as usize].flags & flags::DELETED == 0 && self.nodes[c as usize].child_count > 1 {
+                self.sort_children_of(c);
+            }
+        }
     }
 
     /// Total allocated bytes of the root.
@@ -1417,6 +2316,35 @@ impl Iterator for Ancestors<'_> {
     }
 }
 
+/// Checks what every tree keeps true: parents numbered before children,
+/// children pointing back, slices sorted, folder file counts adding up.
+#[cfg(test)]
+pub(crate) fn assert_consistent(t: &Tree) {
+    for (i, nd) in t.nodes.iter().enumerate() {
+        let id = i as u32;
+        assert_eq!(nd.flags & flags::DELETED, 0, "{} deleted", t.path(id));
+        assert!(id == t.root || (nd.parent as usize) < i, "{} numbered before its parent", t.path(id));
+        assert!(nd.name_off as usize + nd.name_len as usize <= t.names.len());
+        let kids = t.children(id);
+        for w in kids.windows(2) {
+            let (a, b) = (t.node(w[0]), t.node(w[1]));
+            assert!((a.alloc, a.size) >= (b.alloc, b.size), "{} not sorted", t.path(id));
+        }
+        for &c in kids {
+            assert_eq!(t.node(c).parent, id, "{} parent", t.path(c));
+        }
+        if nd.is_dir() {
+            let (s, a, f) = kids.iter().map(|&c| counted(t.node(c))).fold((0, 0, 0), |x, y| (x.0 + y.0, x.1 + y.1, x.2 + y.2));
+            assert_eq!(nd.files, f, "{} files", t.path(id));
+            assert!(nd.alloc >= a && nd.size >= s, "{} totals below its children", t.path(id));
+        }
+    }
+    for g in &t.grafts {
+        assert_eq!(g.first_node, g.container + 1);
+        assert!(t.node(g.container).flags & flags::CONTAINER != 0);
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1433,6 +2361,27 @@ mod tests {
         b.link_keys.push((f1, 77));
         b.link_keys.push((f2, 77));
         b.finalize(TreeInfo { root_path: "C:\\".into(), ..Default::default() })
+    }
+
+    #[test]
+    fn a_builder_finds_a_path_before_it_is_finalized() {
+        for windows in [true, false] {
+            let mut b = TreeBuilder::new(windows);
+            let root = b.push(NONE, "Local", flags::DIR, 0, 0, 0);
+            b.root = root;
+            let other = b.push(root, "Other", flags::DIR, 0, 0, 0);
+            b.push(other, "disk", flags::DIR, 0, 0, 0);
+            let docker = b.push(root, "Docker", flags::DIR, 0, 0, 0);
+            let disk = b.push(docker, "disk", flags::DIR, 0, 0, 0);
+            let vhdx = b.push(disk, "docker_data.vhdx", 0, 10, 4096, 0);
+            assert_eq!(b.find_path(root, &["Docker", "disk", "docker_data.vhdx"]), Some(vhdx));
+            assert_eq!(b.find_path(root, &["Docker", "disk"]), Some(disk));
+            assert_eq!(b.find_path(docker, &["disk"]), Some(disk));
+            assert_eq!(b.find_path(root, &["docker", "DISK", "docker_data.vhdx"]), windows.then_some(vhdx));
+            assert_eq!(b.find_path(root, &["Other", "docker_data.vhdx"]), None);
+            assert_eq!(b.find_path(root, &["disk", "docker_data.vhdx"]), None);
+            assert_eq!(b.find_path(root, &[]), None);
+        }
     }
 
     #[test]
@@ -1644,5 +2593,643 @@ mod tests {
         assert_eq!(Kind::from_u8(dom[t.resolve("vids").unwrap() as usize]), Kind::Video);
         assert_eq!(Kind::from_u8(dom[t.resolve(".ollama").unwrap() as usize]), Kind::Model);
         assert_eq!(Kind::from_u8(dom[t.root as usize]), Kind::Model);
+    }
+
+    #[test]
+    fn dominant_kinds_sum_the_bytes_below() {
+        const MB: u64 = 1 << 20;
+        let mut b = TreeBuilder::new(true);
+        let root = b.push(NONE, "C:", flags::DIR | flags::FS_ROOT, 0, 0, 0);
+        b.root = root;
+        // each subfolder holds more model than code, the folder more code
+        let mix = b.push(root, "mix", flags::DIR, 0, 0, 0);
+        for i in 0..3 {
+            let s = b.push(mix, &format!("s{i}"), flags::DIR, 0, 0, 0);
+            b.push(s, "m.gguf", 0, 100 * MB, 100 * MB, 0);
+            b.push(s, "c.py", 0, 90 * MB, 90 * MB, 0);
+        }
+        b.push(mix, "extra.py", 0, 50 * MB, 50 * MB, 0);
+        let d = b.push(root, "wsl", flags::DIR, 0, 0, 0);
+        b.push(d, "ext4.vhdx", 0, 2 * MB, 2 * MB, 0);
+        let mut t = b.finalize(TreeInfo { root_path: "C:\\".into(), ..Default::default() });
+        let dom = t.dominant_kinds();
+        assert_eq!(Kind::from_u8(dom[t.resolve("mix\\s0").unwrap() as usize]), Kind::Model);
+        assert_eq!(Kind::from_u8(dom[t.resolve("mix").unwrap() as usize]), Kind::Code);
+        assert_eq!(Kind::from_u8(dom[t.root as usize]), Kind::Code);
+        // a virtual disk: what its interior holds, and the file's bytes it does not fill
+        let vhdx = t.resolve("wsl\\ext4.vhdx").unwrap();
+        let mut lb = TreeBuilder::new(false);
+        let r = lb.push(NONE, "/", flags::DIR | flags::FS_ROOT, 0, 0, 0);
+        lb.root = r;
+        let home = lb.push(r, "home", flags::DIR, 0, 0, 0);
+        lb.push(home, "w.gguf", 0, 3 * MB / 2, 3 * MB / 2, 0);
+        let info = crate::codec::HelperInfo { total_bytes: 1 << 30, free_bytes: (1 << 30) - 3 * MB / 2, used_bytes: 3 * MB / 2, ..Default::default() };
+        t.graft(vhdx, &crate::wsl::wrap_for_graft(lb, &info, 2 * MB, "Ubuntu"), "Ubuntu");
+        let dom = t.dominant_kinds();
+        assert_eq!(Kind::from_u8(dom[vhdx as usize]), Kind::Model);
+        let w = t.resolve_from(t.grafts[0].fs_root, &["home", "w.gguf"]).unwrap();
+        t.remove_subtree(w);
+        let dom = t.dominant_kinds();
+        assert_eq!(Kind::from_u8(dom[vhdx as usize]), Kind::DiskImage, "the file keeps its size until compacted");
+    }
+
+    #[test]
+    fn dominant_ages_by_bytes() {
+        let now = 1_000 * 1440;
+        let day = |d: u32| now - d * 1440;
+        for (d, b) in [(0, 0), (7, 0), (8, 1), (30, 1), (31, 2), (90, 2), (91, 3), (365, 3), (366, 4), (730, 4), (731, 5)] {
+            assert_eq!(age_bucket(day(d), now), b, "{d} days");
+        }
+        assert_eq!(age_bucket(0, now), AGE_UNKNOWN);
+        let mut b = TreeBuilder::new(true);
+        let root = b.push(NONE, "C:", flags::DIR | flags::FS_ROOT, 0, 0, 0);
+        b.root = root;
+        let d = b.push(root, "d", flags::DIR, 0, 0, 0);
+        b.push(d, "old.iso", 0, 1 << 30, 1 << 30, day(800));
+        b.push(d, "new.txt", 0, 1 << 20, 1 << 20, day(1));
+        b.push(root, "empty", flags::DIR, 0, 0, day(40));
+        // two subfolders mostly old, but more new bytes in all
+        let e = b.push(root, "e", flags::DIR, 0, 0, 0);
+        for sub in ["a", "b"] {
+            let f = b.push(e, sub, flags::DIR, 0, 0, 0);
+            b.push(f, "old.bin", 0, 60 << 20, 60 << 20, day(800));
+            b.push(f, "new.bin", 0, 50 << 20, 50 << 20, day(2));
+        }
+        b.push(e, "new2.bin", 0, 30 << 20, 30 << 20, day(2));
+        let mut t = b.finalize(TreeInfo { root_path: "C:\\".into(), ..Default::default() });
+        t.add_virtual_child(t.root, "Unaccounted space", flags::UNACCOUNTED, 0, 4 << 30);
+        let ages = t.dominant_ages(now);
+        assert_eq!(ages[t.resolve("e\\a").unwrap() as usize], 5);
+        assert_eq!(ages[t.resolve("e").unwrap() as usize], 0, "bytes are summed, not voted");
+        // the newest file dates the folder, its bytes do not
+        assert_eq!(t.node(t.resolve("d").unwrap()).mtime, day(1));
+        assert_eq!(ages[t.resolve("d").unwrap() as usize], 5);
+        assert_eq!(ages[t.resolve("d\\new.txt").unwrap() as usize], 0);
+        assert_eq!(ages[t.resolve("empty").unwrap() as usize], 2);
+        // pseudo nodes have no age and do not outvote real files
+        assert_eq!(ages[t.resolve("Unaccounted space").unwrap() as usize], AGE_UNKNOWN);
+        assert_eq!(ages[t.root as usize], 5);
+    }
+
+    #[test]
+    fn breakdown_covers_the_subtree() {
+        let mut b = TreeBuilder::new(true);
+        let root = b.push(NONE, "C:", flags::DIR | flags::FS_ROOT, 0, 0, 0);
+        b.root = root;
+        let big = b.push(root, "big", flags::DIR, 0, 4096, 0);
+        let inner = b.push(big, "inner", flags::DIR, 0, 4096, 0);
+        for i in 0..20 {
+            b.push(inner, &format!("f{i}.bin"), 0, 1 << 20, 1 << 20, 0);
+        }
+        b.push(big, "x.iso", 0, 50 << 20, 50 << 20, 0);
+        let small = b.push(root, "small", flags::DIR, 0, 4096, 0);
+        for i in 0..5 {
+            b.push(small, &format!("s{i}.txt"), 0, 1000, 4096, 0);
+        }
+        b.push(root, "top.mp4", 0, 7 << 20, 7 << 20, 0);
+        let t = b.finalize(TreeInfo { root_path: "C:\\".into(), ..Default::default() });
+        let r = t.root;
+        let check = |p: &[Piece]| {
+            let sum: u64 = p.iter().map(|x| x.bytes).sum();
+            assert_eq!(sum, t.node(r).alloc);
+            // disjoint: no piece lies inside another non-own piece
+            for a in p {
+                for b in p {
+                    if a != b && !b.own && a.node != b.node {
+                        assert!(!t.is_ancestor(b.node, a.node), "{} inside {}", t.name(a.node), t.name(b.node));
+                    }
+                }
+            }
+        };
+        let all = t.breakdown(&[r], usize::MAX, usize::MAX);
+        check(&all);
+        assert_eq!(all.iter().filter(|p| !p.own).count(), 20 + 1 + 5 + 1);
+        // one folder: the root; then the largest one, "big", before "small"
+        let one = t.breakdown(&[r], 1, usize::MAX);
+        check(&one);
+        assert!(one.iter().any(|p| p.node == t.resolve("big").unwrap() && !p.own));
+        let two = t.breakdown(&[r], 2, usize::MAX);
+        check(&two);
+        assert!(two.iter().any(|p| p.node == t.resolve("big\\inner").unwrap()));
+        assert!(two.iter().any(|p| p.node == t.resolve("small").unwrap() && !p.own));
+        // a folder that would overflow the piece budget stays closed
+        let capped = t.breakdown(&[r], usize::MAX, 10);
+        check(&capped);
+        assert!(capped.len() <= 10, "{}", capped.len());
+        assert!(capped.iter().any(|p| p.node == t.resolve("big\\inner").unwrap() && !p.own));
+    }
+
+    /// A rescan's result: a root holding each walked builder under its path.
+    fn fresh_of(scans: Vec<(&str, TreeBuilder)>) -> Tree {
+        let mut b = TreeBuilder::new(true);
+        let r = b.push(NONE, "", flags::DIR, 0, 0, 0);
+        b.root = r;
+        for (p, sub) in scans {
+            b.adopt(r, sub, p);
+        }
+        b.finalize(TreeInfo { label: "rescan".into(), ..Default::default() })
+    }
+
+    /// A walked folder: the root has FS_ROOT and nothing of its own.
+    fn walked() -> (TreeBuilder, u32) {
+        let mut b = TreeBuilder::new(true);
+        let r = b.push(NONE, "x", flags::DIR | flags::FS_ROOT, 0, 0, 0);
+        b.root = r;
+        (b, r)
+    }
+
+    fn at(fresh: &Tree, path: &str) -> Option<u32> {
+        fresh.find_child_exact(fresh.root, path)
+    }
+
+    fn slack_of(t: &Tree, disk: u32) -> u64 {
+        t.children(disk).iter().map(|&c| t.node(c)).filter(|c| c.flags & flags::SLACK != 0).map(|c| c.alloc).sum()
+    }
+
+    /// The test machine before and after something changed in `Users\proj`.
+    fn machine(after: bool) -> Tree {
+        let mut b = TreeBuilder::new(true);
+        let root = b.push(NONE, "C:", flags::DIR | flags::FS_ROOT, 0, 0, 0);
+        b.root = root;
+        let users = b.push(root, "Users", flags::DIR, 0, 4096, 0);
+        let proj = b.push(users, "proj", flags::DIR | flags::HIDDEN, 0, 8192, 0);
+        let src = b.push(proj, "src", flags::DIR, 0, 4096, 0);
+        b.push(src, "a.rs", 0, 5000, 8192, 100);
+        if !after {
+            b.push(src, "old.rs", 0, 3000, 4096, 90);
+        }
+        let (sz, al, mt) = if after { (900_000, 901_120, 300) } else { (100_000, 102_400, 50) };
+        b.push(proj, "big.bin", 0, sz, al, mt);
+        if after {
+            b.push(proj, "new.txt", 0, 10, 4096, 400);
+        }
+        b.push(users, "notes.txt", 0, 300_000, 303_104, 20);
+        let other = b.push(root, "other", flags::DIR, 0, 4096, 0);
+        b.push(other, "x.iso", 0, 500_000, 503_808, 10);
+        b.finalize(TreeInfo { root_path: "C:\\".into(), ..Default::default() })
+    }
+
+    #[test]
+    fn splice_folder_matches_a_full_scan() {
+        let mut t = machine(false);
+        let want = machine(true);
+        let proj = t.resolve("Users\\proj").unwrap();
+        let before = t.node(proj).alloc;
+        let (mut w, r) = walked();
+        let src = w.push(r, "src", flags::DIR, 0, 0, 0);
+        w.push(src, "a.rs", 0, 5000, 8192, 100);
+        w.push(r, "big.bin", 0, 900_000, 901_120, 300);
+        w.push(r, "new.txt", 0, 10, 4096, 400);
+        let fresh = fresh_of(vec![("C:\\Users\\proj", w)]);
+        let res = t.splice(&[(&fresh, &[(proj, at(&fresh, "C:\\Users\\proj"))])]);
+        let proj = t.resolve("Users\\proj").unwrap();
+        assert_eq!(res, vec![Some(Spliced { before, after: want.node(want.resolve("Users\\proj").unwrap()).alloc, ..Default::default() })]);
+        assert_consistent(&t);
+        assert_eq!(t.nodes.len(), want.nodes.len());
+        for id in 0..want.nodes.len() as u32 {
+            let p = want.path(id);
+            let got = t.resolve(&p).unwrap_or_else(|| panic!("{p} missing"));
+            let (a, b) = (t.node(got), want.node(id));
+            assert_eq!((a.alloc, a.size, a.files, a.mtime), (b.alloc, b.size, b.files, b.mtime), "{p}");
+        }
+        assert_eq!((t.name(proj), t.depth(proj)), ("proj", 2));
+        assert_eq!(t.node(proj).flags & (flags::HIDDEN | flags::FS_ROOT), flags::HIDDEN);
+        assert!(t.resolve("Users\\proj\\src\\old.rs").is_none());
+    }
+
+    #[test]
+    fn splice_file_resizes_and_resorts() {
+        let mut t = machine(false);
+        let users = t.resolve("Users").unwrap();
+        assert_eq!(t.name(t.children(users)[0]), "notes.txt");
+        let (root_alloc, users_alloc) = (t.used(), t.node(users).alloc);
+        let big = t.resolve("Users\\proj\\big.bin").unwrap();
+        let e = crate::walk::Entry { size: 2_000_000, alloc: 2_002_944, mtime: 60, ..Default::default() };
+        let fresh = fresh_of(vec![("C:\\Users\\proj\\big.bin", crate::walk::single(e, "big.bin", true))]);
+        let res = t.splice(&[(&fresh, &[(big, at(&fresh, "C:\\Users\\proj\\big.bin"))])]);
+        assert_eq!(res[0].map(|r| (r.before, r.after)), Some((102_400, 2_002_944)));
+        assert_consistent(&t);
+        let users = t.resolve("Users").unwrap();
+        assert_eq!(t.name(t.children(users)[0]), "proj");
+        assert_eq!(t.node(users).alloc, users_alloc + 2_002_944 - 102_400);
+        assert_eq!(t.used(), root_alloc + 2_002_944 - 102_400);
+        assert_eq!(t.name(t.children(t.root)[0]), "Users");
+        let big = t.resolve("Users\\proj\\big.bin").unwrap();
+        assert_eq!((t.node(big).size, t.node(big).mtime, t.node(t.resolve("Users\\proj").unwrap()).mtime), (2_000_000, 60, 100));
+        assert_eq!(t.kind(big), Kind::Other);
+    }
+
+    #[test]
+    fn splice_gone_folder() {
+        let mut t = machine(false);
+        let proj = t.resolve("Users\\proj").unwrap();
+        let (used, files, a) = (t.used(), t.node(t.root).files, t.node(proj).alloc);
+        let fresh = fresh_of(vec![]);
+        let res = t.splice(&[(&fresh, &[(proj, None)])]);
+        assert_eq!(res, vec![Some(Spliced { before: a, after: 0, gone: true, ..Default::default() })]);
+        assert_consistent(&t);
+        assert!(t.resolve("Users\\proj").is_none());
+        assert_eq!(t.used(), used - a);
+        assert_eq!(t.node(t.root).files, files - 3);
+    }
+
+    /// Windows tree with two WSL disks, each grafted with `linux_builder`.
+    fn two_distros() -> Tree {
+        let mut b = TreeBuilder::new(true);
+        let root = b.push(NONE, "C:", flags::DIR | flags::FS_ROOT, 0, 0, 0);
+        b.root = root;
+        let d = b.push(root, "wsl", flags::DIR, 0, 0, 0);
+        b.push(d, "a.vhdx", 0, 1 << 30, 1 << 30, 0);
+        b.push(d, "b.vhdx", 0, 1 << 30, 1 << 30, 0);
+        let mut t = b.finalize(TreeInfo { root_path: "C:\\".into(), ..Default::default() });
+        let info = crate::codec::HelperInfo { total_bytes: 1 << 40, free_bytes: (1 << 40) - 20480, used_bytes: 20480, ..Default::default() };
+        for (f, d) in [("wsl\\a.vhdx", "A"), ("wsl\\b.vhdx", "B")] {
+            let v = t.resolve(f).unwrap();
+            t.graft(v, &crate::wsl::wrap_for_graft(linux_builder(), &info, 1 << 30, d), d);
+        }
+        t
+    }
+
+    /// A Linux folder as the helper walks it: own blocks, files.
+    fn linux_walked(files: &[(&str, u64, u64)]) -> TreeBuilder {
+        let mut b = TreeBuilder::new(false);
+        let r = b.push(NONE, "x", flags::DIR | flags::FS_ROOT, 0, 4096, 0);
+        b.root = r;
+        for &(n, s, a) in files {
+            b.push(r, n, 0, s, a, 5);
+        }
+        b
+    }
+
+    #[test]
+    fn splice_inside_a_graft_moves_bytes_to_the_disk_slack() {
+        let mut t = two_distros();
+        let (used, files) = (t.used(), t.node(t.root).files);
+        let bv = t.resolve("wsl\\b.vhdx").unwrap();
+        let (slack, vhdx) = (slack_of(&t, bv), t.node(bv).alloc);
+        let home = t.resolve("\\\\wsl.localhost\\B\\home").unwrap();
+        let fresh = fresh_of(vec![("/home", linux_walked(&[("model.bin", 1000, 4096)]))]);
+        let res = t.splice(&[(&fresh, &[(home, at(&fresh, "/home"))])]);
+        assert_eq!(res[0].map(|r| (r.before, r.after)), Some((4096 + 8192, 4096 + 4096)));
+        assert_consistent(&t);
+        let bv = t.resolve("wsl\\b.vhdx").unwrap();
+        assert_eq!((slack_of(&t, bv), t.node(bv).alloc, t.used(), t.node(t.root).files), (slack + 4096, vhdx, used, files));
+        for d in ["A", "B"] {
+            let m = t.resolve(&format!("\\\\wsl.localhost\\{d}\\home\\model.bin")).unwrap();
+            assert_eq!(t.graft_of(m).map(|g| g.distro.as_str()), Some(d));
+            assert_eq!(t.path(m), format!("\\\\wsl.localhost\\{d}\\home\\model.bin"));
+            assert!(t.node(m).flags & flags::LINUX != 0);
+            assert_eq!(t.node(m).alloc, if d == "A" { 8192 } else { 4096 });
+        }
+        let a = t.resolve("wsl\\a.vhdx").unwrap();
+        assert_eq!(slack_of(&t, a), slack);
+        // growing takes from the unused space
+        let home = t.resolve("\\\\wsl.localhost\\B\\home").unwrap();
+        let fresh = fresh_of(vec![("/home", linux_walked(&[("model.bin", 1000, 4096), ("more.bin", 90_000, 90_112)]))]);
+        t.splice(&[(&fresh, &[(home, at(&fresh, "/home"))])]);
+        assert_consistent(&t);
+        let bv = t.resolve("wsl\\b.vhdx").unwrap();
+        assert_eq!((slack_of(&t, bv), t.used()), (slack + 4096 - 90_112, used));
+        assert_eq!(t.grafts.iter().find(|g| g.distro == "B").map(|g| g.files), Some(2));
+    }
+
+    /// System32 holds a file, the component store a second link to it.
+    fn linked_pair() -> Tree {
+        let mut b = TreeBuilder::new(true);
+        let root = b.push(NONE, "C:", flags::DIR | flags::FS_ROOT, 0, 0, 0);
+        b.root = root;
+        let win = b.push(root, "Windows", flags::DIR, 0, 0, 0);
+        let sys = b.push(win, "System32", flags::DIR, 0, 0, 0);
+        let sxs = b.push(win, "WinSxS", flags::DIR, 0, 0, 0);
+        let comp = b.push(sxs, "comp", flags::DIR, 0, 0, 0);
+        let f1 = b.push(sys, "f.dll", 0, 50_000, 53_248, 10);
+        let f2 = b.push(comp, "f.dll", 0, 50_000, 53_248, 10);
+        b.push(sys, "g.dll", 0, 9000, 12_288, 10);
+        b.link_keys.extend([(f1, 5), (f2, 5)]);
+        b.finalize(TreeInfo { root_path: "C:\\".into(), ..Default::default() })
+    }
+
+    fn walked_sys(with_f: bool) -> TreeBuilder {
+        let (mut w, r) = walked();
+        if with_f {
+            let f = w.push(r, "f.dll", 0, 50_000, 53_248, 10);
+            w.link_keys.push((f, 99));
+        }
+        w.push(r, "g.dll", 0, 9000, 12_288, 10);
+        w
+    }
+
+    fn walked_sxs() -> TreeBuilder {
+        let (mut w, r) = walked();
+        let c = w.push(r, "comp", flags::DIR, 0, 0, 0);
+        let f = w.push(c, "f.dll", 0, 50_000, 53_248, 10);
+        w.link_keys.push((f, 99));
+        w
+    }
+
+    fn ring_of(t: &Tree, a: &str, b: &str) -> (u32, u32) {
+        let (x, y) = (t.resolve(a).unwrap(), t.resolve(b).unwrap());
+        assert_eq!((t.links.get(&x), t.links.get(&y)), (Some(&y), Some(&x)), "{a} and {b} are one file");
+        let dup = |n: u32| t.node(n).flags & (flags::HARDLINK | flags::LINK_DUP);
+        (dup(x), dup(y))
+    }
+
+    #[test]
+    fn splice_keeps_hard_links_to_outside() {
+        const SYS: &str = "Windows\\System32\\f.dll";
+        const SXS: &str = "Windows\\WinSxS\\comp\\f.dll";
+        let (link, dup) = (flags::HARDLINK, flags::HARDLINK | flags::LINK_DUP);
+        // (a) the component store's link, rescanned: still a second name of the System32 file
+        let mut t = linked_pair();
+        let (used, sxs_alloc) = (t.used(), t.node(t.resolve("Windows\\WinSxS").unwrap()).alloc);
+        let fresh = fresh_of(vec![("C:\\Windows\\WinSxS", walked_sxs())]);
+        let res = t.splice(&[(&fresh, &[(t.resolve("Windows\\WinSxS").unwrap(), at(&fresh, "C:\\Windows\\WinSxS"))])]);
+        assert_eq!(res[0].map(|r| (r.before, r.after)), Some((sxs_alloc, sxs_alloc)));
+        assert_consistent(&t);
+        assert_eq!(t.used(), used);
+        assert_eq!(ring_of(&t, SYS, SXS), (link, dup));
+        assert!(t.node(t.resolve("Windows\\WinSxS").unwrap()).flags & flags::LINKS_BELOW != 0);
+        // (b) the link holding the bytes, rescanned and still there: it keeps them
+        let mut t = linked_pair();
+        let fresh = fresh_of(vec![("C:\\Windows\\System32", walked_sys(true))]);
+        t.splice(&[(&fresh, &[(t.resolve("Windows\\System32").unwrap(), at(&fresh, "C:\\Windows\\System32"))])]);
+        assert_consistent(&t);
+        assert_eq!(t.used(), used);
+        assert_eq!(ring_of(&t, SYS, SXS), (link, dup));
+        // (c) the link holding the bytes is gone: the one outside holds them now
+        let mut t = linked_pair();
+        let sys_alloc = t.node(t.resolve("Windows\\System32").unwrap()).alloc;
+        let fresh = fresh_of(vec![("C:\\Windows\\System32", walked_sys(false))]);
+        let res = t.splice(&[(&fresh, &[(t.resolve("Windows\\System32").unwrap(), at(&fresh, "C:\\Windows\\System32"))])]);
+        assert_eq!(res[0], Some(Spliced { before: sys_alloc, after: sys_alloc - 53_248, linked: 53_248, ..Default::default() }));
+        assert_consistent(&t);
+        assert_eq!(t.used(), used);
+        let f = t.resolve(SXS).unwrap();
+        assert_eq!((t.node(f).flags & (flags::HARDLINK | flags::LINK_DUP), t.links.get(&f)), (0, None));
+        assert_eq!(t.node(t.resolve("Windows\\WinSxS").unwrap()).alloc, sxs_alloc + 53_248);
+        // (d) both places in one rescan, and in two: the file counts once, at System32
+        for together in [true, false] {
+            let mut t = linked_pair();
+            let fresh = fresh_of(vec![("C:\\Windows\\System32", walked_sys(true)), ("C:\\Windows\\WinSxS", walked_sxs())]);
+            let pairs =
+                [(t.resolve("Windows\\System32").unwrap(), at(&fresh, "C:\\Windows\\System32")), (t.resolve("Windows\\WinSxS").unwrap(), at(&fresh, "C:\\Windows\\WinSxS"))];
+            let res = if together { t.splice(&[(&fresh, &pairs)]) } else { t.splice(&[(&fresh, &pairs[..1]), (&fresh, &pairs[1..])]) };
+            assert!(res.iter().all(|r| r.is_some_and(|r| r.before == r.after)), "{res:?}");
+            assert_consistent(&t);
+            assert_eq!(t.used(), used, "together: {together}");
+            assert_eq!(ring_of(&t, SYS, SXS), (link, dup));
+        }
+    }
+
+    #[test]
+    fn splice_keeps_what_an_unreadable_folder_held() {
+        // a folder the walk cannot open keeps its old content: it did not shrink
+        let mut t = machine(false);
+        let (used, files) = (t.used(), t.node(t.root).files);
+        let proj = t.resolve("Users\\proj").unwrap();
+        let (proj_alloc, src_alloc) = (t.node(proj).alloc, t.node(t.resolve("Users\\proj\\src").unwrap()).alloc);
+        let (mut w, r) = walked();
+        w.push(r, "src", flags::DIR | flags::ERROR, 0, 0, 0);
+        w.push(r, "big.bin", 0, 100_000, 102_400, 50);
+        w.push(r, "new.txt", 0, 10, 4096, 400);
+        let fresh = fresh_of(vec![("C:\\Users\\proj", w)]);
+        let res = t.splice(&[(&fresh, &[(proj, at(&fresh, "C:\\Users\\proj"))])]);
+        assert_eq!(res, vec![Some(Spliced { before: proj_alloc, after: proj_alloc + 4096, unread: 1, ..Default::default() })]);
+        assert_consistent(&t);
+        assert_eq!((t.used(), t.node(t.root).files), (used + 4096, files + 1));
+        let src = t.resolve("Users\\proj\\src").unwrap();
+        assert_eq!((t.node(src).alloc, t.node(src).files, t.node(src).mtime), (src_alloc, 2, 100));
+        assert_eq!(t.node(src).flags & flags::ERROR, flags::ERROR);
+        for p in ["Users\\proj\\src\\a.rs", "Users\\proj\\src\\old.rs"] {
+            let f = t.resolve(p).unwrap_or_else(|| panic!("{p}"));
+            assert_eq!((t.parent(f), t.depth(f)), (Some(src), 4));
+        }
+        // a hard link inside it stays one with the name outside
+        let mut t = linked_pair();
+        let used = t.used();
+        let (mut w, r) = walked();
+        let sys = w.push(r, "System32", flags::DIR, 0, 0, 0);
+        let f = w.push(sys, "f.dll", 0, 50_000, 53_248, 10);
+        w.link_keys.push((f, 99));
+        w.push(sys, "g.dll", 0, 9000, 12_288, 10);
+        let sxs = w.push(r, "WinSxS", flags::DIR, 0, 0, 0);
+        w.push(sxs, "comp", flags::DIR | flags::ERROR, 0, 0, 0);
+        let fresh = fresh_of(vec![("C:\\Windows", w)]);
+        let res = t.splice(&[(&fresh, &[(t.resolve("Windows").unwrap(), at(&fresh, "C:\\Windows"))])]);
+        assert!(res[0].is_some_and(|r| r.before == r.after && r.unread == 1), "{res:?}");
+        assert_consistent(&t);
+        assert_eq!(t.used(), used);
+        assert_eq!(ring_of(&t, "Windows\\System32\\f.dll", "Windows\\WinSxS\\comp\\f.dll"), (flags::HARDLINK, flags::HARDLINK | flags::LINK_DUP));
+        assert!(t.node(t.resolve("Windows\\WinSxS\\comp").unwrap()).flags & flags::LINKS_BELOW != 0);
+    }
+
+    #[test]
+    fn a_second_name_that_is_gone_frees_nothing() {
+        let mut t = linked_pair();
+        let used = t.used();
+        let dup = t.resolve("Windows\\WinSxS\\comp\\f.dll").unwrap();
+        assert!(t.node(dup).flags & flags::LINK_DUP != 0);
+        let fresh = fresh_of(vec![]);
+        let res = t.splice(&[(&fresh, &[(dup, None)])]);
+        assert_eq!(res, vec![Some(Spliced { before: 53_248, gone: true, linked: 53_248, ..Default::default() })]);
+        assert_consistent(&t);
+        assert_eq!(t.used(), used);
+        let f = t.resolve("Windows\\System32\\f.dll").unwrap();
+        assert_eq!((t.links.get(&f), t.node(f).flags & flags::LINK_DUP, t.node(f).alloc), (None, 0, 53_248));
+    }
+
+    #[test]
+    fn splice_keeps_folders_own_allocation() {
+        let mut t = machine(false);
+        let used = t.used();
+        let proj = t.resolve("Users\\proj").unwrap();
+        let (mut w, r) = walked();
+        let src = w.push(r, "src", flags::DIR, 0, 0, 0);
+        w.push(src, "a.rs", 0, 5000, 8192, 100);
+        w.push(src, "old.rs", 0, 3000, 4096, 90);
+        w.push(r, "big.bin", 0, 100_000, 102_400, 50);
+        let fresh = fresh_of(vec![("C:\\Users\\proj", w)]);
+        let res = t.splice(&[(&fresh, &[(proj, at(&fresh, "C:\\Users\\proj"))])]);
+        let r = res[0].unwrap();
+        assert_eq!((r.before, r.unread), (r.after, 0));
+        assert_eq!(t.used(), used);
+        assert_eq!(t.node(t.resolve("Users\\proj\\src").unwrap()).alloc, 4096 + 8192 + 4096);
+    }
+
+    #[test]
+    fn splice_keeps_alloc_of_untouched_files() {
+        let tree = |fl: u32, alloc: u64| {
+            let mut b = TreeBuilder::new(true);
+            let root = b.push(NONE, "C:", flags::DIR | flags::FS_ROOT, 0, 0, 0);
+            b.root = root;
+            let d = b.push(root, "Games", flags::DIR, 0, 0, 0);
+            b.push(d, "game.pak", fl, 1_000_000, alloc, 70);
+            b.finalize(TreeInfo { root_path: "C:\\".into(), ..Default::default() })
+        };
+        // the MFT counts the compressed stream (30 %), the folder listing something else
+        let wof = flags::WOF | flags::COMPRESSED | flags::REPARSE;
+        let fresh_with = |fl: u32| {
+            let (mut w, r) = walked();
+            w.push(r, "game.pak", fl, 1_000_000, 1_003_520, 70);
+            fresh_of(vec![("C:\\Games", w)])
+        };
+        let mut t = tree(wof, 303_104);
+        let fresh = fresh_with(wof);
+        let res = t.splice(&[(&fresh, &[(t.resolve("Games").unwrap(), at(&fresh, "C:\\Games"))])]);
+        assert_eq!(res[0].map(|r| (r.before, r.after)), Some((303_104, 303_104)));
+        // newly compressed: the fresh figure counts
+        let mut t = tree(0, 1_003_520);
+        let mut e = crate::walk::Entry { flags: wof, size: 1_000_000, alloc: 303_104, mtime: 70, ..Default::default() };
+        let fresh = fresh_of(vec![("C:\\Games\\game.pak", crate::walk::single(e, "x", true))]);
+        let res = t.splice(&[(&fresh, &[(t.resolve("Games\\game.pak").unwrap(), at(&fresh, "C:\\Games\\game.pak"))])]);
+        assert_eq!(res[0].map(|r| (r.before, r.after)), Some((1_003_520, 303_104)));
+        assert_eq!(t.used(), 303_104);
+        assert!(t.node(t.resolve("Games\\game.pak").unwrap()).flags & flags::WOF != 0);
+        // same size, time and storage, but sparse: the fresh figure counts
+        e.flags = flags::SPARSE;
+        let mut t = tree(flags::SPARSE, 1_003_520);
+        let fresh = fresh_of(vec![("C:\\Games\\game.pak", crate::walk::single(e, "x", true))]);
+        t.splice(&[(&fresh, &[(t.resolve("Games\\game.pak").unwrap(), at(&fresh, "C:\\Games\\game.pak"))])]);
+        assert_eq!(t.used(), 303_104);
+    }
+
+    /// `C:\wsl\ext4.vhdx` with Ubuntu grafted, and a sibling file.
+    fn one_distro() -> Tree {
+        let mut b = TreeBuilder::new(true);
+        let root = b.push(NONE, "C:", flags::DIR | flags::FS_ROOT, 0, 0, 0);
+        b.root = root;
+        let d = b.push(root, "wsl", flags::DIR, 0, 4096, 0);
+        b.push(d, "ext4.vhdx", 0, 1 << 30, 1 << 30, 7);
+        b.push(d, "notes.txt", 0, 100, 4096, 7);
+        let mut t = b.finalize(TreeInfo { root_path: "C:\\".into(), ..Default::default() });
+        let v = t.resolve("wsl\\ext4.vhdx").unwrap();
+        let info = crate::codec::HelperInfo { total_bytes: 1 << 40, free_bytes: (1 << 40) - 20480, used_bytes: 20480, ..Default::default() };
+        t.graft(v, &crate::wsl::wrap_for_graft(linux_builder(), &info, 1 << 30, "Ubuntu"), "Ubuntu");
+        t
+    }
+
+    #[test]
+    fn splice_keeps_a_wsl_disk_inside_a_rescanned_folder() {
+        let mut t = one_distro();
+        let used = t.used();
+        let slack = slack_of(&t, t.resolve("wsl\\ext4.vhdx").unwrap());
+        let (mut w, r) = walked();
+        w.push(r, "ext4.vhdx", 0, (1 << 30) + (1 << 20), (1 << 30) + (1 << 20), 8);
+        w.push(r, "notes.txt", 0, 100, 4096, 7);
+        let fresh = fresh_of(vec![("C:\\wsl", w)]);
+        let res = t.splice(&[(&fresh, &[(t.resolve("wsl").unwrap(), at(&fresh, "C:\\wsl"))])]);
+        assert_eq!(res[0].map(|r| r.after - r.before), Some(1 << 20));
+        assert_consistent(&t);
+        assert_eq!(t.used(), used + (1 << 20));
+        let v = t.resolve("wsl\\ext4.vhdx").unwrap();
+        assert_eq!(t.grafts.len(), 1);
+        assert_eq!(t.grafts[0].container, v);
+        assert!(t.node(v).flags & flags::CONTAINER != 0);
+        assert_eq!(slack_of(&t, v), slack + (1 << 20));
+        let m = t.resolve("\\\\wsl.localhost\\Ubuntu\\home\\model.bin").unwrap();
+        assert_eq!(t.graft_of(m).map(|g| g.distro.as_str()), Some("Ubuntu"));
+        assert!(t.is_ancestor(v, m));
+        // a place inside the disk and the disk itself, in one rescan: both
+        let home = t.resolve("\\\\wsl.localhost\\Ubuntu\\home").unwrap();
+        let e = crate::walk::Entry { size: 1 << 29, alloc: 1 << 29, mtime: 9, ..Default::default() };
+        let fresh = fresh_of(vec![("C:\\wsl\\ext4.vhdx", crate::walk::single(e, "x", true)), ("/home", linux_walked(&[]))]);
+        let res = t.splice(&[(&fresh, &[(v, at(&fresh, "C:\\wsl\\ext4.vhdx")), (home, at(&fresh, "/home"))])]);
+        assert!(res.iter().all(|r| r.is_some()), "{res:?}");
+        assert_consistent(&t);
+        assert!(t.resolve("\\\\wsl.localhost\\Ubuntu\\home\\model.bin").is_none());
+        let v = t.resolve("wsl\\ext4.vhdx").unwrap();
+        let interior: u64 = t.children(v).iter().map(|&c| t.node(c)).filter(|c| c.flags & flags::SLACK == 0).map(|c| c.alloc).sum();
+        assert_eq!(slack_of(&t, v), (1 << 29) - interior);
+    }
+
+    #[test]
+    fn restat_of_a_compacted_disk_shrinks_its_slack() {
+        let mut t = one_distro();
+        let used = t.used();
+        let v = t.resolve("wsl\\ext4.vhdx").unwrap();
+        let (slack, live) = (slack_of(&t, v), t.nodes.iter().filter(|n| n.flags & flags::DELETED == 0).count());
+        let e = crate::walk::Entry { size: 700 << 20, alloc: 700 << 20, mtime: 9, ..Default::default() };
+        let fresh = fresh_of(vec![("C:\\wsl\\ext4.vhdx", crate::walk::single(e, "x", true))]);
+        let res = t.splice(&[(&fresh, &[(v, at(&fresh, "C:\\wsl\\ext4.vhdx"))])]);
+        let shrink = (1 << 30) - (700 << 20);
+        assert_eq!(res[0], Some(Spliced { before: 1 << 30, after: 700 << 20, ..Default::default() }));
+        assert_consistent(&t);
+        let v = t.resolve("wsl\\ext4.vhdx").unwrap();
+        assert_eq!((slack_of(&t, v), t.used(), t.nodes.len()), (slack - shrink, used - shrink, live));
+        assert_eq!(t.node(v).mtime, 9);
+        let m = t.resolve("\\\\wsl.localhost\\Ubuntu\\home\\model.bin").unwrap();
+        assert_eq!((t.node(m).alloc, t.graft_of(m).map(|g| g.container)), (8192, Some(v)));
+    }
+
+    #[test]
+    fn not_rescannable() {
+        let mut b = TreeBuilder::new(true);
+        let root = b.push(NONE, "C:", flags::DIR | flags::FS_ROOT, 0, 0, 0);
+        b.root = root;
+        b.push(root, "$MFT", flags::SYSTEM | flags::HIDDEN, 1 << 20, 1 << 20, 0);
+        let ext = b.push(root, "$Extend", flags::DIR, 0, 0, 0);
+        b.push(ext, "$UsnJrnl", 0, 1 << 20, 1 << 20, 0);
+        let bin = b.push(root, "$Recycle.Bin", flags::DIR, 0, 0, 0);
+        b.push(bin, "$R0.zip", 0, 1 << 20, 1 << 20, 0);
+        let orph = b.push(root, "$Orphaned files", flags::DIR | flags::VIRTUAL | flags::ORPHANS, 0, 0, 0);
+        b.push(orph, "lost.bin", 0, 1 << 20, 1 << 20, 0);
+        let bad = b.push(root, "bad\u{FFFD}name", flags::DIR, 0, 0, 0);
+        b.push(bad, "inside.txt", 0, 10, 4096, 0);
+        let d = b.push(root, "wsl", flags::DIR, 0, 0, 0);
+        b.push(d, "ext4.vhdx", 0, 1 << 30, 1 << 30, 0);
+        b.push(d, "mnt", flags::DIR | flags::MOUNT, 0, 0, 0);
+        let mut t = b.finalize(TreeInfo { root_path: "C:\\".into(), ..Default::default() });
+        let v = t.resolve("wsl\\ext4.vhdx").unwrap();
+        let mut lb = linux_builder();
+        let r = lb.root;
+        lb.push(r, "back\\slash", 0, 10, 4096, 0);
+        let info = crate::codec::HelperInfo { total_bytes: 1 << 40, free_bytes: (1 << 40) - 20480, used_bytes: 20480, ..Default::default() };
+        t.graft(v, &crate::wsl::wrap_for_graft(lb, &info, 1 << 30, "Ubuntu"), "Ubuntu");
+        let slack = t.children(v).iter().copied().find(|&c| t.node(c).flags & flags::SLACK != 0).unwrap();
+        let fs_root = t.grafts[0].fs_root;
+        let back = t.resolve_from(fs_root, &["back\\slash"]).unwrap();
+        for (n, ok) in [
+            (t.root, false),
+            (fs_root, false),
+            (slack, false),
+            (back, false),
+            (t.resolve("$MFT").unwrap(), false),
+            (t.resolve("$Extend").unwrap(), false),
+            (t.resolve("$Extend\\$UsnJrnl").unwrap(), false),
+            (t.resolve("$Orphaned files\\lost.bin").unwrap(), false),
+            (t.resolve("bad\u{FFFD}name\\inside.txt").unwrap(), false),
+            (t.resolve("wsl\\mnt").unwrap(), false),
+            (t.resolve("$Recycle.Bin\\$R0.zip").unwrap(), true),
+            (v, true),
+            (t.resolve("\\\\wsl.localhost\\Ubuntu\\home\\model.bin").unwrap(), true),
+            (t.resolve("wsl").unwrap(), true),
+        ] {
+            assert_eq!(t.rescannable(n), ok, "{}", t.path(n));
+        }
+        // and a splice leaves such places alone
+        let fresh = fresh_of(vec![]);
+        let (used, mft) = (t.used(), t.resolve("$MFT").unwrap());
+        assert_eq!(t.splice(&[(&fresh, &[(mft, None), (t.root, None)])]), vec![None, None]);
+        assert_eq!(t.used(), used);
+    }
+
+    #[test]
+    fn nested_and_unreadable_places_are_left_out() {
+        let mut t = machine(false);
+        let used = t.used();
+        let users = t.resolve("Users").unwrap();
+        let proj = t.resolve("Users\\proj").unwrap();
+        let (mut w, r) = walked();
+        w.push(r, "notes.txt", 0, 300_000, 303_104, 20);
+        let mut gone = TreeBuilder::new(true);
+        gone.root = gone.push(NONE, "x", flags::DIR | flags::FS_ROOT | flags::ERROR, 0, 0, 0);
+        let fresh = fresh_of(vec![("C:\\Users", w), ("C:\\other", gone)]);
+        let res = t.splice(&[(&fresh, &[(proj, None), (users, at(&fresh, "C:\\Users")), (t.resolve("other").unwrap(), at(&fresh, "C:\\other"))])]);
+        assert_eq!(res[0], None);
+        assert_eq!(res[2], None);
+        assert_consistent(&t);
+        assert!(t.resolve("Users\\proj").is_none());
+        assert!(t.resolve("other\\x.iso").is_some());
+        assert_eq!(t.used(), used - 126_976);
     }
 }

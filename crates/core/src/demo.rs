@@ -3,7 +3,7 @@
 
 use crate::codec::HelperInfo;
 use crate::insights::{DockerDf, Env, WslDistro};
-use crate::tree::{flags, ScanMethod, Tree, TreeBuilder, TreeInfo, NONE};
+use crate::tree::{flags, Node, ScanMethod, Tree, TreeBuilder, TreeInfo, NONE};
 
 struct Rng(u64);
 impl Rng {
@@ -36,6 +36,8 @@ struct B {
     linux: bool,
     next_key: u64,
     dirs: rustc_hash::FxHashMap<(u32, String), u32>,
+    /// The key of each file linked so far: one per file, as a scan gives.
+    links: rustc_hash::FxHashMap<u32, u64>,
 }
 
 impl B {
@@ -103,9 +105,18 @@ impl B {
         self.next_key += 1;
         self.next_key
     }
+    /// Links `b` to file `a`: a file linked into several places is one ring
+    /// of all its links, so deleting some of them frees nothing.
     fn link(&mut self, a: u32, b: u32) {
-        let k = self.key();
-        self.b.link_keys.push((a, k));
+        let k = match self.links.get(&a) {
+            Some(&k) => k,
+            None => {
+                let k = self.key();
+                self.links.insert(a, k);
+                self.b.link_keys.push((a, k));
+                k
+            }
+        };
         self.b.link_keys.push((b, k));
         self.b.nodes[a as usize].flags |= flags::HARDLINK;
         self.b.nodes[b as usize].flags |= flags::HARDLINK;
@@ -113,7 +124,7 @@ impl B {
 }
 
 fn win_tree(seed: u64) -> (Tree, u32, u32) {
-    let mut s = B { b: TreeBuilder::new(true), r: Rng(seed | 1), linux: false, next_key: 1 << 40, dirs: Default::default() };
+    let mut s = B { b: TreeBuilder::new(true), r: Rng(seed | 1), linux: false, next_key: 1 << 40, dirs: Default::default(), links: Default::default() };
     let root = s.b.push(NONE, "C:", flags::DIR | flags::FS_ROOT, 0, 0, NOW);
     s.b.root = root;
     let sysf = flags::SYSTEM | flags::HIDDEN;
@@ -589,6 +600,18 @@ fn win_tree(seed: u64) -> (Tree, u32, u32) {
             s.many(vsix, 40, &[""], 2 * MB, 60 * MB, (2, 200));
         }
     }
+    // duplicates (fixed sizes and dates, no random draws, so nothing above moves): a
+    // second ISO (a third is in WSL), a thesis backed up whole and one recording of it,
+    // also shared from OneDrive (kept on this device: synced, the copy cleaning keeps)
+    let isos = s.path(home, "Documents\\ISOs");
+    s.fl(isos, "ubuntu-24.04.2-desktop-amd64.iso", (6.1 * GB as f64) as u64, 420, 0);
+    let th = s.path(home, "Documents\\Thesis 2023");
+    thesis(&mut s, th);
+    let th = s.path(home, "Documents\\Backup\\Thesis 2023");
+    thesis(&mut s, th);
+    s.fl(dl, "interview-01.wav", 182 * MB, 650, 0);
+    let odr = s.dir(od, "Recordings");
+    s.fl(odr, "interview-01.wav", 182 * MB, 400, flags::REPARSE | flags::SYNCED);
     let t = s.b.finalize(TreeInfo {
         label: "C:".into(),
         root_path: "C:\\".into(),
@@ -605,8 +628,23 @@ fn win_tree(seed: u64) -> (Tree, u32, u32) {
     (t, vhdx, 0)
 }
 
+/// A thesis folder with fixed contents (two copies make a duplicate folder).
+fn thesis(s: &mut B, d: u32) {
+    let iv = s.dir(d, "interviews");
+    for (i, mb) in [182u64, 164, 201].into_iter().enumerate() {
+        s.fl(iv, &format!("interview-0{}.wav", i + 1), mb * MB, 650, 0);
+    }
+    s.fl(d, "survey-data.parquet", 48 * MB, 650, 0);
+    s.fl(d, "thesis.docx", 4 * MB, 650, 0);
+    s.fl(d, "thesis.pdf", 7 * MB, 650, 0);
+    let fig = s.dir(d, "figures");
+    for i in 0..24u64 {
+        s.fl(fig, &format!("fig{i:02}.png"), 150_000 + i * 9_000, 650, 0);
+    }
+}
+
 fn linux_tree(seed: u64) -> (TreeBuilder, HelperInfo) {
-    let mut s = B { b: TreeBuilder::new(false), r: Rng(seed.wrapping_mul(7) | 1), linux: true, next_key: 1 << 50, dirs: Default::default() };
+    let mut s = B { b: TreeBuilder::new(false), r: Rng(seed.wrapping_mul(7) | 1), linux: true, next_key: 1 << 50, dirs: Default::default(), links: Default::default() };
     let root = s.b.push(NONE, "/", flags::DIR | flags::FS_ROOT, 0, 4096, NOW);
     s.b.root = root;
     let usr = s.dir(root, "usr");
@@ -721,6 +759,9 @@ fn linux_tree(seed: u64) -> (TreeBuilder, HelperInfo) {
     s.many(tr, 30, &["zip", "tar", "log"], MB, 300 * MB, (10, 200));
     let rt = s.dir(root, "root");
     s.many(rt, 10, &["log", "sh"], 100, 50_000, (10, 300));
+    // the third copy of the ISO in Windows' Downloads and Documents
+    let isos = s.path(home, "isos");
+    s.fl(isos, "ubuntu-24.04.2-desktop-amd64.iso", (6.1 * GB as f64) as u64, 30, 0);
     let files_alloc: u64 = s.b.nodes.iter().map(|n| n.alloc).sum();
     let used = files_alloc + 1900 * MB;
     let total = 1024 * GB;
@@ -750,6 +791,11 @@ fn linux_tree(seed: u64) -> (TreeBuilder, HelperInfo) {
     (s.b, info)
 }
 
+/// Used space no file accounts for, as a real scan without full access shows it.
+fn add_unaccounted(t: &mut Tree) {
+    t.add_virtual_child(t.root, "Unaccounted space", flags::UNACCOUNTED, 0, 9 * GB);
+}
+
 /// Builds the demo C: drive with a grafted Ubuntu disk, and a matching Env.
 pub fn build(seed: u64) -> (Tree, Env) {
     let (mut t, vhdx, _) = win_tree(seed);
@@ -757,6 +803,7 @@ pub fn build(seed: u64) -> (Tree, Env) {
     let vhdx_alloc = t.node(vhdx).alloc;
     let inner = crate::wsl::wrap_for_graft(lb, &info, vhdx_alloc, "Ubuntu-24.04");
     t.graft(vhdx, &inner, "Ubuntu-24.04");
+    add_unaccounted(&mut t);
     let used = t.used();
     t.info.free_bytes = t.info.total_bytes.saturating_sub(used);
     t.add_virtual_child(t.root, "Free space", flags::FREE, 0, t.info.free_bytes);
@@ -816,13 +863,202 @@ pub fn scan_parts(seed: u64) -> (Tree, Tree) {
     let (mut t, vhdx, _) = win_tree(seed);
     let (lb, info) = linux_tree(seed);
     let inner = crate::wsl::wrap_for_graft(lb, &info, t.node(vhdx).alloc, "Ubuntu-24.04");
+    add_unaccounted(&mut t);
     t.info.free_bytes = t.info.total_bytes.saturating_sub(t.used());
     t.add_virtual_child(t.root, "Free space", flags::FREE, 0, t.info.free_bytes);
     (t, inner)
 }
 
+/// The Ubuntu disk's interior as looking inside it again returns it: its
+/// unused space is left to the graft, which measures it against the disk file
+/// as the tree has it now (a compacted disk has none).
+pub fn wsl_interior(seed: u64) -> Tree {
+    let (lb, info) = linux_tree(seed);
+    crate::wsl::wrap_for_graft(lb, &info, 0, "Ubuntu-24.04")
+}
+
+/// The demo machine as a rescan of `paths` finds it now (the shape of a real
+/// rescan, see `Tree::splice`: one child of the root per place, named by its
+/// path, none for a place that is gone): each place as the tree has it, with
+/// what the demo's cleaning commands would have done (see `shows`): Docker's
+/// disk compacted, the component store's older superseded backups removed, uv
+/// caches pruned, conda's package tarballs removed, WSL disks compacted. Doing
+/// it twice changes nothing more.
+pub fn rescan(t: &Tree, paths: &[String]) -> Tree {
+    let mut b = TreeBuilder::new(!t.info.linux);
+    let root = b.push(NONE, "", flags::DIR, 0, 0, 0);
+    b.root = root;
+    let mut effect = |t: &Tree, id: u32, nd: &mut Node| {
+        let name = t.name_bytes(id);
+        if t.node(id).flags & flags::CONTAINER != 0 {
+            let slack: u64 = t.children(id).iter().map(|&c| t.node(c)).filter(|c| c.flags & (flags::SLACK | flags::DELETED) == flags::SLACK).map(|c| c.alloc).sum();
+            nd.alloc = nd.alloc.saturating_sub(slack);
+            nd.size = nd.size.saturating_sub(slack);
+        } else if !nd.is_dir() && name.eq_ignore_ascii_case(b"docker_data.vhdx") {
+            let compacted = 29 * GB + 700 * MB;
+            nd.alloc = nd.alloc.min(compacted);
+            nd.size = nd.size.min(compacted);
+        } else if !nd.is_dir() {
+            return outlives_commands(t, id, nd.mtime);
+        }
+        true
+    };
+    for p in paths {
+        if let Some(n) = t.resolve(p) {
+            t.copy_into(n, &mut b, root, p, &mut effect);
+        }
+    }
+    b.finalize(TreeInfo { label: "rescan".into(), linux: t.info.linux, ..Default::default() })
+}
+
+/// Docker's figures as `docker system df` gives them once the demo's
+/// cleaning commands ran (see `rescan`): nothing reclaimable is left.
+pub fn docker_pruned(df: &DockerDf) -> DockerDf {
+    DockerDf {
+        images: df.images.saturating_sub(df.images_reclaimable),
+        images_reclaimable: 0,
+        containers: df.containers.saturating_sub(df.containers_reclaimable),
+        containers_reclaimable: 0,
+        volumes: df.volumes.saturating_sub(df.volumes_reclaimable),
+        volumes_reclaimable: 0,
+        build_cache: df.build_cache.saturating_sub(df.build_cache_reclaimable),
+        build_cache_reclaimable: 0,
+    }
+}
+
+/// Whether a rescan of the demo shows what command `cmd` would have done (see
+/// `rescan`): compacting a disk, DISM's component cleanup, `uv cache prune`
+/// and `conda clean`. Others change nothing it shows: a listing frees nothing,
+/// and what a prune frees inside Docker's disk leaves the disk file as it is.
+pub fn shows(cmd: &str) -> bool {
+    let c = cmd.to_ascii_lowercase();
+    ["compact vdisk", "fstrim", "/startcomponentcleanup", "uv cache prune", "conda clean"].iter().any(|k| c.contains(k))
+}
+
+/// Whether file `id` outlives the demo's cleaning commands: `uv cache prune`
+/// takes what uv has not used for two months, `conda clean` the package
+/// tarballs, DISM the component store's backups older than ten months.
+fn outlives_commands(t: &Tree, id: u32, mtime: u32) -> bool {
+    let name = t.name_bytes(id);
+    let mut below: &[u8] = b"";
+    for a in t.ancestors(id) {
+        let nm = t.name_bytes(a);
+        let is = |dir: &[u8], sub: &[u8]| nm.eq_ignore_ascii_case(dir) && below.eq_ignore_ascii_case(sub);
+        // uv\cache (Windows), .cache/uv (Linux)
+        if is(b"uv", b"cache") || (nm == b".cache" && below == b"uv") {
+            return mtime >= NOW - 60 * DAY;
+        }
+        if [&b"miniconda3"[..], b"anaconda3", b"miniforge3", b".conda"].iter().any(|d| is(d, b"pkgs")) {
+            return !(name.ends_with(b".conda") || name.ends_with(b".tar.bz2"));
+        }
+        if is(b"WinSxS", b"Backup") {
+            return mtime >= NOW - 300 * DAY;
+        }
+        below = nm;
+    }
+    true
+}
+
 #[cfg(test)]
 mod tests {
+    use super::*;
+    use crate::tree::{assert_consistent, Spliced};
+
+    /// Rescans `paths` of the demo the way the app does and splices the result in.
+    fn rescan_paths(t: &mut Tree, paths: &[&str]) -> Vec<Spliced> {
+        let paths: Vec<String> = paths.iter().map(|p| p.to_string()).collect();
+        let fresh = rescan(t, &paths);
+        let pairs: Vec<(u32, Option<u32>)> = paths.iter().map(|p| (t.resolve(p).unwrap(), fresh.find_child_exact(fresh.root, p))).collect();
+        let res = t.splice(&[(&fresh, &pairs)]);
+        assert_consistent(t);
+        res.into_iter().map(|r| r.expect("spliced")).collect()
+    }
+
+    fn slack(t: &Tree, disk: &str) -> u64 {
+        let d = t.resolve(disk).unwrap();
+        t.children(d).iter().map(|&c| t.node(c)).filter(|c| c.flags & flags::SLACK != 0).map(|c| c.alloc).sum()
+    }
+
+    #[test]
+    fn rescans_show_what_the_cleaning_commands_did() {
+        const SXS: &str = "C:\\Windows\\WinSxS";
+        const DOCKER: &str = "C:\\Users\\sam\\AppData\\Local\\Docker\\wsl\\disk\\docker_data.vhdx";
+        const DOCS: &str = "C:\\Users\\sam\\Documents";
+        const UV_WIN: &str = "C:\\Users\\sam\\AppData\\Local\\uv\\cache";
+        const UV_WSL: &str = "\\\\wsl.localhost\\Ubuntu-24.04\\home\\sam\\.cache\\uv";
+        const CONDA: &str = "\\\\wsl.localhost\\Ubuntu-24.04\\home\\sam\\miniconda3\\pkgs";
+        let (mut t, env) = build(42);
+        let vhdx = env.wsl[0].vhdx.as_str();
+        let used = t.used();
+        // the component store loses its older superseded backups, not its links into System32
+        let backup = t.resolve("C:\\Windows\\WinSxS\\Backup").unwrap();
+        let old: u64 = t.children(backup).iter().map(|&c| t.node(c)).filter(|c| c.mtime < NOW - 300 * DAY).map(|c| c.alloc).sum();
+        assert!(old > 0 && old < t.node(backup).alloc);
+        let r = rescan_paths(&mut t, &[SXS]);
+        assert_eq!(r[0].before - r[0].after, old);
+        assert_eq!(t.used(), used - old);
+        let used = t.used();
+        let r = rescan_paths(&mut t, &[DOCKER]);
+        assert_eq!((r[0].before, r[0].after), (64 * GB + 300 * MB, 29 * GB + 700 * MB));
+        assert_eq!(t.used(), used - r[0].before + r[0].after);
+        let r = rescan_paths(&mut t, &[DOCS]);
+        assert_eq!(r[0].before, r[0].after);
+        // uv caches on both sides: pruned; inside the disk the bytes become unused space
+        let (used, unused) = (t.used(), slack(&t, vhdx));
+        let r = rescan_paths(&mut t, &[UV_WIN, UV_WSL]);
+        assert!(r.iter().all(|r| r.after < r.before && r.linked == 0), "{r:?}");
+        assert_eq!(t.used(), used - (r[0].before - r[0].after));
+        assert_eq!(slack(&t, vhdx), unused + r[1].before - r[1].after);
+        // conda's tarballs go, the extracted packages stay
+        let unused = slack(&t, vhdx);
+        let r = rescan_paths(&mut t, &[CONDA]);
+        assert!(r[0].after < r[0].before && r[0].after > r[0].before / 2, "{r:?}");
+        assert_eq!(slack(&t, vhdx), unused + r[0].before - r[0].after);
+        // the WSL disk compacted: no unused space left inside
+        let (used, unused) = (t.used(), slack(&t, vhdx));
+        assert!(unused > 0);
+        let r = rescan_paths(&mut t, &[vhdx]);
+        assert_eq!(r[0].before - r[0].after, unused);
+        assert_eq!((t.used(), slack(&t, vhdx)), (used - unused, 0));
+        // a second time nothing changes
+        let (used, nodes) = (t.used(), t.nodes.len());
+        let r = rescan_paths(&mut t, &[SXS, DOCKER, DOCS, UV_WIN, UV_WSL, CONDA, vhdx]);
+        assert!(r.iter().all(|r| r.before == r.after), "{r:?}");
+        assert_eq!((t.used(), t.nodes.len()), (used, nodes));
+    }
+
+    #[test]
+    fn rescans_show_what_some_commands_do() {
+        let (mut t, env) = build(42);
+        let compact = crate::insights::compact_script("Ubuntu-24.04", &env.wsl[0].vhdx);
+        for c in [
+            compact.as_str(),
+            "Dism.exe /Online /Cleanup-Image /StartComponentCleanup",
+            "uv cache prune --cache-dir '/home/sam/.cache/uv'",
+            "CONDA_PKGS_DIRS=x conda clean --all -y",
+        ] {
+            assert!(shows(c), "{c}");
+        }
+        for c in ["docker system df -v", "docker builder prune -f", "hf cache ls", "pnpm store prune --store-dir x", "uv cache clean"] {
+            assert!(!shows(c), "{c}");
+        }
+        // the places of the others, a rescan finds as they were
+        let (used, files) = (t.used(), t.node(t.root).files);
+        let r = rescan_paths(&mut t, &["C:\\Users\\sam\\.pnpm-store", "C:\\Users\\sam\\npm-cache", "\\\\wsl.localhost\\Ubuntu-24.04\\home\\sam\\.cache\\huggingface"]);
+        assert!(r.iter().all(|r| r.before == r.after), "{r:?}");
+        assert_eq!((t.used(), t.node(t.root).files), (used, files));
+    }
+
+    #[test]
+    fn pruned_docker_has_nothing_reclaimable() {
+        let df = build(42).1.docker.expect("demo docker");
+        let p = docker_pruned(&df);
+        assert_eq!((p.images, p.build_cache, p.volumes), (df.images - df.images_reclaimable, 0, df.volumes - df.volumes_reclaimable));
+        assert_eq!(p.images_reclaimable + p.containers_reclaimable + p.volumes_reclaimable + p.build_cache_reclaimable, 0);
+        let again = docker_pruned(&p);
+        assert_eq!((again.images, again.containers, again.volumes, again.build_cache), (p.images, p.containers, p.volumes, p.build_cache));
+    }
+
     #[test]
     fn scan_parts_grafted_are_the_demo() {
         let (full, env) = super::build(42);
@@ -833,5 +1069,35 @@ mod tests {
         assert_eq!((t.used(), t.node(t.root).files, t.info.free_bytes), (full.used(), full.node(full.root).files, full.info.free_bytes));
         let home = "\\\\wsl.localhost\\Ubuntu-24.04\\home\\sam";
         assert_eq!(t.resolve(home).map(|n| t.node(n).alloc), full.resolve(home).map(|n| full.node(n).alloc));
+        // looked inside again: the same, and after compacting the disk no unused space comes back
+        let mut again = full.clone();
+        let disk = again.resolve(&env.wsl[0].vhdx).unwrap();
+        again.graft(disk, &super::wsl_interior(42), "Ubuntu-24.04");
+        assert_eq!((again.used(), again.node(again.root).files), (full.used(), full.node(full.root).files));
+        let disk = again.resolve(&env.wsl[0].vhdx).unwrap();
+        let fresh = super::rescan(&again, &[env.wsl[0].vhdx.clone()]);
+        again.splice(&[(&fresh, &[(disk, fresh.find_child_exact(fresh.root, &env.wsl[0].vhdx))])]);
+        let disk = again.resolve(&env.wsl[0].vhdx).unwrap();
+        again.graft(disk, &super::wsl_interior(42), "Ubuntu-24.04");
+        let disk = again.resolve(&env.wsl[0].vhdx).unwrap();
+        let inside: u64 = again.children(disk).iter().map(|&c| again.node(c)).filter(|c| c.flags & flags::DELETED == 0).map(|c| c.alloc).sum();
+        assert_eq!(inside, again.node(disk).alloc);
+    }
+
+    #[test]
+    fn a_file_linked_into_several_places_is_freed_with_its_last_link() {
+        let (mut t, _) = super::build(42);
+        let cache = t.resolve("C:\\Users\\sam\\AppData\\Local\\uv\\cache").unwrap();
+        let envs = ["vision-lab", "pose-coach", "pdf-pipeline", "voice-agent", "wakeword-satellite", "photogrammetry-rack"];
+        let envs: Vec<u32> = envs.iter().map(|p| t.resolve(&format!("C:\\Users\\sam\\code\\{p}\\.venv")).unwrap()).collect();
+        let (cache_alone, alone): (u64, Vec<u64>) = (t.exclusive_alloc(cache), envs.iter().map(|&v| t.exclusive_alloc(v)).collect());
+        // the torch libraries of the cache are in every environment: they go
+        // with the last of their links, whichever that is
+        let mut got = t.remove_subtree(cache);
+        for &v in &envs[1..] {
+            got += t.remove_subtree(v);
+        }
+        assert_eq!(got, cache_alone + alone[1..].iter().sum::<u64>());
+        assert_eq!(t.remove_subtree(envs[0]), alone[0] + 3100 * super::MB);
     }
 }

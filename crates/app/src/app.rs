@@ -23,9 +23,13 @@ pub enum Msg {
     Scanned(usize, Result<Tree, String>),
     WslScanned(String, Result<Tree, String>),
     /// A mutation batch finished: (volume, gen it started from, new tree,
-    /// whether an existing graft was replaced (which can hand out old ids
-    /// again), whether it applied a cleanup).
-    Mutated(usize, u64, Tree, bool, bool),
+    /// whether node ids may have changed (a graft replaced, a splice), whether
+    /// it applied a cleanup, what rescans changed per place).
+    Mutated(usize, u64, Tree, bool, bool, Vec<crate::rescan::Effect>),
+    /// Places scanned again: (volume, job id, what was found, places that
+    /// could not be read (path, why), the drive's (total, free) after,
+    /// Docker's figures read with them).
+    Rescanned(usize, u64, Vec<RescanPart>, Vec<(String, String)>, Option<(u64, u64)>, Option<DockerDf>),
     Analyzed(usize, u64, Analysis),
     Treemap(TmKey, Rendered),
     Search(u64, Vec<(usize, Results)>),
@@ -35,12 +39,14 @@ pub enum Msg {
     Games(Vec<insights::Game>),
     /// (volume, growth, its baseline snapshot, request number: only the latest counts)
     Growth(usize, Option<Growth>, Option<Arc<history::Snapshot>>, u64),
-    Dupes(usize, u64, Vec<strata_core::dupes::DupGroup>),
+    Dupes(usize, u64, strata_core::dupes::DupIndex),
     Picked(String),
     /// File-type totals for the Types tab: (vol, gen, location), per kind, per extension.
     TypeStats((usize, u64, u32), Vec<(strata_core::kind::Kind, u64, u64)>, Vec<(String, u64, u64)>),
     /// Freed-if-deleted and age buckets for the Details tab.
-    DetailStats((usize, u64, u32), Option<u64>, [u64; 6]),
+    DetailStats((usize, u64, u32), Option<u64>, [u64; 7]),
+    /// A report was written: (its title, the file or why not).
+    Report(&'static str, Result<std::path::PathBuf, String>),
 }
 
 /// Deferred UI actions, applied after drawing.
@@ -50,6 +56,8 @@ pub enum Act {
     MultiToggle(usize, u32),
     /// Shift-click: select the rows between the anchor and this node.
     MultiRange(usize, u32),
+    /// Ctrl/Shift-click on insight rows, after its Select: the marked nodes and the Shift anchor.
+    Mark(usize, Vec<u32>, u32),
     Zoom(usize, u32, Option<Rect>),
     ZoomOut,
     Back,
@@ -57,18 +65,23 @@ pub enum Act {
     Toggle(usize, u32),
     SetVolume(usize),
     Rescan(usize),
+    /// Scan only these places of a volume again (by path).
+    RescanItems(usize, Vec<String>),
     Cancel(usize),
+    CancelRescan(usize),
     ScanWsl(String),
     Clean(CleanPlan),
-    /// Asks before running an insight's command: (title, command).
-    RunCmd(String, Cmd),
+    /// Asks before running an insight's command: (title, command, the places it
+    /// works on, offered for a rescan once it ran).
+    RunCmd(String, Cmd, Vec<String>),
     Copy(String),
     Explorer(String),
     Open(String),
     Terminal(String),
     WslShell(String, String),
     Properties(String),
-    Exclude(String),
+    /// Paths to leave out of insights: one item, or every marked one.
+    Exclude(Vec<String>),
     Delete(usize, Vec<u32>, bool),
     ScanFolder,
     ScanPath(String),
@@ -80,6 +93,8 @@ pub enum Act {
     ExpandWithin(usize, u32),
     /// Collapse a folder and everything below it; on the root, collapse all.
     CollapseWithin(usize, u32),
+    /// Write an inventory report of a folder, a volume or the system.
+    Report(crate::report::ReportScope),
 }
 
 pub struct Opts {
@@ -123,7 +138,7 @@ pub struct StrataApp {
     pub(crate) item_sel: FxHashMap<(usize, u64, u32, u64), bool>,
     pub(crate) types_cache: Option<((usize, u64, u32), Vec<(strata_core::kind::Kind, u64, u64)>, Vec<(String, u64, u64)>)>,
     /// Freed-if-deleted size and age buckets of the node shown in Details.
-    pub(crate) details_cache: Option<((usize, u64, u32), Option<u64>, [u64; 6])>,
+    pub(crate) details_cache: Option<((usize, u64, u32), Option<u64>, [u64; 7])>,
     /// Stats jobs in flight, so each is requested once.
     pub(crate) types_pending: Option<(usize, u64, u32)>,
     pub(crate) details_pending: Option<(usize, u64, u32)>,
@@ -148,27 +163,25 @@ pub struct StrataApp {
     pub(crate) cleanlog: crate::cleanlog::History,
     /// Clean mode picked per insight item (see `insights::Item::mode`), keyed like `item_sel`; absent means 0, the item's own.
     pub(crate) item_mode: FxHashMap<(usize, u64, u32, u64), usize>,
+    /// A report is being written (one at a time).
+    pub(crate) report_busy: bool,
+    /// Number of the latest rescan started (see `Volume::rescan`).
+    pub(crate) rescan_seq: u64,
+    /// Places a cleanup's commands work on, offered for a rescan in the status
+    /// bar once its dialog is closed: (volume, path).
+    pub(crate) rescan_offer: Vec<(usize, String)>,
 }
 
 /// Limits of "Expand all within", so a click on a drive root stays quick.
 const EXPAND_MAX_DIRS: usize = 5_000;
 const EXPAND_MAX_ROWS: usize = 100_000;
 
-/// Normalized rect of `n` (or its closest ancestor drawn) in a layout.
+/// Normalized rect of `n` in a layout: its tile, or where it is inside a
+/// folder tile or among the small items.
 pub(crate) fn node_uv(l: &crate::treemap::Layout, t: &Tree, n: u32) -> Option<Rect> {
-    let mut x = Some(n);
-    while let Some(c) = x {
-        if c == l.root_node {
-            return None;
-        }
-        if let Some(i) = l.find_node(c).filter(|&i| i != 0) {
-            let r = &l.items[i].r;
-            let (w, h) = (l.w as f32, l.h as f32);
-            return Some(Rect::from_min_max(pos2(r.x0 / w, r.y0 / h), pos2(r.x1 / w, r.y1 / h)));
-        }
-        x = t.parent(c);
-    }
-    None
+    let (r, _) = l.locate(t, n)?;
+    let (w, h) = (l.w as f32, l.h as f32);
+    Some(Rect::from_min_max(pos2(r.x0 / w, r.y0 / h), pos2(r.x1 / w, r.y1 / h)))
 }
 
 pub fn now_min() -> u32 {
@@ -246,6 +259,9 @@ impl StrataApp {
             scope_cache: None,
             cleanlog: crate::cleanlog::History::new(opts.demo),
             item_mode: FxHashMap::default(),
+            report_busy: false,
+            rescan_seq: 0,
+            rescan_offer: Vec::new(),
         };
         if let Some(h) = app.hwnd {
             platform::set_dark_titlebar(h, dark);
@@ -329,13 +345,14 @@ impl StrataApp {
         self.distros = env.wsl.clone();
         self.docker = env.docker.clone();
         // a consistent "three days ago": every folder on the way to a change was smaller by it
+        // (for the WSL disk the file itself, so the disk and its folder grew together)
         let snap_now = history::take(&tree, "demo", 0, 32 << 20);
         let mut old = snap_now.clone();
         old.ts = fmt::now_secs() - 3 * 86400;
         const GB: u64 = 1 << 30;
         let changes: [(&str, u64); 5] = [
             ("c:\\users\\sam\\.cache\\huggingface\\hub", 16 * GB),
-            ("c:\\users\\sam\\appdata\\local\\packages\\canonicalgrouplimited.ubuntu24.04lts_79rhkp1fndgsc\\localstate", 9 * GB),
+            ("c:\\users\\sam\\appdata\\local\\packages\\canonicalgrouplimited.ubuntu24.04lts_79rhkp1fndgsc\\localstate\\ext4.vhdx", 9 * GB),
             ("c:\\users\\sam\\code\\trace2sdk\\target", 5 * GB),
             ("c:\\users\\sam\\appdata\\local\\temp", 3 * GB),
             ("c:\\users\\sam\\downloads", 2 * GB),
@@ -363,6 +380,16 @@ impl StrataApp {
         t.info.method = strata_core::tree::ScanMethod::Mft;
         self.vols.push(v);
         self.install_tree(0, t, false);
+    }
+
+    /// F5: the whole volume scanned again, its WSL distros looked inside again.
+    pub(crate) fn rescan_volume(&mut self, i: usize) {
+        if self.demo {
+            self.rescan_demo(i);
+        } else {
+            self.vols[i].rescan_wsl = true;
+            self.start_scan(i);
+        }
     }
 
     /// F5 on the demo: the same machine scanned again, with its WSL disk
@@ -433,8 +460,8 @@ impl StrataApp {
     /// Scans inside a distro. Independent of the Windows scans: it starts as
     /// soon as the distros are known, and the result is grafted into whichever
     /// volume holds the distro's disk.
-    fn start_wsl_scan(&mut self, distro: String) {
-        if self.wsl_state.get(&distro).is_some_and(|s| s.busy()) || self.demo {
+    pub(crate) fn start_wsl_scan(&mut self, distro: String) {
+        if self.wsl_state.get(&distro).is_some_and(|s| s.busy()) {
             return;
         }
         let prog = Arc::new(Progress::default());
@@ -442,6 +469,15 @@ impl StrataApp {
         self.sync_slots();
         let tx = self.tx.clone();
         let ctx = self.ctx.clone();
+        if self.demo {
+            // the demo's disk as a scan inside it returns it, a moment later
+            std::thread::spawn(move || {
+                std::thread::sleep(std::time::Duration::from_millis(1500));
+                let _ = tx.send(Msg::WslScanned(distro, Ok(strata_core::demo::wsl_interior(42))));
+                ctx.request_repaint();
+            });
+            return;
+        }
         std::thread::Builder::new()
             .name(format!("wsl-{distro}"))
             .spawn(move || {
@@ -509,7 +545,7 @@ impl StrataApp {
 
     /// Applies queued tree changes for volume `vi` on a worker thread, so a
     /// 2M-node clone and graft never stalls a frame.
-    fn pump(&mut self, vi: usize) {
+    pub(crate) fn pump(&mut self, vi: usize) {
         let v = &mut self.vols[vi];
         if v.mutating || v.queue.is_empty() {
             return;
@@ -528,35 +564,13 @@ impl StrataApp {
             .spawn(move || {
                 let work = std::panic::AssertUnwindSafe(move || {
                     let mut t = Arc::try_unwrap(tree).unwrap_or_else(|a| (*a).clone());
-                    // a re-graft can hand out the ids of the old interior again
-                    let mut regrafted = false;
-                    let mut cleaned = false;
-                    for m in batch {
-                        match m {
-                            Mutation::Graft { distro, vhdx, inner } => {
-                                if let Some(c) = t.resolve(&vhdx) {
-                                    regrafted |= t.grafts.iter().any(|g| g.container == c);
-                                    t.graft(c, &inner, &distro);
-                                }
-                            }
-                            Mutation::Clean { removed, gen: from, sid, free } => {
-                                cleaned = true;
-                                // ids hold only for the tree the plan ran against; a newer one is matched by path
-                                let removed: Vec<(u32, Dest)> = if from == gen && !regrafted {
-                                    removed.into_iter().map(|(n, _, d)| (n, d)).collect()
-                                } else {
-                                    removed.into_iter().filter_map(|(_, p, d)| t.resolve(&p).map(|n| (n, d))).collect()
-                                };
-                                apply_clean(&mut t, &removed, sid.as_deref(), free)
-                            }
-                        }
-                    }
-                    (t, regrafted, cleaned)
+                    let (regrafted, cleaned, spliced) = apply_batch(&mut t, batch, gen);
+                    (t, regrafted, cleaned, spliced)
                 });
                 // a batch that fails leaves the shown tree as it is and frees the queue
                 let msg = match std::panic::catch_unwind(work) {
-                    Ok((t, regrafted, cleaned)) => Msg::Mutated(vi, gen, t, regrafted, cleaned),
-                    Err(_) => Msg::Mutated(vi, u64::MAX, Tree::default(), true, false),
+                    Ok((t, regrafted, cleaned, spliced)) => Msg::Mutated(vi, gen, t, regrafted, cleaned, spliced),
+                    Err(_) => Msg::Mutated(vi, u64::MAX, Tree::default(), true, false, Vec::new()),
                 };
                 let _ = tx.send(msg);
                 ctx.request_repaint();
@@ -573,6 +587,26 @@ impl StrataApp {
             self.vols[i].analysis_dirty = true;
             return;
         }
+        let env = self.analysis_env(i);
+        self.vols[i].analyzing = true;
+        let gen = self.vols[i].gen;
+        let tx = self.tx.clone();
+        let ctx = self.ctx.clone();
+        let dupes = self.vols[i].dupes.clone();
+        rayon::spawn(move || {
+            let mut a = insights::analyze(&tree, &env);
+            // duplicates are found after the first analysis; their cards join the next ones
+            if let Some(d) = &dupes {
+                strata_core::dupes::add_cards(&tree, d, &env, &mut a);
+            }
+            let _ = tx.send(Msg::Analyzed(i, gen, a));
+            ctx.request_repaint();
+        });
+    }
+
+    /// What the insights of volume `i` are computed with: this machine (or the
+    /// demo's) and the user's settings.
+    pub(crate) fn analysis_env(&self, i: usize) -> Env {
         let mut env = if self.vols[i].kind == VolKind::Demo { self.vols[i].env.clone() } else { Env::default() };
         if self.vols[i].kind != VolKind::Demo {
             env.now = now_min();
@@ -587,15 +621,13 @@ impl StrataApp {
         env.min_bytes = self.settings.min_insight_mb << 20;
         env.wsl_cards = self.settings.wsl_cards;
         env.excluded = self.settings.excluded.iter().map(|s| s.to_ascii_lowercase()).collect();
-        self.vols[i].analyzing = true;
-        let gen = self.vols[i].gen;
-        let tx = self.tx.clone();
-        let ctx = self.ctx.clone();
-        rayon::spawn(move || {
-            let a = insights::analyze(&tree, &env);
-            let _ = tx.send(Msg::Analyzed(i, gen, a));
-            ctx.request_repaint();
-        });
+        env
+    }
+
+    /// Whether volume `i` is idle with a tree whose duplicates were not looked for yet.
+    fn dupes_due(&self, i: usize) -> bool {
+        let v = &self.vols[i];
+        v.dupes_gen != v.gen && !v.dupes_running && !v.wsl.iter().any(|s| s.state.busy()) && !v.scan.busy() && !v.mutating && v.queue.is_empty() && !v.analysis_dirty
     }
 
     fn start_dupes(&mut self, i: usize) {
@@ -613,9 +645,15 @@ impl StrataApp {
         std::thread::Builder::new()
             .name("dupes".into())
             .spawn(move || {
-                let groups = strata_core::dupes::size_groups(&tree, 32 << 20, 6000);
-                let out = if demo { strata_core::dupes::by_name_and_size(&tree, &groups) } else { crate::cleanup::find_duplicates(&tree, &groups, &cancel) };
-                let _ = tx.send(Msg::Dupes(i, gen, out));
+                use strata_core::dupes;
+                let groups = dupes::size_groups(&tree, 32 << 20, 6000);
+                let folders = dupes::folder_groups(&tree, 32 << 20, 100_000);
+                let (files, dirs) = if demo {
+                    (dupes::by_name_and_size(&tree, &groups), dupes::folders_by_name(&tree, &folders))
+                } else {
+                    crate::cleanup::find_duplicates(&tree, &groups, &folders, &cancel)
+                };
+                let _ = tx.send(Msg::Dupes(i, gen, dupes::index(&tree, &files, &dirs)));
                 ctx.request_repaint();
             })
             .ok();
@@ -661,8 +699,11 @@ impl StrataApp {
         v.cleanup = Arc::new(FxHashMap::default());
         v.dupes = None;
         v.dupes_gen = 0;
-        // changes queued for the previous tree no longer apply
+        // changes queued for the previous tree no longer apply, and a full scan covers a rescan
         v.queue.clear();
+        if let Some(r) = v.rescan.take() {
+            r.prog.cancel.store(true, Ordering::Relaxed);
+        }
         v.dupes_cancel.store(true, Ordering::Relaxed);
         self.forget_ids(i);
         let v = &mut self.vols[i];
@@ -679,6 +720,8 @@ impl StrataApp {
             self.run_analysis(i);
         }
         if from_scan {
+            // a full scan shows what the commands did
+            self.rescan_offer.retain(|p| p.0 != i);
             // snapshot once the WSL interiors are in, so their growth is attributed inside them
             let waiting = self.vols[i].mutating || self.vols[i].wsl.iter().any(|s| s.state.busy()) || self.awaits_distros();
             if waiting {
@@ -691,7 +734,7 @@ impl StrataApp {
     }
 
     /// Forgets what the view still waits to put back once no more tree changes are coming.
-    fn settle(&mut self, i: usize) {
+    pub(crate) fn settle(&mut self, i: usize) {
         if !self.vols[i].awaits_changes() {
             self.vols[i].view.restore = None;
         }
@@ -919,8 +962,11 @@ impl StrataApp {
                         self.toast(format!("WSL {distro}: {e}"), false);
                     }
                 },
-                Msg::Mutated(i, gen, t, regrafted, cleaned) => {
+                Msg::Mutated(i, gen, t, regrafted, cleaned, spliced) => {
                     self.vols[i].mutating = false;
+                    if gen == u64::MAX {
+                        self.toast(format!("Could not update the tree of {}; F5 scans it again", self.vols[i].name), false);
+                    }
                     let applied = self.vols[i].gen == gen && self.vols[i].tree.is_some();
                     if applied {
                         let scope = self.side_scope(i);
@@ -928,6 +974,12 @@ impl StrataApp {
                             self.keep_search_pick(i, &old);
                         }
                         let v = &mut self.vols[i];
+                        if regrafted {
+                            // the disk files may have other ids now
+                            for s in v.wsl.iter_mut() {
+                                s.container = t.resolve(&s.distro.vhdx);
+                            }
+                        }
                         let grafted = regrafted || v.tree.as_ref().is_some_and(|o| o.grafts.len() != t.grafts.len());
                         if let Some(old) = v.tree.take() {
                             // grafts append and cleaning only marks nodes; a re-graft can reuse ids
@@ -950,9 +1002,15 @@ impl StrataApp {
                         v.view.expand_gen += 1;
                         self.sync_slots();
                         self.forget_ids(i);
-                        // a cleanup, or a WSL disk looked inside after the snapshot was saved, compares differently
-                        if cleaned || (grafted && !self.vols[i].history_pending) {
+                        // a cleanup, a rescan, or a WSL disk looked inside after the snapshot was saved, compares
+                        // differently; a rescan writes no snapshot
+                        if cleaned || !spliced.is_empty() || (grafted && !self.vols[i].history_pending) {
                             self.refresh_growth(i);
+                        }
+                        if !spliced.is_empty() {
+                            let docker = self.vols[i].rescan_docker.take();
+                            let (text, good) = crate::rescan::rescan_summary(&spliced, docker.as_ref());
+                            self.toast_for(text, good, 9.0);
                         }
                     }
                     let v = &self.vols[i];
@@ -966,24 +1024,8 @@ impl StrataApp {
                     self.pump(i);
                     self.settle(i);
                 }
-                Msg::Analyzed(i, gen, mut a) => {
-                    // duplicates are found after the analysis, with the same size threshold
-                    if let (Some(d), Some(t)) = (&self.vols[i].dupes, &self.vols[i].tree) {
-                        if let Some(ins) = strata_core::dupes::insight(t, d, self.now_m(), self.settings.min_insight_mb << 20) {
-                            a.insights.push(ins);
-                        }
-                    }
-                    let start_dupes = {
-                        let v = &self.vols[i];
-                        v.gen == gen
-                            && v.dupes_gen != gen
-                            && !v.dupes_running
-                            && !v.wsl.iter().any(|s| s.state.busy())
-                            && !v.scan.busy()
-                            && !v.mutating
-                            && v.queue.is_empty()
-                            && !v.analysis_dirty
-                    };
+                Msg::Analyzed(i, gen, a) => {
+                    let start_dupes = self.vols[i].gen == gen && self.dupes_due(i);
                     let rerun = std::mem::take(&mut self.vols[i].analysis_dirty);
                     let v = &mut self.vols[i];
                     v.analyzing = false;
@@ -994,8 +1036,15 @@ impl StrataApp {
                                 continue;
                             }
                             for it in &ins.items {
-                                if it.clean != Clean::None {
+                                if it.clean == Clean::None {
+                                    continue;
+                                }
+                                // a duplicate marks every copy cleaning removes by default
+                                if it.copies.is_empty() {
                                     map.entry(it.node).or_insert(ins.safety);
+                                }
+                                for c in it.copies.iter().filter(|c| !c.keep) {
+                                    map.entry(c.node).or_insert(ins.safety);
                                 }
                             }
                         }
@@ -1032,30 +1081,31 @@ impl StrataApp {
                         self.details_cache = Some((key, excl, ages));
                     }
                 }
-                Msg::Dupes(i, gen, groups) => {
+                Msg::Dupes(i, gen, idx) => {
                     let v = &mut self.vols[i];
                     v.dupes_running = false;
                     if v.gen == gen {
-                        v.dupes = Some(groups);
+                        v.dupes = Some(Arc::new(idx));
                         v.dupes_gen = gen;
                         self.run_analysis(i);
+                    } else if !v.analyzing && self.dupes_due(i) {
+                        // the tree changed while this ran (a cleanup right after the scan) and its
+                        // analysis is done already: nothing else would look again
+                        self.start_dupes(i);
                     }
                 }
                 Msg::Treemap(key, r) => {
                     self.tm.pending = None;
                     let opts = egui::TextureOptions::LINEAR;
                     let tex = self.ctx.load_texture("treemap", r.image, opts);
-                    // keep the previous picture for instant back / zoom out
+                    // keep the previous picture for instant back / zoom out, or
+                    // going back to the colours, filter, levels or size just left
                     if let (Some(ok), Some(otex), Some(ol)) = (self.tm.key, self.tm.tex.take(), self.tm.layout.take()) {
-                        if ok.w == key.w && ok.h == key.h && ok.gen == key.gen && ok.root != key.root {
-                            self.tm.cache.retain(|c| c.0 != ok);
-                            self.tm.cache.push((ok, otex, ol));
-                            while self.tm.cache.len() > 4 {
-                                drop(self.tm.cache.remove(0));
-                            }
+                        if ok != key && (ok.vol != key.vol || ok.gen == key.gen) {
+                            self.tm.keep((ok, otex, ol), &key);
                         }
                     }
-                    self.tm.cache.retain(|c| c.0.gen == key.gen && c.0.w == key.w && c.0.h == key.h);
+                    self.tm.forget_older(key.vol, key.gen);
                     if let Some((pvi, old)) = self.tm.pending_zoom_out {
                         if let Some(t) = self.vols.get(pvi).and_then(|v| v.tree.clone()).filter(|_| key.vol == pvi) {
                             if key.root != old && t.is_ancestor(key.root, old) {
@@ -1071,6 +1121,15 @@ impl StrataApp {
                     self.tm.tex = Some(tex);
                     self.tm.layout = Some(Arc::new(r.layout));
                     self.tm.dom = Some((key.vol, key.gen, r.dom));
+                    if let Some((day, d)) = r.dom_age {
+                        self.tm.dom_age = Some((key.vol, key.gen, day, d));
+                    }
+                    if let Some(k) = r.kinds {
+                        self.tm.kinds = Some((key.vol, key.gen, k));
+                    }
+                    if let Some(x) = r.totals {
+                        self.tm.totals = Some((key.vol, key.gen, key.root, x));
+                    }
                     self.tm.key = Some(key);
                     self.tm.hover = None;
                 }
@@ -1167,6 +1226,8 @@ impl StrataApp {
                         }
                     }
                 }
+                Msg::Report(title, r) => self.report_done(title, r),
+                Msg::Rescanned(i, id, parts, errors, drive, df) => self.rescanned(i, id, parts, errors, drive, df),
             }
         }
     }
@@ -1214,9 +1275,20 @@ impl StrataApp {
     }
 
     pub(crate) fn toast(&mut self, text: String, good: bool) {
-        let t = self.ctx.input(|i| i.time);
         // problems stay up longer than confirmations
-        self.toasts.push(Toast { text, until: t + if good { 4.5 } else { 9.0 }, good });
+        self.toast_for(text, good, if good { 4.5 } else { 9.0 });
+    }
+
+    /// A toast that stays up `secs` seconds.
+    pub(crate) fn toast_for(&mut self, text: String, good: bool, secs: f64) {
+        let t = self.ctx.input(|i| i.time);
+        self.toasts.push(Toast { text, until: t + secs, good, spin: false });
+    }
+
+    /// A toast with a spinner that stays until the work removes it
+    /// (`toasts.retain(|t| !t.spin)`).
+    pub(crate) fn toast_busy(&mut self, text: String) {
+        self.toasts.push(Toast { text, until: f64::INFINITY, good: true, spin: true });
     }
 
     // ------------------------------------------------------------------
@@ -1230,7 +1302,7 @@ impl StrataApp {
         }
     }
 
-    fn apply_acts(&mut self) {
+    pub(crate) fn apply_acts(&mut self) {
         let acts = std::mem::take(&mut self.acts);
         for a in acts {
             match a {
@@ -1263,6 +1335,12 @@ impl StrataApp {
                     }
                     let v = &mut self.vols[vi].view;
                     v.selected = Some(n);
+                }
+                Act::Mark(vi, nodes, anchor) => {
+                    let Some(t) = self.vols[vi].tree.clone() else { continue };
+                    let v = &mut self.vols[vi].view;
+                    v.multi = nodes.into_iter().filter(|&x| (x as usize) < t.nodes.len() && t.node(x).flags & flags::VIRTUAL == 0).collect();
+                    v.anchor = Some(anchor);
                 }
                 Act::Select(vi, n, reveal) => {
                     // an id from another tree (another volume, a stale menu) must not index this one
@@ -1396,14 +1474,9 @@ impl StrataApp {
                         self.start_scan(i);
                     }
                 }
-                Act::Rescan(i) => {
-                    if self.demo {
-                        self.rescan_demo(i);
-                    } else {
-                        self.vols[i].rescan_wsl = true;
-                        self.start_scan(i);
-                    }
-                }
+                Act::Rescan(i) => self.rescan_volume(i),
+                Act::RescanItems(i, paths) => self.rescan_items(i, paths),
+                Act::CancelRescan(i) => self.cancel_rescan(i),
                 Act::Cancel(i) => {
                     if let ScanState::Scanning { prog, .. } = &self.vols[i].scan {
                         prog.cancel.store(true, Ordering::Relaxed);
@@ -1411,10 +1484,12 @@ impl StrataApp {
                 }
                 Act::ScanWsl(d) => self.start_wsl_scan(d),
                 Act::Clean(plan) => self.open_plan(plan),
-                Act::RunCmd(title, c) => {
+                Act::RunCmd(title, c, places) => {
                     let mut e = self.entry_for(self.cur, &Tree::default(), u32::MAX, 0, title.clone(), Clean::Command, Some(c.clone()), c.admin);
                     e.path = String::new();
-                    self.open_plan(CleanPlan::new(title, PlanKind::Command, vec![e], false));
+                    let mut plan = CleanPlan::new(title, PlanKind::Command, vec![e], false);
+                    plan.rescan = places.into_iter().filter_map(|p| Some((self.vol_holding(&p)?, p))).collect();
+                    self.open_plan(plan);
                 }
                 Act::Copy(s) => {
                     self.ctx.copy_text(s);
@@ -1433,9 +1508,17 @@ impl StrataApp {
                     #[cfg(not(windows))]
                     let _ = p;
                 }
-                Act::Exclude(p) => {
-                    if !self.settings.excluded.iter().any(|e| e.eq_ignore_ascii_case(&p)) {
-                        self.settings.excluded.push(p.clone());
+                Act::Exclude(paths) => {
+                    if paths.is_empty() {
+                        continue;
+                    }
+                    let before = self.settings.excluded.len();
+                    for p in &paths {
+                        if !self.settings.excluded.iter().any(|e| e.eq_ignore_ascii_case(p)) {
+                            self.settings.excluded.push(p.clone());
+                        }
+                    }
+                    if self.settings.excluded.len() > before {
                         self.settings.save();
                     }
                     for i in 0..self.vols.len() {
@@ -1443,7 +1526,11 @@ impl StrataApp {
                             self.run_analysis(i);
                         }
                     }
-                    self.toast(format!("Excluded from insights: {p}"), true);
+                    let msg = match paths.as_slice() {
+                        [p] => format!("Excluded from insights: {p}"),
+                        _ => format!("Excluded {} from insights; Settings lists them", fmt::count_of(paths.len() as u64, "item", "items")),
+                    };
+                    self.toast(msg, true);
                 }
                 Act::Delete(vi, nodes, permanent) => match self.plan_for_nodes(vi, &nodes, permanent) {
                     Ok(plan) => self.open_plan(plan),
@@ -1460,9 +1547,14 @@ impl StrataApp {
                         if let Some(t) = self.vols[i].stale.take().map(|s| s.tree).or_else(|| self.vols[i].tree.clone()) {
                             self.carry_items(i, Some(&t), None, false);
                         }
+                        self.rescan_offer.retain(|p| p.0 != i);
                         let v = &mut self.vols[i];
                         v.hidden = true;
                         v.dupes_cancel.store(true, Ordering::Relaxed);
+                        // an answer that still comes finds no job and is dropped
+                        if let Some(r) = v.rescan.take() {
+                            r.prog.cancel.store(true, Ordering::Relaxed);
+                        }
                         v.tree = None;
                         v.analysis = None;
                         v.view.restore = None;
@@ -1488,6 +1580,7 @@ impl StrataApp {
                     self.search.active = false;
                     self.request_search();
                 }
+                Act::Report(s) => self.start_report(s),
             }
         }
         // a selection or location change made outside the sidebar moves its scope
@@ -1720,7 +1813,7 @@ impl StrataApp {
     pub(crate) fn entry_for(&self, vi: usize, t: &Tree, n: u32, bytes: u64, label: String, mode: Clean, cmd: Option<Cmd>, admin: bool) -> CleanEntry {
         let (linux, path) =
             if (n as usize) < t.nodes.len() { (t.graft_of(n).map(|g| (g.distro.clone(), t.linux_path(n).unwrap_or_default())), t.path(n)) } else { (None, String::new()) };
-        CleanEntry { vol: vi, node: n, path, linux, bytes, label, mode, cmd, admin, group: String::new(), on: true, danger: None, keep: Vec::new() }
+        CleanEntry { vol: vi, node: n, path, linux, bytes, label, mode, cmd, admin, group: String::new(), on: true, danger: None, keep: Vec::new(), dup: None }
     }
 
     /// The account whose Recycle Bin is "yours" on volume `vi` (the demo has its own).
@@ -1751,15 +1844,22 @@ impl StrataApp {
                 if let Some(a) = &self.vols[vi].analysis {
                     // the items whose sizes were taken out of the folders around them
                     // (duplicates and large files are listed on top of everything else)
-                    let nodes: FxHashSet<u32> = a
+                    let mut nodes: FxHashSet<u32> = a
                         .insights
                         .iter()
                         .filter(|i| !matches!(i.category, insights::Category::LargeFiles | insights::Category::Duplicates))
                         .flat_map(|i| i.items.iter().map(|it| it.node))
                         .collect();
+                    // a duplicate folder copy goes whole: the other copies hold what is inside it
+                    let t = &plan.snap[&vi].1;
+                    let copies: FxHashSet<u32> =
+                        plan.entries.iter().filter(|e| e.vol == vi && e.dup.is_some() && e.mode != Clean::Command && t.is_dir(e.node)).map(|e| e.node).collect();
+                    if !copies.is_empty() {
+                        nodes.retain(|&n| !t.ancestors(n).any(|x| copies.contains(&x)));
+                    }
                     plan.keep.insert(vi, Arc::new(nodes));
                     // what an item always leaves in place goes with its entry
-                    for e in plan.entries.iter_mut().filter(|e| e.vol == vi && e.mode != Clean::Command) {
+                    for e in plan.entries.iter_mut().filter(|e| e.vol == vi && e.mode != Clean::Command && e.dup.is_none()) {
                         if let Some(it) = a.insights.iter().flat_map(|i| i.items.iter()).find(|it| it.node == e.node && !it.keep.is_empty()) {
                             e.keep = it.keep.clone();
                         }
@@ -1782,10 +1882,20 @@ impl StrataApp {
         let Some(plan) = self.plan.as_mut() else {
             return;
         };
-        if plan.running {
+        // one copy of a duplicate is always left (the dialog says so and disables the button)
+        if plan.running || !every_copy_goes(&plan.entries).is_empty() {
             return;
         }
         plan.running = true;
+        // a rescan running now could put back what this deletes: it stops
+        let stop: Vec<usize> = (0..self.vols.len()).filter(|&vi| self.vols[vi].rescan.is_some() && self.cleaning(vi)).collect();
+        for vi in stop {
+            self.cancel_rescan(vi);
+            self.toast(format!("Rescan of {} stopped for the cleanup", self.vols[vi].name), false);
+        }
+        let Some(plan) = self.plan.as_mut() else {
+            return;
+        };
         let progress = Arc::new(crate::cleanup::CleanProgress::default());
         plan.progress = Some(progress.clone());
         let job = crate::cleanup::Job {
@@ -1837,9 +1947,11 @@ impl StrataApp {
             self.vols[vi].queue.push_back(Mutation::Clean { removed, gen, sid, free });
             self.pump(vi);
         }
+        let rescan = self.plan.as_ref().map(|p| self.rescan_after(p, &rep)).unwrap_or_default();
         if let Some(p) = self.plan.as_mut() {
             p.running = false;
             p.done = Some(rep.clone());
+            p.rescan = rescan;
         }
         let mut parts = Vec::new();
         if rep.cancelled {
@@ -1992,6 +2104,21 @@ impl StrataApp {
                 }
                 if self.vols[i].scan.busy() && ui.button("Cancel scan").clicked() {
                     self.acts.push(Act::Cancel(i));
+                    ui.close();
+                }
+                if self.vols[i].rescan.is_some() && ui.button("Cancel rescan").clicked() {
+                    self.acts.push(Act::CancelRescan(i));
+                    ui.close();
+                }
+                let label = if self.vols[i].kind == VolKind::Folder { "Export folder report" } else { "Export drive report" };
+                let why = if self.report_busy { "A report is being written" } else { "Scan it first" };
+                if ui
+                    .add_enabled(self.vols[i].tree.is_some() && !self.report_busy, egui::Button::new(label))
+                    .on_hover_text(crate::report::tip(self.vols[i].kind != VolKind::Folder))
+                    .on_disabled_hover_text(why)
+                    .clicked()
+                {
+                    self.acts.push(Act::Report(crate::report::ReportScope::Drive(i)));
                     ui.close();
                 }
                 if self.vols[i].kind == VolKind::Folder && ui.button("Close").clicked() {
@@ -2300,6 +2427,13 @@ impl StrataApp {
                 text.push_str(&format!("  ·  WSL {name}: {} files, {:.0} s", fmt::count(prog.files.load(Ordering::Relaxed)), started.elapsed().as_secs_f64()));
             }
         }
+        // last, with a cross after it that stops it
+        let rescanning = self.vol().and_then(|v| v.rescan.as_ref());
+        if let Some(r) = rescanning {
+            let (n, files, secs) = (r.count as u64, r.prog.files.load(Ordering::Relaxed), r.started.elapsed().as_secs_f64());
+            text.push_str(&format!("  ·  Rescanning {}: {} files, {secs:.0} s", fmt::count_of(n, "location", "locations"), fmt::count(files)));
+        }
+        let rescanning = rescanning.is_some();
         // right: elevation state
         let mft = self.vol().and_then(|v| v.tree.as_ref()).map(|t| t.info.method == strata_core::tree::ScanMethod::Mft).unwrap_or(false);
         let label = if self.demo {
@@ -2328,13 +2462,16 @@ impl StrataApp {
             self.acts.push(Act::RestartAdmin);
         }
         // insights hidden on a narrow window: say what is waiting there
-        let mut left_end = r.min.x - 16.0;
+        let mut left_end = self.rescan_offer_ui(ui, rect, r.min.x - 16.0);
+        if !self.rescan_offer.is_empty() {
+            left_end -= 12.0;
+        }
         if !self.side_visible(ui.ctx()) {
             let ready = self.ready_bytes(self.cur);
             if ready > 0 {
                 let label = format!("{} ready to clean · show insights", fmt::size(ready));
                 let g = ui.fonts_mut(|f| f.layout_no_wrap(label, font_semi(12.0), Color32::PLACEHOLDER));
-                let pr = Rect::from_min_size(pos2(r.min.x - g.size().x - 34.0, rect.min.y + 3.0), vec2(g.size().x + 18.0, 20.0));
+                let pr = Rect::from_min_size(pos2(left_end - g.size().x - 18.0, rect.min.y + 3.0), vec2(g.size().x + 18.0, 20.0));
                 let resp = ui.interact(pr, ui.scope_id().with("show-insights"), Sense::click());
                 p.rect_filled(pr, CornerRadius::same(10), if resp.hovered() { with_alpha(pal.accent, 0.28) } else { with_alpha(pal.accent, 0.16) });
                 p.galley(pos2(pr.min.x + 9.0, pr.center().y - g.size().y / 2.0), g, pal.accent);
@@ -2349,7 +2486,20 @@ impl StrataApp {
                 left_end = pr.min.x - 12.0;
             }
         }
-        widgets::text_trunc(ui, pos2(rect.min.x + 14.0, rect.center().y), Align2::LEFT_CENTER, &text, font(12.0), pal.text3, (left_end - rect.min.x - 14.0).max(40.0));
+        let cross = if rescanning { 26.0 } else { 0.0 };
+        let shown =
+            widgets::text_trunc(ui, pos2(rect.min.x + 14.0, rect.center().y), Align2::LEFT_CENTER, &text, font(12.0), pal.text3, (left_end - rect.min.x - 14.0 - cross).max(40.0));
+        if rescanning {
+            let xr = Rect::from_center_size(pos2(shown.max.x + 13.0, rect.center().y), vec2(18.0, 18.0));
+            let x = ui.interact(xr, ui.scope_id().with("rescan-stop"), Sense::click());
+            if x.hovered() {
+                p.rect_filled(xr, CornerRadius::same(5), pal.hover);
+            }
+            icons::paint(&p, xr.shrink(4.5), Icon::Close, if x.hovered() { pal.text } else { pal.text3 });
+            if x.on_hover_text("Stop the rescan").on_hover_cursor(egui::CursorIcon::PointingHand).clicked() {
+                self.acts.push(Act::CancelRescan(self.cur));
+            }
+        }
     }
 
     fn toasts_ui(&mut self, ctx: &egui::Context) {
@@ -2368,12 +2518,12 @@ impl StrataApp {
             let alpha = ((t.until - now) / 0.4).clamp(0.0, 1.0) as f32;
             let r = Rect::from_min_size(pos2(screen.center().x - w / 2.0, y - 38.0), vec2(w, 38.0));
             p.rect(r, CornerRadius::same(10), with_alpha(pal.raised, alpha), Stroke::new(1.0, with_alpha(pal.border, alpha)), StrokeKind::Inside);
-            icons::paint(
-                &p,
-                Rect::from_min_size(pos2(r.min.x + 12.0, r.center().y - 8.0), vec2(16.0, 16.0)),
-                if t.good { Icon::Check } else { Icon::Warning },
-                with_alpha(if t.good { pal.safe } else { pal.review }, alpha),
-            );
+            let icon = Rect::from_min_size(pos2(r.min.x + 12.0, r.center().y - 8.0), vec2(16.0, 16.0));
+            if t.spin {
+                icons::spinner(&p, icon, pal.accent, now);
+            } else {
+                icons::paint(&p, icon, if t.good { Icon::Check } else { Icon::Warning }, with_alpha(if t.good { pal.safe } else { pal.review }, alpha));
+            }
             p.galley(pos2(r.min.x + 36.0, r.center().y - g.size().y / 2.0), g, with_alpha(pal.text, alpha));
             y -= 46.0;
         }
@@ -2389,9 +2539,12 @@ impl StrataApp {
         if f1 {
             self.show_keys = !self.show_keys;
         }
-        let (f5, ctrl_f, back, fwd, bksp, esc) = ctx.input(|i| {
+        let (f5, shift_f5, ctrl_f, back, fwd, bksp, esc) = ctx.input(|i| {
+            // Shift as it was at the key press: a quick Shift+F5 can be over within one frame
+            let f5 = |shift: bool| i.events.iter().any(|e| matches!(e, egui::Event::Key { key: egui::Key::F5, pressed: true, modifiers, .. } if modifiers.shift == shift));
             (
-                i.key_pressed(egui::Key::F5),
+                f5(false),
+                f5(true),
                 i.modifiers.command && i.key_pressed(egui::Key::F),
                 i.pointer.button_pressed(egui::PointerButton::Extra1) || (i.modifiers.alt && i.key_pressed(egui::Key::ArrowLeft)),
                 i.pointer.button_pressed(egui::PointerButton::Extra2) || (i.modifiers.alt && i.key_pressed(egui::Key::ArrowRight)),
@@ -2399,7 +2552,9 @@ impl StrataApp {
                 i.key_pressed(egui::Key::Escape),
             )
         });
-        if f5 {
+        if shift_f5 {
+            self.rescan_selection();
+        } else if f5 {
             self.acts.push(Act::Rescan(self.cur));
         }
         if ctrl_f {
@@ -2419,8 +2574,9 @@ impl StrataApp {
                 self.search.text.clear();
                 self.search.active = false;
                 self.request_search();
-            } else if self.tm.kind_filter.is_some() {
+            } else if self.tm.kind_filter.is_some() || self.tm.pin.is_some() {
                 self.tm.kind_filter = None;
+                self.tm.pin = None;
             } else if let Some(v) = self.vols.get_mut(self.cur) {
                 v.view.multi.clear();
             }
@@ -2455,6 +2611,42 @@ impl StrataApp {
             platform::set_dark_titlebar(h, dark);
         }
     }
+}
+
+/// Applies `batch` to `t`, generation `gen` of a volume's tree: whether node
+/// ids may have changed (a graft replaced, a splice), whether it applied a
+/// cleanup, and what rescans changed per place.
+fn apply_batch(t: &mut Tree, batch: Vec<Mutation>, gen: u64) -> (bool, bool, Vec<crate::rescan::Effect>) {
+    // a re-graft can hand out the ids of the old interior again
+    let mut regrafted = false;
+    let mut cleaned = false;
+    let mut spliced = Vec::new();
+    for m in batch {
+        match m {
+            Mutation::Graft { distro, vhdx, inner } => {
+                if let Some(c) = t.resolve(&vhdx) {
+                    regrafted |= t.grafts.iter().any(|g| g.container == c);
+                    t.graft(c, &inner, &distro);
+                }
+            }
+            Mutation::Clean { removed, gen: from, sid, free } => {
+                cleaned = true;
+                // ids hold only for the tree the plan ran against; a newer one is matched by path
+                let removed: Vec<(u32, Dest)> = if from == gen && !regrafted {
+                    removed.into_iter().map(|(n, _, d)| (n, d)).collect()
+                } else {
+                    removed.into_iter().filter_map(|(_, p, d)| t.resolve(&p).map(|n| (n, d))).collect()
+                };
+                apply_clean(t, &removed, sid.as_deref(), free)
+            }
+            Mutation::Splice { parts, free } => {
+                // a splice numbers the tree anew
+                regrafted = true;
+                spliced.extend(crate::rescan::splice(t, &parts, free));
+            }
+        }
+    }
+    (regrafted, cleaned, spliced)
 }
 
 /// Removes deleted nodes and moves their bytes to where they went: free
@@ -2586,7 +2778,7 @@ impl eframe::App for StrataApp {
             p.text(r.center(), Align2::CENTER_CENTER, "Drop a folder to scan it", font_semi(20.0), pal.text);
         }
         self.apply_acts();
-        let busy = self.vols.iter().any(|v| v.scan.busy() || v.analyzing || v.mutating || v.wsl.iter().any(|s| s.state.busy()))
+        let busy = self.vols.iter().any(|v| v.scan.busy() || v.rescan.is_some() || v.analyzing || v.mutating || v.wsl.iter().any(|s| s.state.busy()))
             || self.wsl_state.values().any(|s| s.busy())
             || self.tm.pending.is_some()
             || self.search.running;
@@ -2626,5 +2818,72 @@ impl eframe::App for StrataApp {
         }
         // runs still being written get two seconds of their own
         self.cleanlog.flush(Instant::now() + std::time::Duration::from_secs(2));
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    const SXS: &str = "C:\\Windows\\WinSxS";
+
+    /// The demo's component store as a rescan finds it after DISM's cleanup.
+    fn sxs_rescanned(t: &Tree) -> Mutation {
+        let fresh = strata_core::demo::rescan(t, &[SXS.to_string()]);
+        let sub = fresh.find_child_exact(fresh.root, SXS);
+        Mutation::Splice { parts: vec![RescanPart { fresh: Arc::new(fresh), places: vec![(SXS.to_string(), sub)], wsl: None }], free: None }
+    }
+
+    #[test]
+    fn a_cleanup_after_a_splice_finds_its_places_by_path() {
+        let (t0, _) = strata_core::demo::build(42);
+        // a file the splice moves to another id, cleaned with the ids of the tree before it
+        let mut alone = t0.clone();
+        let (_, _, want_fx) = apply_batch(&mut alone, vec![sxs_rescanned(&t0)], 3);
+        let old = (0..t0.len() as u32)
+            .find(|&n| !t0.node(n).is_dir() && t0.node(n).flags & flags::VIRTUAL == 0 && (n as usize) < alone.len() && alone.resolve(&t0.path(n)).is_some_and(|m| m != n))
+            .expect("a file whose id the splice changes");
+        let path = t0.path(old);
+        let clean = |n: u32| Mutation::Clean { removed: vec![(n, path.clone(), Dest::Freed)], gen: 3, sid: None, free: None };
+        // the cleanup on its own, against the spliced tree
+        let moved = alone.resolve(&path).unwrap();
+        let (_, cleaned, _) = apply_batch(&mut alone, vec![clean(moved)], 3);
+        assert!(cleaned && alone.resolve(&path).is_none());
+        // both in one batch: the same tree, the same effect
+        let mut t = t0.clone();
+        let (regrafted, cleaned, fx) = apply_batch(&mut t, vec![sxs_rescanned(&t0), clean(old)], 3);
+        assert!(regrafted && cleaned);
+        assert_eq!(fx, want_fx);
+        assert!(t.resolve(&path).is_none());
+        assert_eq!((t.used(), t.info.free_bytes, t.node(t.root).files), (alone.used(), alone.info.free_bytes, alone.node(alone.root).files));
+        let deleted = |t: &Tree| t.nodes.iter().filter(|n| n.flags & flags::DELETED != 0).count();
+        assert_eq!(deleted(&t), deleted(&alone));
+        // the other way round the ids still hold for the cleanup
+        let mut t = t0.clone();
+        apply_batch(&mut t, vec![clean(old), sxs_rescanned(&t0)], 3);
+        assert!(t.resolve(&path).is_none());
+        assert_eq!(t.used(), alone.used());
+    }
+
+    #[test]
+    fn duplicates_found_for_an_older_tree_are_looked_for_again() {
+        let cc = eframe::CreationContext::_new_kittest(egui::Context::default());
+        let mut app = StrataApp::new(&cc, Opts { demo: true, scan_paths: Vec::new(), no_autoscan: true });
+        // the first analysis arrives (and is left unhandled: no run of duplicates starts here)
+        while !matches!(app.rx.recv_timeout(std::time::Duration::from_secs(120)), Ok(Msg::Analyzed(..)) | Err(_)) {}
+        let stale = |app: &mut StrataApp, analyzing: bool| {
+            // a cleanup changed the tree while duplicates were looked for
+            let v = &mut app.vols[0];
+            v.gen += 1;
+            (v.analyzing, v.dupes_running) = (analyzing, true);
+            let old = v.gen - 1;
+            app.tx.send(Msg::Dupes(0, old, Default::default())).unwrap();
+            app.process_msgs();
+            (app.vols[0].dupes.is_none(), app.vols[0].dupes_running)
+        };
+        // its analysis still runs: that one starts the next run when it is done
+        assert_eq!(stale(&mut app, true), (true, false));
+        // analyzed already: nothing else would, so the result that came too late starts it
+        assert_eq!(stale(&mut app, false), (true, true));
     }
 }
