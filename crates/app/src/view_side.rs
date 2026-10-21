@@ -1203,6 +1203,11 @@ impl StrataApp {
                 if widgets::button(ui, &pal, Some(Icon::Copy), "Copy path", 0, true).clicked() {
                     self.acts.push(Act::Copy(path.clone()));
                 }
+                if let Some(lp) = t.graft_of(n).and_then(|_| t.linux_path(n)) {
+                    if widgets::button(ui, &pal, Some(Icon::Copy), "Copy Linux path", 0, true).clicked() {
+                        self.acts.push(Act::Copy(lp));
+                    }
+                }
                 if nd.is_dir() && nd.child_count > 0 && widgets::button(ui, &pal, Some(Icon::Search), "Zoom treemap", 0, true).clicked() {
                     self.acts.push(Act::Zoom(vi, n, None));
                 }

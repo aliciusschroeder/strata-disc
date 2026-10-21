@@ -314,6 +314,8 @@ impl StrataApp {
         let mut confirm = false;
         let mut history = false;
         let mut follow: Option<Act> = None;
+        // copying keeps the dialog open, unlike `follow`
+        let mut copy_cmd: Option<String> = None;
         let screen_h = ctx.content_rect().height();
         let id = egui::Id::unique("clean-modal");
         // while reviewing, the dialog is placed for the tallest it has been, so
@@ -553,7 +555,7 @@ impl StrataApp {
                         close = true;
                     }
                     if widgets::button(ui, &pal, Some(Icon::Copy), "Copy", 0, true).clicked() {
-                        ui.ctx().copy_text(c.text.clone());
+                        copy_cmd = Some(c.text.clone());
                     }
                     if plan.running {
                         let (r, _) = ui.allocate_exact_size(vec2(18.0, 18.0), Sense::hover());
@@ -839,6 +841,9 @@ impl StrataApp {
         });
         if resp.should_close() && !self.plan.as_ref().map(|p| p.running).unwrap_or(false) {
             close = true;
+        }
+        if let Some(s) = copy_cmd {
+            self.acts.push(Act::Copy(s));
         }
         if confirm {
             self.execute_plan();
