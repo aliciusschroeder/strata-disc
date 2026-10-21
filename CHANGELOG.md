@@ -19,6 +19,7 @@
 - Growth card: a WSL distro looked inside in only one of the two scans compared is left out of the comparison, with a note and a link to look inside it, instead of showing its disk growing and shrinking by the same amount and all its folders as new.
 - Growth card: what one of the two scans could not read is no longer shown as growth or a saving. The headline is the drive's used space as Windows reports it, folders only one scan could open are left out with a note, and the files directly in the drive root (hiberfil.sys, pagefile.sys) have one row instead of a "C:\" row offsetting a folder.
 - Growth card: no change is listed twice (a download inside WSL is one row, not one for its folder and one for the disk file), rows inside WSL name their distro, and without a net change worth naming the headline reads "Largest changes in the last …" instead of "+0 B".
+- Demo machine: a file hard-linked into several places (the uv cache's libraries in each Python environment) is one file with all its links, so a cleanup that keeps one of them no longer counts it toward the free space and the growth card.
 
 ### Performance
 

@@ -36,6 +36,8 @@ struct B {
     linux: bool,
     next_key: u64,
     dirs: rustc_hash::FxHashMap<(u32, String), u32>,
+    /// The key of each file linked so far: one per file, as a scan gives.
+    links: rustc_hash::FxHashMap<u32, u64>,
 }
 
 impl B {
@@ -103,9 +105,18 @@ impl B {
         self.next_key += 1;
         self.next_key
     }
+    /// Links `b` to file `a`: a file linked into several places is one ring
+    /// of all its links, so deleting some of them frees nothing.
     fn link(&mut self, a: u32, b: u32) {
-        let k = self.key();
-        self.b.link_keys.push((a, k));
+        let k = match self.links.get(&a) {
+            Some(&k) => k,
+            None => {
+                let k = self.key();
+                self.links.insert(a, k);
+                self.b.link_keys.push((a, k));
+                k
+            }
+        };
         self.b.link_keys.push((b, k));
         self.b.nodes[a as usize].flags |= flags::HARDLINK;
         self.b.nodes[b as usize].flags |= flags::HARDLINK;
@@ -113,7 +124,7 @@ impl B {
 }
 
 fn win_tree(seed: u64) -> (Tree, u32, u32) {
-    let mut s = B { b: TreeBuilder::new(true), r: Rng(seed | 1), linux: false, next_key: 1 << 40, dirs: Default::default() };
+    let mut s = B { b: TreeBuilder::new(true), r: Rng(seed | 1), linux: false, next_key: 1 << 40, dirs: Default::default(), links: Default::default() };
     let root = s.b.push(NONE, "C:", flags::DIR | flags::FS_ROOT, 0, 0, NOW);
     s.b.root = root;
     let sysf = flags::SYSTEM | flags::HIDDEN;
@@ -606,7 +617,7 @@ fn win_tree(seed: u64) -> (Tree, u32, u32) {
 }
 
 fn linux_tree(seed: u64) -> (TreeBuilder, HelperInfo) {
-    let mut s = B { b: TreeBuilder::new(false), r: Rng(seed.wrapping_mul(7) | 1), linux: true, next_key: 1 << 50, dirs: Default::default() };
+    let mut s = B { b: TreeBuilder::new(false), r: Rng(seed.wrapping_mul(7) | 1), linux: true, next_key: 1 << 50, dirs: Default::default(), links: Default::default() };
     let root = s.b.push(NONE, "/", flags::DIR | flags::FS_ROOT, 0, 4096, NOW);
     s.b.root = root;
     let usr = s.dir(root, "usr");
@@ -833,5 +844,22 @@ mod tests {
         assert_eq!((t.used(), t.node(t.root).files, t.info.free_bytes), (full.used(), full.node(full.root).files, full.info.free_bytes));
         let home = "\\\\wsl.localhost\\Ubuntu-24.04\\home\\sam";
         assert_eq!(t.resolve(home).map(|n| t.node(n).alloc), full.resolve(home).map(|n| full.node(n).alloc));
+    }
+
+    #[test]
+    fn a_file_linked_into_several_places_is_freed_with_its_last_link() {
+        let (mut t, _) = super::build(42);
+        let cache = t.resolve("C:\\Users\\sam\\AppData\\Local\\uv\\cache").unwrap();
+        let envs = ["vision-lab", "pose-coach", "pdf-pipeline", "voice-agent", "wakeword-satellite", "photogrammetry-rack"];
+        let envs: Vec<u32> = envs.iter().map(|p| t.resolve(&format!("C:\\Users\\sam\\code\\{p}\\.venv")).unwrap()).collect();
+        let (cache_alone, alone): (u64, Vec<u64>) = (t.exclusive_alloc(cache), envs.iter().map(|&v| t.exclusive_alloc(v)).collect());
+        // the torch libraries of the cache are in every environment: they go
+        // with the last of their links, whichever that is
+        let mut got = t.remove_subtree(cache);
+        for &v in &envs[1..] {
+            got += t.remove_subtree(v);
+        }
+        assert_eq!(got, cache_alone + alone[1..].iter().sum::<u64>());
+        assert_eq!(t.remove_subtree(envs[0]), alone[0] + 3100 * super::MB);
     }
 }

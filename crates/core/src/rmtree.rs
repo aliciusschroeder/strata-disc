@@ -89,7 +89,11 @@ pub trait Fs: Sync {
 /// known) is a real folder to empty. A reparse point that stands for another
 /// place (a name surrogate: symbolic link, junction, WSL link) or of no known
 /// kind is not: it goes as itself, never what it leads to. One that is the
-/// folder itself (cloud placeholder, dedup) is.
+/// folder itself (cloud placeholder, dedup, projected) is, even where a scan
+/// does not look inside (`ntfs::descends`: a cloud folder not fetched yet,
+/// other filters' folders): deleting a folder deletes what is in it, so the
+/// provider fetches the listing and its placeholders go, in the cloud too,
+/// as in Explorer.
 pub fn real_folder(attrs: u32, tag: Option<u32>) -> bool {
     const DIRECTORY: u32 = 0x10;
     const REPARSE_POINT: u32 = 0x400;
