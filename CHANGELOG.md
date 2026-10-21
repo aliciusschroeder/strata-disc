@@ -52,6 +52,7 @@
 - Demo machine: a file hard-linked into several places (the uv cache's libraries in each Python environment) is one file with all its links, so a cleanup that keeps one of them no longer counts it toward the free space and the growth card.
 - Insight items that share a place, such as Docker's prune and compact steps, can be ticked one by one.
 - Settings scroll when the window is short; the keyboard list and the cleanup history use the window's height instead of a fixed one.
+- Items that clean with the same command (old snaps, display driver packages) count it once on the card button and in the clean dialog, as the cleanup runs it once.
 
 ### Performance
 

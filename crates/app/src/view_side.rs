@@ -2003,6 +2003,8 @@ fn item_distro(t: &Tree, it: &insights::Item) -> Option<String> {
 /// ticks there (`here`), as its row says.
 fn selected_frees(ins: &Insight, idx: &[u32], here: Option<&CopiesHere>, ticked: impl Fn(usize) -> bool, mode: impl Fn(usize) -> usize) -> (u64, u64, usize, bool) {
     let mut out = (0, 0, 0, false);
+    // items that share a command run it once (cleanup::execute), so it counts once
+    let mut cmds: Vec<insights::Cmd> = Vec::new();
     for (pos, i) in idx.iter().map(|&i| i as usize).enumerate() {
         let (clean, bytes) = how(&ins.items[i], mode(i));
         if *clean == Clean::None || !ticked(i) {
@@ -2015,11 +2017,17 @@ fn selected_frees(ins: &Insight, idx: &[u32], here: Option<&CopiesHere>, ticked:
             None => bytes,
         };
         if *clean == Clean::Command {
-            (out.1, out.2) = (out.1 + bytes, out.2 + 1);
+            out.1 += bytes;
+            if let Some(c) = ins.items[i].mode(mode(i)).1.or_else(|| ins.cmd.clone()) {
+                if !cmds.iter().any(|x| x.text == c.text && x.shell == c.shell) {
+                    cmds.push(c);
+                }
+            }
         } else {
             out.0 += bytes;
         }
     }
+    out.2 = cmds.len();
     out
 }
 
@@ -2457,6 +2465,18 @@ mod tests {
         app.open_plan(plan);
         app.execute_plan();
         assert!(app.plan.as_ref().is_some_and(|p| !p.running && p.progress.is_none()));
+    }
+
+    #[test]
+    fn items_that_share_a_command_count_it_once() {
+        let (app, _, a) = demo_app();
+        // both old snaps are removed by one command, which the cleanup runs once
+        let fi = a.insights.iter().position(|c| c.id == "snap-old@wsl:Ubuntu-24.04").unwrap();
+        let ins = &a.insights[fi];
+        let idx: Vec<u32> = (0..ins.items.len() as u32).collect();
+        assert_eq!(ins.items.len(), 2);
+        let (_, _, cmd_n, any) = selected_frees(ins, &idx, None, |i| app.item_selected(0, ins, i), |_| 0);
+        assert_eq!((cmd_n, any), (1, true));
     }
 
     #[test]

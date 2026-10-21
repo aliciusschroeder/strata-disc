@@ -616,7 +616,14 @@ impl StrataApp {
             let on: Vec<CleanEntry> = plan.entries.iter().filter(|e| e.on).cloned().collect();
             let win_bytes: u64 = on.iter().filter(|e| e.linux.is_none() && !matches!(e.mode, Clean::Command)).map(|e| e.bytes).sum();
             let wsl_bytes: u64 = on.iter().filter(|e| e.linux.is_some() && !matches!(e.mode, Clean::Command)).map(|e| e.bytes).sum();
-            let cmd_n = on.iter().filter(|e| matches!(e.mode, Clean::Command)).count();
+            // entries that share a command run it once (cleanup::execute), so it counts once
+            let mut cmds: Vec<&strata_core::insights::Cmd> = Vec::new();
+            for c in on.iter().filter(|e| matches!(e.mode, Clean::Command)).filter_map(|e| e.cmd.as_ref()) {
+                if !cmds.iter().any(|x| x.text == c.text && x.shell == c.shell) {
+                    cmds.push(c);
+                }
+            }
+            let cmd_n = cmds.len();
             let cmd_bytes: u64 = on.iter().filter(|e| matches!(e.mode, Clean::Command)).map(|e| e.bytes).sum();
             let win_deletes = on.iter().filter(|e| e.linux.is_none() && !matches!(e.mode, Clean::Command)).count();
             let dangers: Vec<String> = on.iter().filter_map(|e| e.danger.clone()).collect();
@@ -839,7 +846,7 @@ impl StrataApp {
                     ui.add_enabled_ui(wsl_on.contains(&c.distro), |ui| widgets::check_row(ui, &pal, &mut c.on, &text, 12.5));
                 }
             }
-            let url_n = on.iter().filter(|e| matches!(e.mode, Clean::Command) && e.cmd.as_ref().is_some_and(|c| c.shell == "url")).count();
+            let url_n = cmds.iter().filter(|c| c.shell == "url").count();
             if cmd_listed {
                 let compacting = plan.compact.iter().any(|c| c.on && wsl_on.contains(&c.distro));
                 let deletes = on.iter().any(|e| !matches!(e.mode, Clean::Command));
