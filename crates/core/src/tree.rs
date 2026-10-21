@@ -8,6 +8,8 @@ use crate::kind::{self, Kind};
 use rayon::prelude::*;
 use rustc_hash::{FxHashMap, FxHashSet};
 use serde::{Deserialize, Serialize};
+use std::cmp::Reverse;
+use std::collections::BinaryHeap;
 
 pub const NONE: u32 = u32::MAX;
 
@@ -245,6 +247,34 @@ pub fn unix_to_minutes(secs: i64) -> u32 {
     } else {
         ((secs as u64) / 60).min(u32::MAX as u64) as u32
     }
+}
+
+/// Age bucket for files without a modification time.
+pub const AGE_UNKNOWN: u8 = 6;
+
+/// Age bucket of a modification time (minutes): 0 past week, 1 past month,
+/// 2 past 3 months, 3 past year, 4 one to two years, 5 older.
+pub fn age_bucket(mtime: u32, now: u32) -> u8 {
+    if mtime == 0 {
+        return AGE_UNKNOWN;
+    }
+    match now.saturating_sub(mtime) / 1440 {
+        0..=7 => 0,
+        8..=30 => 1,
+        31..=90 => 2,
+        91..=365 => 3,
+        366..=730 => 4,
+        _ => 5,
+    }
+}
+
+/// One disjoint piece of a subtree (see `Tree::breakdown`).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Piece {
+    pub node: u32,
+    pub bytes: u64,
+    /// A folder's own allocation (index blocks), not its contents.
+    pub own: bool,
 }
 
 impl TreeBuilder {
@@ -1460,42 +1490,180 @@ impl Tree {
         }
     }
 
-    /// The file type holding the most bytes below each folder (files carry
-    /// their own), as `Kind as u8`. Children always have higher ids than their
-    /// parent (depth-first numbering, grafts and pseudo nodes appended), so one
-    /// reverse pass sees every folder's children first.
+    /// The file type holding the most bytes below each node (see
+    /// `dominant_by`), as `Kind as u8`. Unused space inside a virtual disk
+    /// counts as a disk image; other pseudo nodes as other files.
     pub fn dominant_kinds(&self) -> Vec<u8> {
+        let leaf = |id: u32, nd: &Node| {
+            if nd.flags & flags::SLACK != 0 {
+                Kind::DiskImage as u8
+            } else if nd.flags & (flags::DIR | flags::VIRTUAL) == 0 {
+                self.kind(id) as u8
+            } else {
+                Kind::Other as u8
+            }
+        };
+        let own = |nd: &Node| if nd.flags & flags::CONTAINER != 0 { Kind::DiskImage as u8 } else { Kind::Other as u8 };
+        self.dominant_by(Kind::Other as u8, leaf, |nd| nd.flags & flags::NO_TOTALS == 0, own)
+    }
+
+    /// Per node, the file types (bit `Kind as u8`) of the files at or below
+    /// it, classed as in `dominant_kinds`; a virtual disk file is a disk
+    /// image whatever it holds, and other pseudo nodes are no type. One
+    /// reverse pass, as children have higher ids than their parent.
+    pub fn kinds_below(&self) -> Vec<u16> {
         let n = self.nodes.len();
-        let mut dom = vec![Kind::Other as u8; n];
+        let mut m = vec![0u16; n];
         for id in (0..n).rev() {
             let nd = &self.nodes[id];
             if nd.flags & flags::DELETED != 0 {
                 continue;
             }
+            if nd.flags & flags::SLACK != 0 || nd.flags & flags::CONTAINER != 0 {
+                m[id] |= 1 << Kind::DiskImage as u8;
+            } else if nd.child_count == 0 && nd.flags & (flags::DIR | flags::VIRTUAL) == 0 {
+                m[id] |= 1 << (self.kind(id as u32) as u8 & 15);
+            }
+            if nd.flags & flags::NO_TOTALS == 0 {
+                if let Some(p) = self.parent(id as u32).filter(|&p| (p as usize) < id) {
+                    m[p as usize] |= m[id];
+                }
+            }
+        }
+        m
+    }
+
+    /// The age bucket (`age_bucket`) holding the most bytes below each node
+    /// (see `dominant_by`); files carry their own, unused space inside a
+    /// virtual disk the disk file's. Other pseudo nodes have no age and do
+    /// not count.
+    pub fn dominant_ages(&self, now: u32) -> Vec<u8> {
+        let leaf = |id: u32, nd: &Node| {
+            if nd.flags & flags::SLACK != 0 {
+                self.parent(id).map(|p| age_bucket(self.nodes[p as usize].mtime, now)).unwrap_or(AGE_UNKNOWN)
+            } else if nd.flags & flags::VIRTUAL != 0 {
+                AGE_UNKNOWN
+            } else {
+                age_bucket(nd.mtime, now)
+            }
+        };
+        let counts = |nd: &Node| nd.flags & flags::NO_TOTALS == 0 && !(nd.flags & flags::VIRTUAL != 0 && nd.flags & flags::SLACK == 0 && nd.child_count == 0);
+        self.dominant_by(AGE_UNKNOWN, leaf, counts, |nd| age_bucket(nd.mtime, now))
+    }
+
+    /// Per node, the class (< 16) holding the most bytes below it, summed
+    /// over the whole subtree rather than voted level by level, so a folder's
+    /// colour says what most of its bytes are. `leaf` classes a node without
+    /// children, `counts` says whether a node's bytes go to its parent, and
+    /// `own` classes a folder with nothing counted below it and the part of
+    /// a virtual disk file its interior does not fill. Children have higher
+    /// ids than their parent (depth-first numbering, grafts and pseudo nodes
+    /// appended), so one reverse pass completes a folder's sums before it
+    /// gets there; only the folders on the way down hold sums at a time.
+    fn dominant_by(&self, init: u8, leaf: impl Fn(u32, &Node) -> u8, counts: impl Fn(&Node) -> bool, own: impl Fn(&Node) -> u8) -> Vec<u8> {
+        /// Makes `acc` the sums of folder `p`, putting back the ones it held.
+        fn hold(sums: &mut FxHashMap<u32, [u64; 16]>, cur: &mut u32, acc: &mut [u64; 16], p: u32) {
+            if *cur != p {
+                if *cur != NONE {
+                    sums.insert(*cur, *acc);
+                }
+                *cur = p;
+                *acc = sums.remove(&p).unwrap_or_default();
+            }
+        }
+        let n = self.nodes.len();
+        let mut dom = vec![init; n];
+        let mut sums: FxHashMap<u32, [u64; 16]> = FxHashMap::default();
+        // the sums being added to stay out of the map: siblings mostly come in a row
+        let (mut cur, mut acc) = (NONE, [0u64; 16]);
+        for id in (0..n).rev() {
+            let nd = &self.nodes[id];
+            if nd.flags & flags::DELETED != 0 {
+                continue;
+            }
+            let up = if counts(nd) { self.parent(id as u32).filter(|&p| (p as usize) < id) } else { None };
             if nd.child_count == 0 {
-                if nd.flags & flags::DIR == 0 && nd.flags & flags::VIRTUAL == 0 {
-                    dom[id] = self.kind(id as u32) as u8;
+                let k = leaf(id as u32, nd);
+                dom[id] = k;
+                if let Some(p) = up {
+                    hold(&mut sums, &mut cur, &mut acc, p);
+                    acc[k as usize & 15] += nd.alloc;
                 }
                 continue;
             }
-            let mut h = [0u64; 16];
-            for &c in self.children(id as u32) {
-                let cn = &self.nodes[c as usize];
-                if cn.flags & (flags::DELETED | flags::LINK_DUP | flags::FREE) != 0 || (c as usize) <= id {
-                    continue;
-                }
-                let k = if cn.flags & flags::SLACK != 0 { Kind::DiskImage as u8 } else { dom[c as usize] };
-                h[(k as usize) & 15] += cn.alloc;
+            let mut h = if cur == id as u32 {
+                cur = NONE;
+                std::mem::take(&mut acc)
+            } else {
+                sums.remove(&(id as u32)).unwrap_or_default()
+            };
+            let mine = own(nd);
+            if nd.flags & flags::CONTAINER != 0 {
+                // the disk file keeps space its interior gave back until it is compacted
+                let inside: u64 = h.iter().sum();
+                h[mine as usize & 15] += nd.alloc.saturating_sub(inside);
             }
-            let mut best = (Kind::Other as usize, 0u64);
+            let mut best = (mine, 0u64);
             for (k, &b) in h.iter().enumerate() {
                 if b > best.1 {
-                    best = (k, b);
+                    best = (k as u8, b);
                 }
             }
-            dom[id] = best.0 as u8;
+            dom[id] = best.0;
+            if let Some(p) = up {
+                hold(&mut sums, &mut cur, &mut acc, p);
+                for (a, b) in acc.iter_mut().zip(h) {
+                    *a += b;
+                }
+            }
         }
         dom
+    }
+
+    /// Splits the space below `start` into disjoint pieces: files, folders
+    /// left closed, and the folders' own allocation. The largest folder opens
+    /// first, until `max_open` folders are open or opening one would make more
+    /// than `max_pieces` pieces. Pieces sum to the starts' allocation (a
+    /// virtual disk whose interior outgrows the file can exceed it).
+    pub fn breakdown(&self, start: &[u32], max_open: usize, max_pieces: usize) -> Vec<Piece> {
+        let mut pieces = Vec::new();
+        let mut heap = BinaryHeap::new();
+        let put = |c: u32, pieces: &mut Vec<Piece>, heap: &mut BinaryHeap<(u64, Reverse<u32>)>| {
+            let nd = &self.nodes[c as usize];
+            if nd.flags & flags::NO_TOTALS != 0 {
+                return;
+            }
+            if nd.child_count > 0 {
+                heap.push((nd.alloc, Reverse(c)));
+            } else {
+                pieces.push(Piece { node: c, bytes: nd.alloc, own: false });
+            }
+        };
+        for &s in start {
+            put(s, &mut pieces, &mut heap);
+        }
+        let mut opened = 0usize;
+        while let Some((alloc, Reverse(d))) = heap.pop() {
+            let kids = self.children(d);
+            // every folder still queued becomes at least one piece
+            if opened >= max_open || pieces.len() + heap.len() + kids.len() + 1 > max_pieces {
+                pieces.push(Piece { node: d, bytes: alloc, own: false });
+                continue;
+            }
+            opened += 1;
+            let mut sum = 0u64;
+            for &c in kids {
+                let cn = &self.nodes[c as usize];
+                if cn.flags & flags::NO_TOTALS == 0 {
+                    sum += cn.alloc;
+                }
+                put(c, &mut pieces, &mut heap);
+            }
+            if alloc > sum {
+                pieces.push(Piece { node: d, bytes: alloc - sum, own: true });
+            }
+        }
+        pieces
     }
 
     /// A node's own size and allocation: a folder's without what is below it.
@@ -2425,6 +2593,130 @@ mod tests {
         assert_eq!(Kind::from_u8(dom[t.resolve("vids").unwrap() as usize]), Kind::Video);
         assert_eq!(Kind::from_u8(dom[t.resolve(".ollama").unwrap() as usize]), Kind::Model);
         assert_eq!(Kind::from_u8(dom[t.root as usize]), Kind::Model);
+    }
+
+    #[test]
+    fn dominant_kinds_sum_the_bytes_below() {
+        const MB: u64 = 1 << 20;
+        let mut b = TreeBuilder::new(true);
+        let root = b.push(NONE, "C:", flags::DIR | flags::FS_ROOT, 0, 0, 0);
+        b.root = root;
+        // each subfolder holds more model than code, the folder more code
+        let mix = b.push(root, "mix", flags::DIR, 0, 0, 0);
+        for i in 0..3 {
+            let s = b.push(mix, &format!("s{i}"), flags::DIR, 0, 0, 0);
+            b.push(s, "m.gguf", 0, 100 * MB, 100 * MB, 0);
+            b.push(s, "c.py", 0, 90 * MB, 90 * MB, 0);
+        }
+        b.push(mix, "extra.py", 0, 50 * MB, 50 * MB, 0);
+        let d = b.push(root, "wsl", flags::DIR, 0, 0, 0);
+        b.push(d, "ext4.vhdx", 0, 2 * MB, 2 * MB, 0);
+        let mut t = b.finalize(TreeInfo { root_path: "C:\\".into(), ..Default::default() });
+        let dom = t.dominant_kinds();
+        assert_eq!(Kind::from_u8(dom[t.resolve("mix\\s0").unwrap() as usize]), Kind::Model);
+        assert_eq!(Kind::from_u8(dom[t.resolve("mix").unwrap() as usize]), Kind::Code);
+        assert_eq!(Kind::from_u8(dom[t.root as usize]), Kind::Code);
+        // a virtual disk: what its interior holds, and the file's bytes it does not fill
+        let vhdx = t.resolve("wsl\\ext4.vhdx").unwrap();
+        let mut lb = TreeBuilder::new(false);
+        let r = lb.push(NONE, "/", flags::DIR | flags::FS_ROOT, 0, 0, 0);
+        lb.root = r;
+        let home = lb.push(r, "home", flags::DIR, 0, 0, 0);
+        lb.push(home, "w.gguf", 0, 3 * MB / 2, 3 * MB / 2, 0);
+        let info = crate::codec::HelperInfo { total_bytes: 1 << 30, free_bytes: (1 << 30) - 3 * MB / 2, used_bytes: 3 * MB / 2, ..Default::default() };
+        t.graft(vhdx, &crate::wsl::wrap_for_graft(lb, &info, 2 * MB, "Ubuntu"), "Ubuntu");
+        let dom = t.dominant_kinds();
+        assert_eq!(Kind::from_u8(dom[vhdx as usize]), Kind::Model);
+        let w = t.resolve_from(t.grafts[0].fs_root, &["home", "w.gguf"]).unwrap();
+        t.remove_subtree(w);
+        let dom = t.dominant_kinds();
+        assert_eq!(Kind::from_u8(dom[vhdx as usize]), Kind::DiskImage, "the file keeps its size until compacted");
+    }
+
+    #[test]
+    fn dominant_ages_by_bytes() {
+        let now = 1_000 * 1440;
+        let day = |d: u32| now - d * 1440;
+        for (d, b) in [(0, 0), (7, 0), (8, 1), (30, 1), (31, 2), (90, 2), (91, 3), (365, 3), (366, 4), (730, 4), (731, 5)] {
+            assert_eq!(age_bucket(day(d), now), b, "{d} days");
+        }
+        assert_eq!(age_bucket(0, now), AGE_UNKNOWN);
+        let mut b = TreeBuilder::new(true);
+        let root = b.push(NONE, "C:", flags::DIR | flags::FS_ROOT, 0, 0, 0);
+        b.root = root;
+        let d = b.push(root, "d", flags::DIR, 0, 0, 0);
+        b.push(d, "old.iso", 0, 1 << 30, 1 << 30, day(800));
+        b.push(d, "new.txt", 0, 1 << 20, 1 << 20, day(1));
+        b.push(root, "empty", flags::DIR, 0, 0, day(40));
+        // two subfolders mostly old, but more new bytes in all
+        let e = b.push(root, "e", flags::DIR, 0, 0, 0);
+        for sub in ["a", "b"] {
+            let f = b.push(e, sub, flags::DIR, 0, 0, 0);
+            b.push(f, "old.bin", 0, 60 << 20, 60 << 20, day(800));
+            b.push(f, "new.bin", 0, 50 << 20, 50 << 20, day(2));
+        }
+        b.push(e, "new2.bin", 0, 30 << 20, 30 << 20, day(2));
+        let mut t = b.finalize(TreeInfo { root_path: "C:\\".into(), ..Default::default() });
+        t.add_virtual_child(t.root, "Unaccounted space", flags::UNACCOUNTED, 0, 4 << 30);
+        let ages = t.dominant_ages(now);
+        assert_eq!(ages[t.resolve("e\\a").unwrap() as usize], 5);
+        assert_eq!(ages[t.resolve("e").unwrap() as usize], 0, "bytes are summed, not voted");
+        // the newest file dates the folder, its bytes do not
+        assert_eq!(t.node(t.resolve("d").unwrap()).mtime, day(1));
+        assert_eq!(ages[t.resolve("d").unwrap() as usize], 5);
+        assert_eq!(ages[t.resolve("d\\new.txt").unwrap() as usize], 0);
+        assert_eq!(ages[t.resolve("empty").unwrap() as usize], 2);
+        // pseudo nodes have no age and do not outvote real files
+        assert_eq!(ages[t.resolve("Unaccounted space").unwrap() as usize], AGE_UNKNOWN);
+        assert_eq!(ages[t.root as usize], 5);
+    }
+
+    #[test]
+    fn breakdown_covers_the_subtree() {
+        let mut b = TreeBuilder::new(true);
+        let root = b.push(NONE, "C:", flags::DIR | flags::FS_ROOT, 0, 0, 0);
+        b.root = root;
+        let big = b.push(root, "big", flags::DIR, 0, 4096, 0);
+        let inner = b.push(big, "inner", flags::DIR, 0, 4096, 0);
+        for i in 0..20 {
+            b.push(inner, &format!("f{i}.bin"), 0, 1 << 20, 1 << 20, 0);
+        }
+        b.push(big, "x.iso", 0, 50 << 20, 50 << 20, 0);
+        let small = b.push(root, "small", flags::DIR, 0, 4096, 0);
+        for i in 0..5 {
+            b.push(small, &format!("s{i}.txt"), 0, 1000, 4096, 0);
+        }
+        b.push(root, "top.mp4", 0, 7 << 20, 7 << 20, 0);
+        let t = b.finalize(TreeInfo { root_path: "C:\\".into(), ..Default::default() });
+        let r = t.root;
+        let check = |p: &[Piece]| {
+            let sum: u64 = p.iter().map(|x| x.bytes).sum();
+            assert_eq!(sum, t.node(r).alloc);
+            // disjoint: no piece lies inside another non-own piece
+            for a in p {
+                for b in p {
+                    if a != b && !b.own && a.node != b.node {
+                        assert!(!t.is_ancestor(b.node, a.node), "{} inside {}", t.name(a.node), t.name(b.node));
+                    }
+                }
+            }
+        };
+        let all = t.breakdown(&[r], usize::MAX, usize::MAX);
+        check(&all);
+        assert_eq!(all.iter().filter(|p| !p.own).count(), 20 + 1 + 5 + 1);
+        // one folder: the root; then the largest one, "big", before "small"
+        let one = t.breakdown(&[r], 1, usize::MAX);
+        check(&one);
+        assert!(one.iter().any(|p| p.node == t.resolve("big").unwrap() && !p.own));
+        let two = t.breakdown(&[r], 2, usize::MAX);
+        check(&two);
+        assert!(two.iter().any(|p| p.node == t.resolve("big\\inner").unwrap()));
+        assert!(two.iter().any(|p| p.node == t.resolve("small").unwrap() && !p.own));
+        // a folder that would overflow the piece budget stays closed
+        let capped = t.breakdown(&[r], usize::MAX, 10);
+        check(&capped);
+        assert!(capped.len() <= 10, "{}", capped.len());
+        assert!(capped.iter().any(|p| p.node == t.resolve("big\\inner").unwrap() && !p.own));
     }
 
     /// A rescan's result: a root holding each walked builder under its path.

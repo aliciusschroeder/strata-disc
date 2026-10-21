@@ -12,6 +12,7 @@ pub mod paged;
 pub mod query;
 pub mod rmtree;
 pub mod tree;
+pub mod treemap;
 pub mod walk;
 pub mod wsl;
 

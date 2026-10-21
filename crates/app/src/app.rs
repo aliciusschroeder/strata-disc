@@ -44,7 +44,7 @@ pub enum Msg {
     /// File-type totals for the Types tab: (vol, gen, location), per kind, per extension.
     TypeStats((usize, u64, u32), Vec<(strata_core::kind::Kind, u64, u64)>, Vec<(String, u64, u64)>),
     /// Freed-if-deleted and age buckets for the Details tab.
-    DetailStats((usize, u64, u32), Option<u64>, [u64; 6]),
+    DetailStats((usize, u64, u32), Option<u64>, [u64; 7]),
     /// A report was written: (its title, the file or why not).
     Report(&'static str, Result<std::path::PathBuf, String>),
 }
@@ -138,7 +138,7 @@ pub struct StrataApp {
     pub(crate) item_sel: FxHashMap<(usize, u64, u32, u64), bool>,
     pub(crate) types_cache: Option<((usize, u64, u32), Vec<(strata_core::kind::Kind, u64, u64)>, Vec<(String, u64, u64)>)>,
     /// Freed-if-deleted size and age buckets of the node shown in Details.
-    pub(crate) details_cache: Option<((usize, u64, u32), Option<u64>, [u64; 6])>,
+    pub(crate) details_cache: Option<((usize, u64, u32), Option<u64>, [u64; 7])>,
     /// Stats jobs in flight, so each is requested once.
     pub(crate) types_pending: Option<(usize, u64, u32)>,
     pub(crate) details_pending: Option<(usize, u64, u32)>,
@@ -176,21 +176,12 @@ pub struct StrataApp {
 const EXPAND_MAX_DIRS: usize = 5_000;
 const EXPAND_MAX_ROWS: usize = 100_000;
 
-/// Normalized rect of `n` (or its closest ancestor drawn) in a layout.
+/// Normalized rect of `n` in a layout: its tile, or where it is inside a
+/// folder tile or among the small items.
 pub(crate) fn node_uv(l: &crate::treemap::Layout, t: &Tree, n: u32) -> Option<Rect> {
-    let mut x = Some(n);
-    while let Some(c) = x {
-        if c == l.root_node {
-            return None;
-        }
-        if let Some(i) = l.find_node(c).filter(|&i| i != 0) {
-            let r = &l.items[i].r;
-            let (w, h) = (l.w as f32, l.h as f32);
-            return Some(Rect::from_min_max(pos2(r.x0 / w, r.y0 / h), pos2(r.x1 / w, r.y1 / h)));
-        }
-        x = t.parent(c);
-    }
-    None
+    let (r, _) = l.locate(t, n)?;
+    let (w, h) = (l.w as f32, l.h as f32);
+    Some(Rect::from_min_max(pos2(r.x0 / w, r.y0 / h), pos2(r.x1 / w, r.y1 / h)))
 }
 
 pub fn now_min() -> u32 {
@@ -1107,17 +1098,14 @@ impl StrataApp {
                     self.tm.pending = None;
                     let opts = egui::TextureOptions::LINEAR;
                     let tex = self.ctx.load_texture("treemap", r.image, opts);
-                    // keep the previous picture for instant back / zoom out
+                    // keep the previous picture for instant back / zoom out, or
+                    // going back to the colours, filter, levels or size just left
                     if let (Some(ok), Some(otex), Some(ol)) = (self.tm.key, self.tm.tex.take(), self.tm.layout.take()) {
-                        if ok.w == key.w && ok.h == key.h && ok.gen == key.gen && ok.root != key.root {
-                            self.tm.cache.retain(|c| c.0 != ok);
-                            self.tm.cache.push((ok, otex, ol));
-                            while self.tm.cache.len() > 4 {
-                                drop(self.tm.cache.remove(0));
-                            }
+                        if ok != key && (ok.vol != key.vol || ok.gen == key.gen) {
+                            self.tm.keep((ok, otex, ol), &key);
                         }
                     }
-                    self.tm.cache.retain(|c| c.0.gen == key.gen && c.0.w == key.w && c.0.h == key.h);
+                    self.tm.forget_older(key.vol, key.gen);
                     if let Some((pvi, old)) = self.tm.pending_zoom_out {
                         if let Some(t) = self.vols.get(pvi).and_then(|v| v.tree.clone()).filter(|_| key.vol == pvi) {
                             if key.root != old && t.is_ancestor(key.root, old) {
@@ -1133,6 +1121,15 @@ impl StrataApp {
                     self.tm.tex = Some(tex);
                     self.tm.layout = Some(Arc::new(r.layout));
                     self.tm.dom = Some((key.vol, key.gen, r.dom));
+                    if let Some((day, d)) = r.dom_age {
+                        self.tm.dom_age = Some((key.vol, key.gen, day, d));
+                    }
+                    if let Some(k) = r.kinds {
+                        self.tm.kinds = Some((key.vol, key.gen, k));
+                    }
+                    if let Some(x) = r.totals {
+                        self.tm.totals = Some((key.vol, key.gen, key.root, x));
+                    }
                     self.tm.key = Some(key);
                     self.tm.hover = None;
                 }
@@ -2577,8 +2574,9 @@ impl StrataApp {
                 self.search.text.clear();
                 self.search.active = false;
                 self.request_search();
-            } else if self.tm.kind_filter.is_some() {
+            } else if self.tm.kind_filter.is_some() || self.tm.pin.is_some() {
                 self.tm.kind_filter = None;
+                self.tm.pin = None;
             } else if let Some(v) = self.vols.get_mut(self.cur) {
                 v.view.multi.clear();
             }

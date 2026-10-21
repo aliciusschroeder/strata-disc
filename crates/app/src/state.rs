@@ -31,6 +31,8 @@ pub struct Settings {
     pub wsl_start_stopped: bool,
     pub show_free: bool,
     pub color_mode: ColorMode,
+    /// Folder levels the treemap draws as boxes, 1..=4; 0 for all.
+    pub tm_levels: u8,
     pub excluded: Vec<String>,
     pub sidebar_w: f32,
     pub tree_h: f32,
@@ -59,6 +61,7 @@ impl Default for Settings {
             wsl_start_stopped: false,
             show_free: false,
             color_mode: ColorMode::Type,
+            tm_levels: 3,
             excluded: Vec::new(),
             sidebar_w: 410.0,
             tree_h: 330.0,
@@ -326,6 +329,21 @@ pub struct TmKey {
     pub show_free: bool,
     pub dark: bool,
     pub kind: Option<u8>,
+    pub levels: u8,
+    /// Pixels per point (`f32::to_bits`).
+    pub ppp: u32,
+    /// Class of the colouring shown alone (legend isolate).
+    pub iso: Option<u8>,
+    /// Hash of the excluded paths, only in the Cleanup lens.
+    pub excl: u64,
+}
+
+impl TmKey {
+    /// The same picture but for the colour shown alone (a legend chip
+    /// hovered or pinned).
+    pub fn iso_only(&self, o: &TmKey) -> bool {
+        self.iso != o.iso && TmKey { iso: None, ..*self } == TmKey { iso: None, ..*o }
+    }
 }
 
 pub struct Anim {
@@ -336,6 +354,13 @@ pub struct Anim {
     pub to_uv: egui::Rect,
     pub tex: TextureHandle,
 }
+
+/// A node looked up in a treemap geometry (see `Geo::locate`).
+pub type LocSlot = (Arc<crate::treemap::Geo>, u32, Option<(crate::treemap::TmRect, strata_core::treemap::Spot)>);
+
+/// The treemap's hover card for (picture, item, selection, analysis,
+/// exclusions hash, selection under the pointer).
+pub type CardSlot = ((TmKey, usize, Option<u32>, u64, u64, bool), Arc<crate::view_center::CardData>);
 
 #[derive(Default)]
 pub struct TreemapState {
@@ -350,13 +375,76 @@ pub struct TreemapState {
     pub kind_filter: Option<strata_core::kind::Kind>,
     pub render_ms: u64,
     /// Recently shown pictures, so going back or zooming out is instant.
-    pub cache: Vec<(TmKey, TextureHandle, Arc<Layout>)>,
+    pub cache: Vec<Kept>,
+    /// The picture left for a colour shown alone (or the other way round),
+    /// apart from `cache` so hovering legend chips does not push out the
+    /// pictures kept for going back; it holds on to the one with all colours.
+    pub iso_slot: Option<Kept>,
     /// Time of the last wheel zoom (touchpads send many small events).
     pub last_wheel: f64,
     /// Node whose right-click menu is open: (volume, generation, node).
     pub menu_node: Option<(usize, u64, u32)>,
     /// Dominant file type per node for (volume, generation), reused across renders.
     pub dom: Option<(usize, u64, Arc<Vec<u8>>)>,
+    /// Dominant age bucket per node for (volume, generation, day).
+    pub dom_age: Option<(usize, u64, u32, Arc<Vec<u8>>)>,
+    /// File types below each node for (volume, generation), once a type filter needed them.
+    pub kinds: Option<(usize, u64, Arc<Vec<u16>>)>,
+    /// Bytes per file type of (volume, generation, location), for the Type legend.
+    pub totals: Option<(usize, u64, u32, Arc<Vec<(u8, u64)>>)>,
+    /// Legend class pinned in a colouring (the Type pin is `kind_filter`).
+    pub pin: Option<(ColorMode, u8)>,
+    /// Legend class under the pointer.
+    pub iso_hover: Option<u8>,
+    /// Excluded paths resolved for (volume, generation, hash of the paths).
+    pub excl: Option<(usize, u64, u64, Arc<FxHashSet<u32>>)>,
+    /// Where the selection and the node hovered elsewhere are in the shown
+    /// picture's geometry: (geometry, node, rect in pixels, drawn on its own).
+    pub sel_loc: Option<LocSlot>,
+    pub spot_loc: Option<LocSlot>,
+    /// Hover card of the tile under the pointer, built when it changes.
+    pub card: Option<CardSlot>,
+}
+
+/// A picture kept for later: its key, texture and layout.
+pub type Kept = (TmKey, TextureHandle, Arc<Layout>);
+
+impl TreemapState {
+    /// Keeps a picture left for one with key `new`: in the cache (the last
+    /// four), or in `iso_slot` when only the colour shown alone differs.
+    pub fn keep(&mut self, old: Kept, new: &TmKey) {
+        if old.0.iso_only(new) {
+            // from one chip to the next: the picture with all colours stays,
+            // so leaving the legend is instant
+            let base = self.iso_slot.as_ref().is_some_and(|s| s.0.iso.is_none() && s.0.iso_only(new));
+            if old.0.iso.is_none() || !base {
+                self.iso_slot = Some(old);
+            }
+            return;
+        }
+        self.cache.retain(|c| c.0 != old.0);
+        self.cache.push(old);
+        while self.cache.len() > 4 {
+            drop(self.cache.remove(0));
+        }
+    }
+
+    /// A kept picture with this key, taken out.
+    pub fn take_kept(&mut self, key: &TmKey) -> Option<Kept> {
+        if let Some(pos) = self.cache.iter().position(|c| c.0 == *key) {
+            return Some(self.cache.remove(pos));
+        }
+        self.iso_slot.take_if(|c| c.0 == *key)
+    }
+
+    /// Lets go of the kept pictures of volume `vol` from before tree
+    /// generation `gen`; those of another size stay (the map changes size
+    /// and back with the window and the tree table).
+    pub fn forget_older(&mut self, vol: usize, gen: u64) {
+        let fresh = |k: &TmKey| k.vol != vol || k.gen == gen;
+        self.cache.retain(|c| fresh(&c.0));
+        self.iso_slot = self.iso_slot.take().filter(|c| fresh(&c.0));
+    }
 }
 
 #[derive(Default)]
@@ -696,6 +784,93 @@ impl ScopeCache {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_colour_shown_alone_is_its_own_picture_slot() {
+        let k = TmKey {
+            vol: 0,
+            gen: 1,
+            root: 5,
+            w: 800,
+            h: 400,
+            mode: ColorMode::Age,
+            hl_gen: 0,
+            cleanup_gen: 0,
+            show_free: false,
+            dark: true,
+            kind: None,
+            levels: 3,
+            ppp: 0,
+            iso: None,
+            excl: 0,
+        };
+        let hovered = TmKey { iso: Some(2), ..k };
+        assert!(k.iso_only(&hovered) && hovered.iso_only(&k));
+        assert!(hovered.iso_only(&TmKey { iso: Some(4), ..k }));
+        assert!(!k.iso_only(&k));
+        assert!(!k.iso_only(&TmKey { root: 6, iso: Some(2), ..k }));
+        assert!(!k.iso_only(&TmKey { kind: Some(1), ..k }));
+    }
+
+    #[test]
+    fn kept_pictures_come_back_and_leaving_the_legend_is_instant() {
+        let base = TmKey {
+            vol: 0,
+            gen: 1,
+            root: 5,
+            w: 800,
+            h: 400,
+            mode: ColorMode::Type,
+            hl_gen: 0,
+            cleanup_gen: 0,
+            show_free: false,
+            dark: false,
+            kind: None,
+            levels: 3,
+            ppp: 0,
+            iso: None,
+            excl: 0,
+        };
+        let ctx = egui::Context::default();
+        let layout = Arc::new(Layout {
+            geo: Default::default(),
+            shade: Default::default(),
+            geo_key: (1, false, 3, 0),
+            shade_key: (ColorMode::Type, 0, 0, 0),
+            fill: Vec::new(),
+            dim: Vec::new(),
+            patches: Default::default(),
+        });
+        let pic = |k: TmKey| -> Kept { (k, ctx.load_texture("t", egui::ColorImage::new([1, 1], vec![egui::Color32::BLACK]), Default::default()), layout.clone()) };
+        let mut s = TreemapState::default();
+        // over one chip, then the next: the picture with all colours stays
+        let (a, b) = (TmKey { iso: Some(1), ..base }, TmKey { iso: Some(2), ..base });
+        s.keep(pic(base), &a);
+        s.keep(pic(a), &b);
+        assert!(s.cache.is_empty());
+        assert!(s.take_kept(&a).is_none());
+        assert_eq!(s.take_kept(&base).map(|k| k.0), Some(base));
+        // back from the legend: the chip's picture waits in the slot
+        s.keep(pic(b), &base);
+        assert_eq!(s.iso_slot.as_ref().map(|k| k.0), Some(b));
+        // the last four others, the newest kept
+        let other = TmKey { root: 99, ..base };
+        for r in 1..=6 {
+            s.keep(pic(TmKey { root: r, ..base }), &other);
+        }
+        assert_eq!(s.cache.iter().map(|k| k.0.root).collect::<Vec<_>>(), [3, 4, 5, 6]);
+        assert!(s.take_kept(&TmKey { root: 2, ..base }).is_none());
+        assert!(s.take_kept(&TmKey { root: 6, ..base }).is_some());
+        // another size stays; an older tree of the volume goes, another volume's stays
+        s.keep(pic(TmKey { h: 368, ..base }), &base);
+        s.keep(pic(TmKey { vol: 1, gen: 7, ..base }), &base);
+        s.forget_older(0, 1);
+        assert_eq!(s.cache.len(), 4);
+        s.forget_older(0, 2);
+        assert_eq!(s.cache.iter().map(|k| k.0.vol).collect::<Vec<_>>(), [1]);
+        assert!(s.iso_slot.is_none());
+    }
+
     use strata_core::insights::Clean;
 
     /// A plan entry for `node` (inside `up`), a copy of duplicate `set` when given.
