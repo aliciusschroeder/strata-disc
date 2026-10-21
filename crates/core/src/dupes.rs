@@ -62,7 +62,8 @@ pub fn size_groups(t: &Tree, min: u64, max_files: usize) -> Vec<Vec<u32>> {
         if nd.size < min {
             continue;
         }
-        if nd.flags & (flags::LINK_DUP | flags::CLOUD | flags::VIRTUAL | flags::SYSTEM | flags::SPARSE | flags::SYMLINK | flags::CONTAINER) != 0 {
+        // reading an online-only or offline file would recall it
+        if nd.flags & (flags::LINK_DUP | flags::CLOUD | flags::OFFLINE | flags::VIRTUAL | flags::SYSTEM | flags::SPARSE | flags::SYMLINK | flags::CONTAINER) != 0 {
             continue;
         }
         by.entry(nd.size).or_default().push(id);
@@ -136,7 +137,9 @@ pub fn insight(t: &Tree, groups: &[DupGroup], now: u32, min: u64) -> Option<Insi
         }
         let has_linux = nodes.iter().any(|&n| t.node(n).flags & flags::LINUX != 0);
         let has_win = nodes.iter().any(|&n| t.node(n).flags & flags::LINUX == 0);
-        nodes.sort_by_key(|&n| (t.node(n).flags & flags::LINUX != 0, t.node(n).mtime, t.path(n).len()));
+        // the copy kept: one a cloud provider syncs (deleting it there deletes it everywhere),
+        // then the Windows one, the oldest, the shortest path
+        nodes.sort_by_key(|&n| (t.node(n).flags & flags::SYNCED == 0, t.node(n).flags & flags::LINUX != 0, t.node(n).mtime, t.path(n).len()));
         let keep = nodes[0];
         let keep_side = side(t, keep);
         let how_sure = if g.verified { "identical content" } else { "same size and sampled content" };
@@ -192,7 +195,10 @@ pub fn insight(t: &Tree, groups: &[DupGroup], now: u32, min: u64) -> Option<Insi
                 continue;
             }
             let parent = t.parent(n).map(|p| t.name(p).to_string()).unwrap_or_default();
-            let note = if n_side != keep_side { format!("{how_sure} with the copy on {keep_side}") } else { format!("{how_sure} with {}", t.rel_path(t.root, keep)) };
+            let mut note = if n_side != keep_side { format!("{how_sure} with the copy on {keep_side}") } else { format!("{how_sure} with {}", t.rel_path(t.root, keep)) };
+            if nd.flags & flags::SYNCED != 0 {
+                note.push_str(" · synced: deleting it deletes it in the cloud too");
+            }
             items.push(Item {
                 node: n,
                 bytes: nd.alloc,
@@ -277,5 +283,53 @@ mod tests {
         let it = ins.items.iter().find(|i| i.label.starts_with("Qwen/Qwen3-8B")).expect("model copy");
         let c = it.cmd.as_ref().unwrap();
         assert_eq!((c.text.as_str(), c.shell.as_str()), ("HF_HUB_CACHE=/home/sam/.cache/huggingface/hub hf cache rm model/Qwen/Qwen3-8B -y", "wsl:Ubuntu-24.04"));
+    }
+
+    #[test]
+    fn the_synced_copy_is_kept_and_small_copies_follow_the_threshold() {
+        use crate::tree::{TreeBuilder, TreeInfo, NONE};
+        const MB: u64 = 1 << 20;
+        let mut b = TreeBuilder::new(true);
+        let r = b.push(NONE, "C:", flags::DIR | flags::FS_ROOT, 0, 0, 0);
+        b.root = r;
+        let me = b.push(r, "Users", flags::DIR, 0, 0, 0);
+        let me = b.push(me, "me", flags::DIR, 0, 0, 0);
+        let synced = flags::REPARSE | flags::SYNCED;
+        let od = b.push(me, "OneDrive", flags::DIR | synced, 0, 0, 0);
+        let dl = b.push(me, "Downloads", flags::DIR, 0, 0, 0);
+        // the OneDrive copy is the newer one, yet the one kept
+        b.push(dl, "a.iso", 0, 100 * MB, 100 * MB, 10);
+        b.push(od, "a.iso", synced, 100 * MB, 100 * MB, 20);
+        b.push(dl, "b.zip", 0, 80 * MB, 80 * MB, 10);
+        b.push(od, "b.zip", synced, 80 * MB, 80 * MB, 20);
+        let old = b.push(od, "old", flags::DIR | synced, 0, 0, 0);
+        b.push(old, "b.zip", synced, 80 * MB, 80 * MB, 30);
+        b.push(dl, "x.bin", 0, 40 * MB, 40 * MB, 10);
+        b.push(od, "x.bin", 0, 40 * MB, 40 * MB, 20);
+        let t = b.finalize(TreeInfo { root_path: "C:\\".into(), ..Default::default() });
+        let groups: Vec<DupGroup> = ["a.iso", "b.zip", "x.bin"]
+            .iter()
+            .map(|n| {
+                let nodes: Vec<u32> = (0..t.nodes.len() as u32).filter(|&i| t.name(i) == *n).collect();
+                DupGroup { size: t.node(nodes[0]).size, nodes, verified: true }
+            })
+            .collect();
+        let rows = |ins: &Insight| {
+            let mut v = ins.items.iter().map(|i| t.rel_path(t.root, i.node)).collect::<Vec<_>>();
+            v.sort();
+            v
+        };
+        let ins = insight(&t, &groups, 0, 64 * MB).unwrap();
+        // the 40 MB copy alone is under the threshold
+        assert_eq!(rows(&ins), ["Users\\me\\Downloads\\a.iso", "Users\\me\\Downloads\\b.zip", "Users\\me\\OneDrive\\old\\b.zip"]);
+        assert!(ins.summary.starts_with("260 MB wasted by 3 extra copies"), "{}", ins.summary);
+        // a second synced copy says what deleting it does
+        for it in &ins.items {
+            assert_eq!(it.note.ends_with("deletes it in the cloud too"), t.name(t.parent(it.node).unwrap()) == "old", "{}", it.note);
+        }
+        let ins = insight(&t, &groups, 0, MB).unwrap();
+        assert_eq!(ins.items.len(), 4);
+        assert!(ins.summary.starts_with("300 MB wasted by 4 extra copies"), "{}", ins.summary);
+        assert!(insight(&t, &groups, 0, 400 * MB).is_none());
     }
 }

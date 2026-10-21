@@ -506,12 +506,14 @@ fn win_tree(seed: u64) -> (Tree, u32, u32) {
     s.many(pexp, 1200, &["jpg", "heic", "dng"], 2 * MB, 40 * MB, (500, 520));
     let docs = s.dir(home, "Documents");
     s.many(docs, 400, &["pdf", "docx", "xlsx", "md"], 10_000, 20 * MB, (5, 1500));
+    // marked offline (attrib +O) but its data is still here
+    s.fl(docs, "Tax return 2019.zip", 48 * MB, 1900, flags::OFFLINE);
     // OneDrive with cloud placeholders
     let od = s.dir(home, "OneDrive");
     let odd = s.dir(od, "Archive");
     for i in 0..300 {
         let sz = s.r.range(MB, 200 * MB);
-        s.fl(odd, &format!("scan_{i:04}.pdf"), sz, 800, flags::CLOUD);
+        s.fl(odd, &format!("scan_{i:04}.pdf"), sz, 800, flags::CLOUD | flags::OFFLINE);
     }
     let odl = s.dir(od, "Work");
     s.many(odl, 150, &["pptx", "xlsx", "pdf"], MB, 80 * MB, (30, 600));
