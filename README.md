@@ -1,20 +1,20 @@
 # Strata
 
-Disk space analyzer for Windows and WSL 2. Strata scans NTFS volumes by reading the master file table directly, looks inside WSL virtual disks, and turns the result into ranked cleanup suggestions for a developer machine: build artifacts, package caches, AI models, duplicates, cold data, and what grew since the last scan.
+Disk space analyzer for Windows and WSL 2. Strata reads the NTFS master file table directly, scans inside WSL virtual disks, and ranks cleanup suggestions for developer machines: build artifacts, package caches, AI models, duplicates, cold data, and growth since the last scan.
 
-One portable `strata.exe`, no installer. The Linux helper that scans WSL distros is embedded in the executable.
+Ships as one portable `strata.exe` with the WSL helper embedded. No installer.
 
 ## Features
 
-- MFT scan: when elevated, NTFS volumes are read raw, with several concurrent readers and a pool of record parsers. Without elevation, or on ReFS, exFAT and network shares, a parallel directory walker using `GetFileInformationByHandleEx` takes over.
+- Scanning: elevated, NTFS volumes are read raw from the MFT with concurrent readers and a parser pool. Unelevated, and on ReFS, exFAT and network shares, a parallel directory walker (`GetFileInformationByHandleEx`) is used.
 - WSL: each WSL 2 distro is scanned from inside by a static Linux helper streamed in through `wsl.exe`. The result is grafted into the Windows tree under the distro's `ext4.vhdx`, together with the virtual disk's trapped free space.
-- Treemap: squarified cushion treemap, rendered on worker threads. Color by file type, age or cleanup safety. A click selects and goes one level deeper on each further click; a double-click selects the item under the pointer. A grafted WSL file system gets a dashed frame and a tag with its distro, also around the whole picture when zoomed inside it.
-- Tree table: sortable by size, name, file count and modification time. "Collapse all" in its header closes every folder except the way to the selection and to the treemap's location; a folder's right-click menu expands or collapses everything within it (nearest levels first, up to 5,000 folders and a list of 100,000 rows).
-- Rescans keep the view: location, selection (its nearest folder when it is gone), expanded folders, the rows in view, the sidebar scope, ticks and clean modes of insight items and the picked search result follow by path, also into WSL once the distro is grafted again; the previous insights stay up, dimmed, until the new ones are in.
-- Insights: ranked, explained, hard-link-aware suggestions in 13 categories: dev artifacts, package caches, AI models, app caches, system, WSL, downloads, duplicates, cold data, growth, large files, virtual machines, games. Each suggestion states what the location is and how to clean it; browser cache items name their browser and profile. Insights and Types follow the selection in the tree and cover only that folder, with "Whole drive" going back. Cards tick items one by one or all at once, list 8 items and "Show next 20" or all. A setting puts WSL items in separate cards per distro (tagged with the distro) or together with the Windows items. Where a tool offers more than one way (prune the pnpm store or uv cache, or delete it whole), the chip under the item picks how; sizes, totals and the cleanup plan follow it.
-- Duplicates: size groups, then a hash of three 64 KiB samples, then a full BLAKE3 hash within a read budget. Matching works across the WSL boundary, so model weights downloaded both on Windows and inside Linux are found.
-- History: scan snapshots are kept under `%LOCALAPPDATA%\Strata\history` (40 by default) and compared to show what grew, on the whole drive or inside the folder Insights cover.
-- Cleanup: a confirmed plan moves items to the Recycle Bin or deletes them permanently, deletes inside WSL through the helper, runs the cleaning commands some locations require (one terminal per shell), and optionally compacts the affected WSL disks with `diskpart` afterwards. The dialog ticks entries all at once or per insight, shows progress while it runs and can be stopped part-way; every run is kept in a cleanup history (`%LOCALAPPDATA%\Strata\cleanups.jsonl`, the last 300) with what went where and how long it took, and can be exported as a diagnostics file.
+- Treemap: squarified cushion treemap rendered on worker threads, colored by file type, age or cleanup safety. Grafted WSL file systems are framed and tagged with their distro.
+- Tree table: sortable by size, name, file count and modification time. "Collapse all" keeps the path to the selection open; a folder's context menu expands or collapses everything within it.
+- Rescans keep location, selection, expanded folders, scroll position, sidebar scope and insight choices, matched by path, including inside WSL. Previous insights stay visible, dimmed, until the new ones are ready.
+- Insights: ranked, hard-link-aware suggestions in 13 categories: dev artifacts, package caches, AI models, app caches, system, WSL, downloads, duplicates, cold data, growth, large files, virtual machines, games. Each item states what the location is and how to clean it. Insights cover the selected folder or the whole drive. Where a tool offers several methods (prune the pnpm store or uv cache, or delete it), the item picks one and sizes and the cleanup plan follow. A setting shows WSL items per distro or merged with Windows items.
+- Duplicates: size groups, then a hash of three 64 KiB samples, then a full BLAKE3 hash within a read budget. Matching works across the WSL boundary.
+- History: scan snapshots in `%LOCALAPPDATA%\Strata\history` (40 by default), compared to show growth on the whole drive or the folder Insights cover.
+- Cleanup: a confirmed plan moves items to the Recycle Bin or deletes them, deletes inside WSL through the helper, runs the cleaning commands some locations require, and optionally compacts affected WSL disks with `diskpart`. Runs can be stopped part-way and are logged to `%LOCALAPPDATA%\Strata\cleanups.jsonl` (last 300), exportable as a diagnostics file.
 
 ## Search
 
@@ -73,7 +73,7 @@ strata [PATH...] [--demo] [--no-scan] [--no-elevate] [--bench [DRIVE]] [--bench-
 | `--bench [DRIVE]` | scan fixed drives (or `DRIVE`, e.g. `C:`) and print timings to the console |
 | `--bench-demo` | build the demo tree and time the insights analysis |
 
-On start, Strata asks to relaunch as administrator, which enables the MFT scan. Declining is remembered; the status bar offers elevation again. Settings live in `%LOCALAPPDATA%\Strata\settings.json`.
+On start, Strata asks to relaunch as administrator for the MFT scan. Declining is remembered; the status bar offers elevation again. Settings live in `%LOCALAPPDATA%\Strata\settings.json`.
 
 ## Layout
 
@@ -88,7 +88,7 @@ The tree stores 48-byte nodes in one vector with children in CSR form, sorted by
 
 ## Building
 
-Windows is the real target; the app is cross-compiled from Linux with mingw. The app embeds the WSL helper at compile time, so the helper is built first:
+Windows is the target; the app is cross-compiled from Linux with mingw. The app embeds the WSL helper at compile time, so build the helper first:
 
 ```sh
 rustup target add x86_64-unknown-linux-musl x86_64-pc-windows-gnu
@@ -98,7 +98,7 @@ cargo build --release -p strata-wslhelper --target x86_64-unknown-linux-musl
 cargo build --release -p strata --target x86_64-pc-windows-gnu
 ```
 
-The executable is `target/x86_64-pc-windows-gnu/release/strata.exe`. A release build fails if the helper is older than its sources; debug builds only warn. `STRATA_WSL_HELPER` overrides the helper path.
+Output: `target/x86_64-pc-windows-gnu/release/strata.exe`. Release builds fail if the helper is older than its sources; debug builds warn. `STRATA_WSL_HELPER` overrides the helper path.
 
 Tests and lints:
 
@@ -108,10 +108,15 @@ cargo clippy -p strata-core -p strata-wslhelper --all-targets -- -D warnings
 cargo test -p strata-core -p strata-wslhelper
 ```
 
-The core examples run on Linux. `ntfs_check` compares the NTFS reader against ground truth from `tools/make_ntfs_image.py` (needs ntfs-3g and root); `ntfsbench` and `speedlab` measure the NTFS reader and stream decoding; `decode_stream` times decoding of a saved helper stream; `demo_insights` runs the analysis on the demo tree.
+Core examples (Linux):
+
+- `ntfs_check`: compares the NTFS reader against ground truth from `tools/make_ntfs_image.py` (needs ntfs-3g and root)
+- `ntfsbench`, `speedlab`: NTFS reader and stream decoding throughput
+- `decode_stream`: decoding time of a saved helper stream
+- `demo_insights`: insights analysis on the demo tree
 
 ## CI and releases
 
-- `CI` runs on pushes to `main` and on pull requests: rustfmt, clippy and tests for the Linux crates, and clippy for the Windows target.
-- `Build` (manual) produces `strata.exe` and its SHA-256 as a workflow artifact.
-- `Release` runs on `v*` tags, or manually as a draft. A tag must match the workspace version in `Cargo.toml`. It publishes `strata-<version>-windows-x64.exe` with generated release notes.
+- `CI` (pushes to `main`, pull requests): rustfmt, clippy and tests for the Linux crates, clippy for the Windows target.
+- `Build` (manual): `strata.exe` and its SHA-256 as a workflow artifact.
+- `Release` (`v*` tags, or manual as a draft): the tag must match the workspace version in `Cargo.toml`. Publishes `strata-<version>-windows-x64.exe` with generated release notes.
