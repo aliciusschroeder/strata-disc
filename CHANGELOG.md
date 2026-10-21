@@ -1,5 +1,11 @@
 # Changelog
 
+## Unreleased
+
+### Fixed
+
+- Scans without administrator rights go into OneDrive and other cloud-synced folders instead of leaving them empty.
+
 ## [1.1.0] - 2026-10-21
 
 ### Added

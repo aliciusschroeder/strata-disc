@@ -293,6 +293,15 @@ pub fn reparse_flags(tag: u32) -> u32 {
     }
 }
 
+/// Whether a directory walk goes into a folder that is a reparse point with
+/// `tag`: a cloud folder (OneDrive and the like) holds its files here, as the
+/// MFT has them; a link, junction or mount point leads elsewhere, and a
+/// ProjFS root or container layer shows a provider's listing. Only the cloud
+/// tags themselves, not the wider range `reparse_flags` marks as cloud.
+pub fn reparse_descends(tag: u32) -> bool {
+    tag & 0xFFFF_0FFF == 0x9000_001A
+}
+
 fn attr_flags(fattr: u32) -> u32 {
     let mut f = 0;
     if fattr & 0x2 != 0 {
@@ -963,6 +972,18 @@ fn assemble(mut nodes: Vec<Node>, seq: Vec<u16>, mut pseq: Vec<u16>, chunks: Vec
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn walks_go_into_cloud_folders_only() {
+        // OneDrive's tags, and cloud tags in general
+        for tag in [0x9000_001A, 0x9000_101A, 0x9000_601A, 0x9000_701A, 0x9000_F01A] {
+            assert!(reparse_descends(tag), "{tag:#x}");
+        }
+        // symlink, junction or mount point, WSL symlink, deduplicated or WOF file, ProjFS, WCI layer, unknown
+        for tag in [0xA000_000C, 0xA000_0003, 0xA000_001D, 0x8000_0013, 0x8000_0017, 0x9000_001C, 0x9000_1018, 0] {
+            assert!(!reparse_descends(tag), "{tag:#x}");
+        }
+    }
 
     #[test]
     fn runlist_decoding() {
