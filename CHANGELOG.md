@@ -2,6 +2,14 @@
 
 ## Unreleased
 
+### Added
+
+- Insight cards: Ctrl+click and Shift+click select several items, and the right-click menu excludes all selected ones from insights at once (also for a multi-selection in the tree); Esc clears the selection. The exclusion list in Settings scrolls and keeps Remove in reach for long paths.
+
+### Changed
+
+- Ctrl+click on a selected row clears its highlight, as in Explorer, and Del leaves that row out.
+
 ### Fixed
 
 - Excluding an item from insights hides it in every card: Largest files, cold data, Downloads, model caches, toolchains, system and WSL cards refill or drop it.

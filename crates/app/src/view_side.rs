@@ -749,6 +749,8 @@ impl StrataApp {
                 }
                 ui.add_space(4.0);
             }
+            // the marking shows on rows of the live tree only (dimmed earlier insights hold another tree's ids)
+            let live = self.vols[vi].tree.as_ref().is_some_and(|x| Arc::ptr_eq(x, t));
             for &i in &idx[..listed] {
                 let i = i as usize;
                 let it = &ins.items[i];
@@ -760,8 +762,13 @@ impl StrataApp {
                 let one_line = it.note.is_empty() && !modes;
                 let row_h = if one_line { 26.0 } else { 36.0 };
                 let (r, resp) = ui.allocate_exact_size(vec2(ui.available_width(), row_h), Sense::click());
-                if resp.hovered() {
+                // selected or marked as in the tree
+                if live && crate::view_center::lit(&self.vols[vi].view, it.node) {
+                    ui.painter().rect_filled(r, CornerRadius::same(5), pal.accent_soft);
+                } else if resp.hovered() {
                     ui.painter().rect_filled(r, CornerRadius::same(5), pal.hover);
+                }
+                if resp.hovered() {
                     self.hover_node = Some((vi, it.node));
                 }
                 let mut x = r.min.x + 4.0;
@@ -806,8 +813,17 @@ impl StrataApp {
                     }
                 });
                 if resp.clicked() {
-                    // selecting from here keeps the list as it is
-                    self.select_keep_scope(vi, it.node);
+                    let m = ui.input(|i| i.modifiers);
+                    if m.command || m.shift {
+                        // Ctrl/Shift-click marks rows of this card, as in the tree
+                        let card: Vec<u32> = idx.iter().map(|&j| ins.items[j as usize].node).collect();
+                        let (marked, anchor) = mark_rows(&card, listed, &self.vols[vi].view, it.node, !m.command);
+                        self.select_keep_scope(vi, it.node);
+                        self.acts.push(Act::Mark(vi, marked, anchor));
+                    } else {
+                        // selecting from here keeps the list as it is
+                        self.select_keep_scope(vi, it.node);
+                    }
                 }
                 let node = it.node;
                 resp.context_menu(|ui| self.node_menu(ui, vi, t, node));
@@ -1362,6 +1378,33 @@ pub(crate) fn sel_key(vi: usize, ins: &Insight, i: usize) -> (usize, u64, u32, u
     let mut b = rustc_hash::FxHasher::default();
     it.label.hash(&mut b);
     (vi, a.finish(), it.node, b.finish())
+}
+
+/// The marking after a Ctrl-click (or, `range`, a Shift-click) on the card row of `n`:
+/// the marked nodes and the anchor for the next Shift-click. `card` holds the card's
+/// items in scope, the first `listed` shown. A marking stays inside one card: marks
+/// elsewhere go, and the selection joins only when it is one of the card's rows.
+fn mark_rows(card: &[u32], listed: usize, v: &View, n: u32, range: bool) -> (Vec<u32>, u32) {
+    let rows = &card[..listed.min(card.len())];
+    if range {
+        let a = [v.anchor, v.selected].into_iter().flatten().find(|a| rows.contains(a)).unwrap_or(n);
+        let (Some(i), Some(j)) = (rows.iter().position(|&x| x == a), rows.iter().position(|&x| x == n)) else {
+            return (vec![n], n);
+        };
+        return (rows[i.min(j)..=i.max(j)].to_vec(), a);
+    }
+    let mut m: Vec<u32> = card.iter().copied().filter(|x| v.multi.contains(x)).collect();
+    if m.is_empty() {
+        // as the tree's Ctrl-click, the selection is the first mark
+        m.extend(v.selected.filter(|s| card.contains(s)));
+    }
+    match m.iter().position(|&x| x == n) {
+        Some(i) => {
+            m.remove(i);
+        }
+        None => m.push(n),
+    }
+    (m, n)
 }
 
 /// A node by path, the same across rescans.
@@ -1922,6 +1965,80 @@ mod tests {
             ins.category = Category::Duplicates;
         }
         assert_eq!(safe(&d), temp.bytes);
+    }
+
+    #[test]
+    fn a_marking_stays_inside_one_card() {
+        // card rows a..e, the first four listed; x, y are tree rows, 99 the sidebar's scope folder
+        let (a, b, c, d, e, x, y) = (1, 2, 3, 4, 5, 10, 11);
+        let card = [a, b, c, d, e];
+        let set = |v: &[u32]| v.iter().copied().collect::<rustc_hash::FxHashSet<u32>>();
+        let view = |sel: Option<u32>, anchor: Option<u32>, multi: &[u32]| View { selected: sel, anchor, multi: set(multi), ..Default::default() };
+        let sorted = |(mut m, anchor): (Vec<u32>, u32)| {
+            m.sort();
+            (m, anchor)
+        };
+        // Ctrl: the selection is the first mark; Ctrl again unmarks
+        assert_eq!(sorted(mark_rows(&card, 4, &view(Some(a), Some(a), &[]), c, false)), (vec![a, c], c));
+        assert_eq!(sorted(mark_rows(&card, 4, &view(Some(c), Some(c), &[a, c]), a, false)), (vec![c], a));
+        // a selection that is not one of the card's rows does not join
+        assert_eq!(mark_rows(&card, 4, &view(Some(99), Some(99), &[]), b, false), (vec![b], b));
+        // marks outside the card go
+        assert_eq!(sorted(mark_rows(&card, 4, &view(Some(b), Some(b), &[x, y]), d, false)), (vec![b, d], d));
+        assert_eq!(sorted(mark_rows(&card, 4, &view(Some(b), Some(b), &[x, b]), d, false)), (vec![b, d], d));
+        // Shift: the listed rows from the anchor, which stays
+        assert_eq!(mark_rows(&card, 4, &view(Some(b), Some(b), &[]), d, true), (vec![b, c, d], b));
+        assert_eq!(mark_rows(&card, 4, &view(Some(d), Some(d), &[]), a, true), (vec![a, b, c, d], d));
+        // no anchor among the rows: just the clicked one; else the selection anchors
+        assert_eq!(mark_rows(&card, 4, &view(Some(x), Some(y), &[]), c, true), (vec![c], c));
+        assert_eq!(mark_rows(&card, 4, &view(Some(b), Some(e), &[]), d, true), (vec![b, c, d], b));
+        // a row past the listed ones is no end of a range
+        assert_eq!(mark_rows(&card, 4, &view(Some(b), Some(b), &[]), e, true), (vec![e], e));
+    }
+
+    #[test]
+    fn marking_insight_rows_keeps_the_selection_and_marks_them() {
+        let (mut app, t, a) = demo_app();
+        let ins = a.insights.iter().find(|i| i.items.len() >= 3 && i.items.iter().all(|it| t.node(it.node).flags & flags::VIRTUAL == 0)).unwrap();
+        let (n0, n1, n2) = (ins.items[0].node, ins.items[1].node, ins.items[2].node);
+        app.acts.push(Act::Select(0, n0, true));
+        app.acts.push(Act::Select(0, n2, true));
+        app.acts.push(Act::Mark(0, vec![n0, n2], n2));
+        app.apply_acts();
+        let v = &app.vols[0].view;
+        assert_eq!((v.selected, v.anchor), (Some(n2), Some(n2)));
+        assert_eq!(v.multi, [n0, n2].into_iter().collect());
+        assert!(crate::view_center::lit(v, n0) && !crate::view_center::lit(v, n1));
+        // virtual rows and ids from another tree are never marked
+        let virt = (0..t.nodes.len() as u32).find(|&x| t.node(x).flags & flags::VIRTUAL != 0).unwrap();
+        app.acts.push(Act::Select(0, n1, true));
+        app.acts.push(Act::Mark(0, vec![n1, virt, u32::MAX], n1));
+        app.apply_acts();
+        assert_eq!(app.vols[0].view.multi, [n1].into_iter().collect());
+    }
+
+    #[test]
+    fn excluded_items_leave_the_insights_also_inside_wsl() {
+        let (t, mut env) = strata_core::demo::build(42);
+        let a = insights::analyze(&t, &env);
+        // two items of a WSL card and two of Largest files (a card the location rules do not build)
+        let wsl = a.insights.iter().find(|i| i.items.len() >= 3 && i.items.iter().all(|it| t.graft_of(it.node).is_some())).unwrap();
+        let large = a.insights.iter().find(|i| i.category == Category::LargeFiles && i.distro.is_none() && i.items.len() >= 3).unwrap();
+        let picked = [wsl.items[0].node, wsl.items[1].node, large.items[0].node, large.items[1].node];
+        let paths = crate::view_center::exclusion_paths(&t, &picked);
+        assert_eq!(paths.len(), 4);
+        assert_eq!(paths.iter().filter(|p| p.starts_with("\\\\wsl.localhost\\")).count(), 2, "{paths:?}");
+        // as the app hands them to the analysis
+        env.excluded = paths.iter().map(|s| s.to_ascii_lowercase()).collect();
+        let b = insights::analyze(&t, &env);
+        let gone = |n: u32| picked.iter().any(|&p| t.is_ancestor(p, n) && t.graft_of(n).is_none_or(|g| !t.is_ancestor(p, g.container)));
+        for ins in &b.insights {
+            assert!(ins.items.iter().all(|it| !gone(it.node)), "{} keeps an excluded item", ins.id);
+        }
+        for c in [wsl, large] {
+            let after = b.insights.iter().find(|i| i.id == c.id).unwrap();
+            assert!(c.items[2..].iter().filter(|it| !gone(it.node)).all(|it| after.items.iter().any(|x| x.node == it.node)), "{}", c.id);
+        }
     }
 
     #[test]

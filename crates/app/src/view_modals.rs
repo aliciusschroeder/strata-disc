@@ -278,7 +278,7 @@ impl StrataApp {
                 ("Enter, double-click (tree)", "zoom the treemap into the folder"),
                 ("Backspace", "zoom out one level"),
                 ("Alt+← Alt+→, mouse back/forward", "back / forward"),
-                ("Ctrl+click, Shift+click", "select several items"),
+                ("Ctrl+click, Shift+click", "select several items in the tree or an insight card"),
                 ("Del, Shift+Del", "move to Recycle Bin / delete permanently"),
                 ("Ctrl+C", "copy the path"),
                 ("Ctrl+B", "show or hide the insights panel"),
@@ -919,16 +919,30 @@ impl StrataApp {
             });
             if !s.excluded.is_empty() {
                 ui.add_space(4.0);
-                ui.label(egui::RichText::new("Excluded from insights").font(font_semi(12.5)).color(pal.text2));
+                ui.label(egui::RichText::new(format!("Excluded from insights · {}", s.excluded.len())).font(font_semi(12.5)).color(pal.text2));
                 let mut remove = None;
-                for (i, e) in s.excluded.iter().enumerate() {
-                    ui.horizontal(|ui| {
-                        ui.label(egui::RichText::new(e).font(font_mono(12.0)).color(pal.text2));
-                        if ui.small_button("Remove").clicked() {
+                // bulk exclusions make long lists: only the rows in view are laid out
+                let row_h = 22.0;
+                egui::ScrollArea::vertical().id_salt("excluded").max_height(180.0).auto_shrink([false, true]).show_rows(ui, row_h, s.excluded.len(), |ui, range| {
+                    for i in range {
+                        let e = &s.excluded[i];
+                        let (r, _) = ui.allocate_exact_size(vec2(ui.available_width(), row_h), Sense::hover());
+                        // Remove stays in reach; a long path gives up its middle
+                        let mut row = ui.new_child(egui::UiBuilder::new().max_rect(r).layout(egui::Layout::right_to_left(egui::Align::Center)));
+                        if row.small_button("Remove").clicked() {
                             remove = Some(i);
                         }
-                    });
-                }
+                        let f = font_mono(12.0);
+                        let shown = widgets::middle_ellipsis(&row, e, &f, row.available_width() - 8.0);
+                        let cut = shown != *e;
+                        row.with_layout(egui::Layout::left_to_right(egui::Align::Center), |ui| {
+                            let l = ui.label(egui::RichText::new(shown).font(f).color(pal.text2));
+                            if cut {
+                                l.on_hover_text(e);
+                            }
+                        });
+                    }
+                });
                 if let Some(i) = remove {
                     s.excluded.remove(i);
                     rescan_insights = true;

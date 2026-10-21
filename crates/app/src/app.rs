@@ -50,6 +50,8 @@ pub enum Act {
     MultiToggle(usize, u32),
     /// Shift-click: select the rows between the anchor and this node.
     MultiRange(usize, u32),
+    /// Ctrl/Shift-click on insight rows, after its Select: the marked nodes and the Shift anchor.
+    Mark(usize, Vec<u32>, u32),
     Zoom(usize, u32, Option<Rect>),
     ZoomOut,
     Back,
@@ -68,7 +70,8 @@ pub enum Act {
     Terminal(String),
     WslShell(String, String),
     Properties(String),
-    Exclude(String),
+    /// Paths to leave out of insights: one item, or every marked one.
+    Exclude(Vec<String>),
     Delete(usize, Vec<u32>, bool),
     ScanFolder,
     ScanPath(String),
@@ -1202,7 +1205,7 @@ impl StrataApp {
         }
     }
 
-    fn apply_acts(&mut self) {
+    pub(crate) fn apply_acts(&mut self) {
         let acts = std::mem::take(&mut self.acts);
         for a in acts {
             match a {
@@ -1235,6 +1238,12 @@ impl StrataApp {
                     }
                     let v = &mut self.vols[vi].view;
                     v.selected = Some(n);
+                }
+                Act::Mark(vi, nodes, anchor) => {
+                    let Some(t) = self.vols[vi].tree.clone() else { continue };
+                    let v = &mut self.vols[vi].view;
+                    v.multi = nodes.into_iter().filter(|&x| (x as usize) < t.nodes.len() && t.node(x).flags & flags::VIRTUAL == 0).collect();
+                    v.anchor = Some(anchor);
                 }
                 Act::Select(vi, n, reveal) => {
                     // an id from another tree (another volume, a stale menu) must not index this one
@@ -1405,9 +1414,17 @@ impl StrataApp {
                     #[cfg(not(windows))]
                     let _ = p;
                 }
-                Act::Exclude(p) => {
-                    if !self.settings.excluded.iter().any(|e| e.eq_ignore_ascii_case(&p)) {
-                        self.settings.excluded.push(p.clone());
+                Act::Exclude(paths) => {
+                    if paths.is_empty() {
+                        continue;
+                    }
+                    let before = self.settings.excluded.len();
+                    for p in &paths {
+                        if !self.settings.excluded.iter().any(|e| e.eq_ignore_ascii_case(p)) {
+                            self.settings.excluded.push(p.clone());
+                        }
+                    }
+                    if self.settings.excluded.len() > before {
                         self.settings.save();
                     }
                     for i in 0..self.vols.len() {
@@ -1415,7 +1432,11 @@ impl StrataApp {
                             self.run_analysis(i);
                         }
                     }
-                    self.toast(format!("Excluded from insights: {p}"), true);
+                    let msg = match paths.as_slice() {
+                        [p] => format!("Excluded from insights: {p}"),
+                        _ => format!("Excluded {} from insights; Settings lists them", fmt::count_of(paths.len() as u64, "item", "items")),
+                    };
+                    self.toast(msg, true);
                 }
                 Act::Delete(vi, nodes, permanent) => match self.plan_for_nodes(vi, &nodes, permanent) {
                     Ok(plan) => self.open_plan(plan),

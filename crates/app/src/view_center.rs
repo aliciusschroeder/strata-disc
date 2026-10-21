@@ -7,6 +7,7 @@ use crate::theme::{font, font_semi, kind_color, with_alpha};
 use crate::treemap::{self, ColorMode};
 use crate::widgets;
 use egui::{pos2, vec2, Align2, Color32, CornerRadius, Rect, Sense, Stroke, StrokeKind, Ui};
+use rustc_hash::FxHashSet;
 use std::sync::Arc;
 use strata_core::fmt;
 use strata_core::kind::Kind;
@@ -504,7 +505,7 @@ impl StrataApp {
             return;
         }
         let nd = *t.node(n);
-        let selected = self.vols[vi].view.selected == Some(n) || self.vols[vi].view.multi.contains(&n);
+        let selected = lit(&self.vols[vi].view, n);
         let hovered_ext = self.hover_node == Some((vi, n));
         let p = ui.painter().clone();
         if selected {
@@ -672,8 +673,25 @@ impl StrataApp {
                 ui.close();
             }
             ui.separator();
-            if ui.button("Exclude from insights").clicked() {
-                self.acts.push(Act::Exclude(path.clone()));
+            // on a marked row: every marked item, as Delete below
+            let k = {
+                let m = &self.vols[vi].view.multi;
+                if m.len() > 1 && m.contains(&n) {
+                    m.len()
+                } else {
+                    0
+                }
+            };
+            if k == 0 {
+                if ui.button("Exclude from insights").on_hover_text("Ctrl+click or Shift+click to select several and exclude them together").clicked() {
+                    self.acts.push(Act::Exclude(vec![path.clone()]));
+                    ui.close();
+                }
+            } else if ui.button(format!("Exclude {k} selected from insights")).clicked() {
+                let marked: Vec<u32> = self.vols[vi].view.multi.iter().copied().collect();
+                self.acts.push(Act::Exclude(exclusion_paths(t, &marked)));
+                // the items leave the insights; marks on them would only linger (and Del would offer them)
+                self.vols[vi].view.multi.clear();
                 ui.close();
             }
             if n != t.root && nd.flags & (flags::FS_ROOT | flags::CONTAINER) == 0 {
@@ -777,10 +795,7 @@ impl StrataApp {
             }
         } else if del {
             // nothing picked: nothing to delete (never the first row instead)
-            let mut nodes: Vec<u32> = v.multi.iter().copied().collect();
-            if let Some(s) = v.selected.filter(|s| !nodes.contains(s)) {
-                nodes.push(s);
-            }
+            let nodes = delete_targets(v);
             if !nodes.is_empty() {
                 self.acts.push(Act::Delete(vi, nodes, shift));
             }
@@ -1490,10 +1505,42 @@ fn shift_delete(i: &egui::InputState) -> bool {
     i.modifiers.shift && !i.modifiers.command && i.events.iter().any(|e| matches!(e, egui::Event::Cut))
 }
 
+/// Whether row `n` shows as selected: the marked rows when there are any, else
+/// the selection (a Ctrl+click that unmarks a row leaves it unlit, as in Explorer).
+pub(crate) fn lit(v: &View, n: u32) -> bool {
+    if v.multi.is_empty() {
+        v.selected == Some(n)
+    } else {
+        v.multi.contains(&n)
+    }
+}
+
+/// What Del deletes: the rows lit (see `lit`), so a row unmarked with
+/// Ctrl+click is not among them although it holds the selection.
+pub(crate) fn delete_targets(v: &View) -> Vec<u32> {
+    let mut nodes: Vec<u32> = if v.multi.is_empty() { v.selected.into_iter().collect() } else { v.multi.iter().copied().collect() };
+    nodes.sort_unstable();
+    nodes
+}
+
+/// What excluding the marked `nodes` stores: their paths, leaving out virtual rows and items
+/// inside another marked folder (it covers them), sorted.
+pub(crate) fn exclusion_paths(t: &Tree, nodes: &[u32]) -> Vec<String> {
+    let set: FxHashSet<u32> = nodes.iter().copied().collect();
+    // by path: a distro's files are not inside the .vhdx (or a folder) holding its disk
+    let covered = |n: u32| {
+        let disk = t.graft_of(n).map(|g| g.container);
+        t.ancestors(n).take_while(|&a| Some(a) != disk).any(|a| set.contains(&a))
+    };
+    let mut v: Vec<String> = nodes.iter().copied().filter(|&n| (n as usize) < t.nodes.len() && t.node(n).flags & flags::VIRTUAL == 0 && !covered(n)).map(|n| t.path(n)).collect();
+    v.sort_by_cached_key(|p| p.to_ascii_lowercase());
+    v.dedup_by(|a, b| a.eq_ignore_ascii_case(b));
+    v
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
-    use rustc_hash::FxHashSet;
     use strata_core::tree::{TreeBuilder, TreeInfo, NONE};
 
     /// C:\ with a (a1 (a1x), a2 file), b (b1), a file, and a virtual node with a child.
@@ -1567,6 +1614,32 @@ mod tests {
         assert!(collapse_within(&t, &mut v, id("a")));
         assert_eq!(v.expanded, set(&[t.root, id("b"), id("b\\b1")]));
         assert_eq!(unhide_selection(&t, &mut v), Some(id("a")));
+    }
+
+    #[test]
+    fn excluding_marked_items_keeps_the_outermost_paths() {
+        let t = tree();
+        let id = |p: &str| t.resolve(p).unwrap();
+        let virt = t.children(t.root).iter().copied().find(|&c| t.node(c).flags & flags::VIRTUAL != 0).unwrap();
+        let marked = [id("b\\b1\\f"), id("a"), id("a\\a1"), id("a\\a1\\a1x"), virt];
+        assert_eq!(exclusion_paths(&t, &marked), ["C:\\a", "C:\\b\\b1\\f"]);
+        // the same node twice, or ids from another tree, store nothing extra
+        assert_eq!(exclusion_paths(&t, &[id("b"), id("b"), id("b\\b1"), u32::MAX]), ["C:\\b"]);
+        assert!(exclusion_paths(&t, &[virt]).is_empty());
+    }
+
+    #[test]
+    fn lit_rows_are_the_marked_ones_or_the_selection() {
+        let set = |v: &[u32]| v.iter().copied().collect::<FxHashSet<u32>>();
+        let mut v = View { selected: Some(3), ..Default::default() };
+        assert!(lit(&v, 3) && !lit(&v, 4));
+        assert_eq!(delete_targets(&v), [3]);
+        // a Ctrl+click that unmarked the selected row leaves it unlit, and Del leaves it alone
+        v.multi = set(&[4, 5]);
+        assert!(!lit(&v, 3) && lit(&v, 4) && lit(&v, 5));
+        assert_eq!(delete_targets(&v), [4, 5]);
+        // nothing picked: nothing to delete
+        assert!(delete_targets(&View::default()).is_empty());
     }
 
     #[test]

@@ -11,7 +11,7 @@ Ships as one portable `strata.exe` with the WSL helper embedded. No installer.
 - Treemap: squarified cushion treemap rendered on worker threads, colored by file type, age or cleanup safety. Grafted WSL file systems are framed and tagged with their distro.
 - Tree table: sortable by size, name, file count and modification time. "Collapse all" keeps the path to the selection open; a folder's context menu expands or collapses everything within it.
 - Rescans keep location, selection, expanded folders, scroll position, sidebar scope and insight choices, matched by path, including inside WSL. Previous insights stay visible, dimmed, until the new ones are ready.
-- Insights: ranked, hard-link-aware suggestions in 13 categories: dev artifacts, package caches, AI models, app caches, system, WSL, downloads, duplicates, cold data, growth, large files, virtual machines, games. Each item states what the location is and how to clean it. Insights cover the selected folder or the whole drive. Where a tool offers several methods (prune the pnpm store or uv cache, or delete it), the item picks one and sizes and the cleanup plan follow. A setting shows WSL items per distro or merged with Windows items.
+- Insights: ranked, hard-link-aware suggestions in 13 categories: dev artifacts, package caches, AI models, app caches, system, WSL, downloads, duplicates, cold data, growth, large files, virtual machines, games. Each item states what the location is and how to clean it. Insights cover the selected folder or the whole drive. Where a tool offers several methods (prune the pnpm store or uv cache, or delete it), the item picks one and sizes and the cleanup plan follow. A setting shows WSL items per distro or merged with Windows items. Right-click excludes an item from insights; Ctrl+click or Shift+click several items in a card to exclude them together. Exclusions apply to every card, and Settings lists them.
 - Duplicates: size groups, then a hash of three 64 KiB samples, then a full BLAKE3 hash within a read budget. Matching works across the WSL boundary.
 - History: scan snapshots in `%LOCALAPPDATA%\Strata\history` (40 by default), compared to show growth on the whole drive or the folder Insights cover.
 - Cleanup: a confirmed plan moves items to the Recycle Bin or deletes them, deletes inside WSL through the helper, runs the cleaning commands some locations require, and optionally compacts affected WSL disks with `diskpart`. Runs can be stopped part-way and are logged to `%LOCALAPPDATA%\Strata\cleanups.jsonl` (last 300), exportable as a diagnostics file.
@@ -46,7 +46,7 @@ Space-separated terms; all must match.
 | Enter, double-click (tree) | zoom the treemap into the folder |
 | Backspace | zoom out one level |
 | Alt+← Alt+→, mouse back/forward | back / forward |
-| Ctrl+click, Shift+click | select several items |
+| Ctrl+click, Shift+click | select several items in the tree or an insight card |
 | Del, Shift+Del | move to Recycle Bin / delete permanently |
 | Ctrl+C | copy the path |
 | Ctrl+B | show or hide the insights panel |
