@@ -906,7 +906,9 @@ impl StrataApp {
             );
             ui.horizontal(|ui| {
                 ui.label(egui::RichText::new("Hide insights smaller than").font(font(13.0)));
-                let r = ui.add(egui::DragValue::new(&mut s.min_insight_mb).range(1..=10_000).suffix(" MB"));
+                let r = ui
+                    .add(egui::DragValue::new(&mut s.min_insight_mb).range(1..=10_000).suffix(" MB"))
+                    .on_hover_text("Items smaller than this are hidden unless the small ones on their side of a card (Windows, each WSL distro) add up to it. Good to know cards always show in full.");
                 if r.changed() {
                     rescan_insights = true;
                 }

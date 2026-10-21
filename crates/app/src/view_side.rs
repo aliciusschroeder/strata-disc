@@ -532,8 +532,26 @@ impl StrataApp {
         }
         ui.add_space(10.0);
         let n = cards.len();
-        if n > 0 {
-            ui.label(egui::RichText::new(format!("{n} insight{} in {} ms", if n == 1 { "" } else { "s" }, a.ms)).font(font(11.0)).color(pal.text3));
+        // what the size threshold left out, so a suggestion that went missing has its reason
+        let (hn, hb) = if scoped { (0, 0) } else { a.hidden };
+        if n > 0 || hn > 0 {
+            ui.horizontal_wrapped(|ui| {
+                ui.spacing_mut().item_spacing.x = 4.0;
+                let dim = |ui: &mut Ui, s: String| ui.label(egui::RichText::new(s).font(font(11.0)).color(pal.text3));
+                if n > 0 {
+                    dim(ui, format!("{n} insight{} in {} ms", if n == 1 { "" } else { "s" }, a.ms));
+                }
+                if hn > 0 {
+                    if n > 0 {
+                        dim(ui, "\u{b7}".into());
+                    }
+                    let text = format!("{} under {} MB hidden ({})", fmt::count_of(hn as u64, "item", "items"), self.settings.min_insight_mb, fmt::size(hb));
+                    let tip = "Smaller than \"Hide insights smaller than\" in Settings, and too few on their side of a card (Windows, a WSL distro) to add up to it. Click to change the setting.";
+                    if widgets::link(ui, &pal, None, &text, 11.0).on_hover_text(tip).clicked() {
+                        self.show_settings = true;
+                    }
+                }
+            });
         }
     }
 
