@@ -8,7 +8,7 @@ Ships as one portable `strata.exe` with the WSL helper embedded. No installer.
 
 - Scanning: elevated, NTFS volumes are read raw from the MFT with concurrent readers and a parser pool. Unelevated, and on ReFS, exFAT and network shares, a parallel directory walker (`GetFileInformationByHandleEx`) is used.
 - WSL: each WSL 2 distro is scanned from inside by a static Linux helper streamed in through `wsl.exe`. The result is grafted into the Windows tree under the distro's `ext4.vhdx`, together with the virtual disk's trapped free space.
-- Treemap: squarified cushion treemap rendered on worker threads, colored by file type, age or cleanup safety. Grafted WSL file systems are framed and tagged with their distro.
+- Treemap: rendered on worker threads. Levels (1 to 4, or All) sets how many folder levels deep the map goes; all but the deepest are boxes with a header strip (name, size), a folder that is most of its box shares that box's strip, and one that is nearly all of it costs no level. Files are flat tiles, and items too small to read are grouped into a dotted "+N more" tile. Colored by file type, age or cleanup safety, a folder by most of the bytes in it; in the cleanup coloring, paths excluded from insights get their own color, and a folder tile shows each class where its subfolders are, or as stacked bands where that would hide one. A type picked in the Types tab or the legend lights every block holding files of that type. A hover card shows what a block mostly holds, its size and share, a composition bar, file count, age and safety. Legend chips show each color's share in one row (file types as the Types tab counts them), the smallest under "+N more": hover one to show only that color (a type: every block holding it), click to pin it. Grafted WSL file systems are framed and tagged with their distro.
 - Tree table: sortable by size, name, file count and modification time. "Collapse all" keeps the path to the selection open; a folder's context menu expands or collapses everything within it.
 - Rescans keep location, selection, expanded folders, scroll position, sidebar scope and insight choices, matched by path, including inside WSL. Previous insights stay visible, dimmed, until the new ones are ready.
 - Insights: ranked, hard-link-aware suggestions in 13 categories: dev artifacts, package caches, AI models, app caches, system, WSL, downloads, duplicates, cold data, growth, large files, virtual machines, games. Each item states what the location is and how to clean it. Insights cover the selected folder or the whole drive. Where a tool offers several methods (prune the pnpm store or uv cache, or delete it), the item picks one and sizes and the cleanup plan follow. A setting shows WSL items per distro or merged with Windows items.
@@ -50,7 +50,7 @@ Space-separated terms; all must match.
 | Del, Shift+Del | move to Recycle Bin / delete permanently |
 | Ctrl+C | copy the path |
 | Ctrl+B | show or hide the insights panel |
-| Esc | clear the search, the type filter or the extra selected items |
+| Esc | clear the search, the pinned color or the extra selected items |
 | Click (treemap) | select; click again to go one level deeper |
 | Double-click (treemap) | select the item under the pointer |
 | Wheel (treemap) | zoom in / out |

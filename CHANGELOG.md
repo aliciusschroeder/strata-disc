@@ -1,5 +1,19 @@
 # Changelog
 
+## Unreleased
+
+### Changed
+
+- Treemap: folders are drawn as boxes with a header (name, size), files as flat tiles in a calmer palette for both themes, and items too small to read are grouped into a dotted "+N more" tile. A folder that is most of its box shares that box's header ("Program Files (x86) › Steam › steamapps"), so a chain of them costs one line. Free and unaccounted space are hatched. Age colors step in lightness in both themes.
+- Treemap: Levels (1 to 4, or All) sets how many folder levels deep the map goes; all but the deepest are boxes with a header. A folder that is nearly all of its box costs no level, so Steam › steamapps › common still opens down to the games. A header over the map holds Up, the location with its size and file count, Color and Levels.
+- Treemap hover card: what a block mostly holds, its size and share of the location, a composition bar, files, age, cleanup safety, and what a click or the wheel does there. The selection and the item pointed at in the tree or sidebar get a ring, also inside a folder tile, and a name pill where their name is not on the map already.
+- Treemap legend: each color shows its share in one row, the smallest under "+N more" (every file type, with the Types tab's exact shares); hover a chip to show only that color, click to pin it, Esc clears. In the Type coloring both light every block holding that type, and blocks mostly of another type show at half strength with an edge in its color. A type filter shows as "Showing …" in the other colorings.
+- Treemap search keeps blocks lit that hold a match, and a type picked in the Types tab or the legend lights every block holding files of that type. A folder's type or age color follows most of the bytes in it, counted through all its subfolders; age no longer follows its newest file.
+
+### Added
+
+- Cleanup coloring: paths excluded from insights, and everything below them (also a folder scan inside one), get their own color close to "Not flagged", with a legend chip. Folder tiles holding several cleanup classes show each class where its subfolders are, or as stacked bands where that would hide one, as "+N more" tiles do.
+
 ## [1.1.0] - 2026-10-21
 
 ### Added
