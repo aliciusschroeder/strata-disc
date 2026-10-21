@@ -1011,6 +1011,73 @@ impl StrataApp {
         Ok(e)
     }
 
+    /// The entries for duplicate item `i` of `ins` (one with copies) as set
+    /// `set` of a plan: one per copy outside the duplicate folders, in the
+    /// item's order, those `tick` picks ticked. Copies are found by
+    /// content anywhere, so deleting one gets the checks of a delete by hand.
+    /// The copies inside duplicate folders and the ones refused here go with
+    /// the first entry (`DupRef::stays`), so the dialog shows every copy.
+    /// Err when no copy can be listed (with why, when one was refused).
+    pub(crate) fn dup_entries(&self, vi: usize, t: &Tree, ins: &Insight, i: usize, set: u32, tick: impl Fn(&insights::DupCopy) -> bool) -> Result<Vec<CleanEntry>, Option<String>> {
+        let it = &ins.items[i];
+        let each = it.copies.iter().map(|c| c.bytes).max().unwrap_or(0);
+        let head = dup_head(it).to_string();
+        let mut refused = None;
+        let mut out: Vec<CleanEntry> = Vec::new();
+        let mut stays: Vec<DupStay> = Vec::new();
+        // the copy and the folders around it, innermost first
+        let up = |n: u32| std::iter::once(n).chain(t.ancestors(n)).collect::<Vec<u32>>();
+        for (k, c) in it.copies.iter().enumerate() {
+            if c.node as usize >= t.nodes.len() || t.node(c.node).flags & flags::DELETED != 0 {
+                continue;
+            }
+            let path = t.path(c.node);
+            let side = match t.graft_of(c.node) {
+                Some(g) => format!("WSL {}", g.distro),
+                None => drive_of(&path).unwrap_or_else(|| self.vols[vi].name.clone()),
+            };
+            let detail = format!("modified {} · {side}", fmt::date(t.node(c.node).mtime));
+            let label = self.short_path(vi, &path);
+            let linux = t.graft_of(c.node).is_some();
+            if c.inside {
+                stays.push(DupStay { label, detail, path: path.clone(), bytes: c.bytes, linux, why: "inside a duplicate folder", reason: None, up: up(c.node), listed: false });
+                continue;
+            }
+            let (clean, cmd) = strata_core::dupes::clean_of(t, c.node);
+            let by_hand = clean != Clean::Command;
+            if by_hand {
+                if let Some(why) = self.refuse_reason(t, c.node) {
+                    stays.push(DupStay {
+                        label,
+                        detail,
+                        path: path.clone(),
+                        bytes: c.bytes,
+                        linux,
+                        why: "not deletable from here",
+                        reason: Some(why.clone()),
+                        up: up(c.node),
+                        listed: false,
+                    });
+                    refused = Some(why);
+                    continue;
+                }
+            }
+            let mut e = self.entry_for(vi, t, c.node, c.bytes, label, clean, cmd, it.admin);
+            e.group = ins.title.clone();
+            e.on = tick(c);
+            if by_hand {
+                e.danger = self.danger_of(t, c.node);
+            }
+            e.dup = Some(DupRef { set, copy: k as u32, name: it.label.clone(), head: head.clone(), each, keep: c.keep, detail, up: up(c.node), stays: Vec::new() });
+            out.push(e);
+        }
+        let Some(first) = out.first_mut().and_then(|e| e.dup.as_mut()) else {
+            return Err(refused);
+        };
+        first.stays = stays;
+        Ok(out)
+    }
+
     /// The plan for "Clean selected" in card `ii`.
     pub(crate) fn card_plan(&self, vi: usize, t: &Arc<Tree>, a: &insights::Analysis, ii: usize, sc: &ScopeCache) -> Result<CleanPlan, String> {
         let ins = &a.insights[ii];
@@ -1031,6 +1098,11 @@ impl StrataApp {
         let mut seen = rustc_hash::FxHashSet::default();
         let mut cautious = false;
         let mut refused = None;
+        // duplicate sets listed so far
+        let mut sets = 0u32;
+        // in a folder, the copies cleaning deletes there are ticked; the others are listed to pick
+        let scope = sc.key.3;
+        let tick = |c: &insights::DupCopy| !c.keep && copy_in(t, scope, c);
         for (ii, ins) in a.insights.iter().enumerate() {
             if let Some(o) = only {
                 if &ins.id != o {
@@ -1046,21 +1118,52 @@ impl StrataApp {
                 if !self.item_selected(vi, ins, i) || !sc.has(ii, i) {
                     continue;
                 }
-                let e = match self.item_entry(vi, t, ins, i) {
-                    Ok(e) => e,
+                // a duplicate lists every copy to pick from
+                let found = if ins.items[i].copies.is_empty() { self.item_entry(vi, t, ins, i).map(|e| vec![e]) } else { self.dup_entries(vi, t, ins, i, sets, tick) };
+                let found = match found {
+                    Ok(v) => v,
                     Err(why) => {
                         refused = why.or(refused);
                         continue;
                     }
                 };
-                // each folder once per way of cleaning it
-                if !seen.insert((e.node, e.cmd.as_ref().map(|c| c.text.clone()).unwrap_or_default())) {
-                    continue;
+                if found.iter().any(|e| e.dup.is_some()) {
+                    sets += 1;
                 }
-                if !matches!(ins.safety, Safety::Safe | Safety::Rebuild) {
-                    cautious = true;
+                // the copies a set lists without ticks, on its first entry listed
+                let mut stays = Vec::new();
+                let mut listed: Vec<CleanEntry> = Vec::new();
+                for mut e in found {
+                    if let Some(d) = e.dup.as_mut() {
+                        stays.append(&mut d.stays);
+                    }
+                    // each folder once per way of cleaning it; a copy another set lists is shown
+                    // here without a tick (its tick there decides, and the guard counts it)
+                    if !seen.insert((e.node, e.cmd.as_ref().map(|c| c.text.clone()).unwrap_or_default())) {
+                        if let Some(d) = e.dup {
+                            stays.push(DupStay {
+                                label: e.label,
+                                detail: d.detail,
+                                path: e.path,
+                                bytes: e.bytes,
+                                linux: e.linux.is_some(),
+                                why: "listed above",
+                                reason: None,
+                                up: d.up,
+                                listed: true,
+                            });
+                        }
+                        continue;
+                    }
+                    if !matches!(ins.safety, Safety::Safe | Safety::Rebuild) {
+                        cautious = true;
+                    }
+                    listed.push(e);
                 }
-                entries.push(e);
+                if let Some(d) = listed.first_mut().and_then(|e| e.dup.as_mut()) {
+                    d.stays = stays;
+                }
+                entries.extend(listed);
             }
         }
         // nested entries stay separate: each item's size already leaves out the
@@ -1202,25 +1305,35 @@ impl StrataApp {
         }
         // the insight this belongs to
         if let Some(a) = self.vols[vi].analysis.clone() {
-            let mut best: Option<(usize, usize, usize)> = None; // (depth, insight, item)
+            let mut best: Option<(usize, usize, usize, u32)> = None; // (depth, insight, item, the node of it holding the selection)
             for (ii, ins) in a.insights.iter().enumerate() {
                 if ins.category == Category::LargeFiles {
                     continue;
                 }
                 for (k, it) in ins.items.iter().enumerate() {
-                    if it.node == n || t.is_ancestor(it.node, n) {
-                        let d = t.depth(it.node);
+                    // a duplicate through any of its copies, except those inside a duplicate folder:
+                    // that folder's item is about them
+                    let at = if it.copies.is_empty() {
+                        Some(it.node).filter(|&x| t.is_ancestor(x, n))
+                    } else {
+                        it.copies.iter().filter(|c| !c.inside).map(|c| c.node).find(|&c| t.is_ancestor(c, n))
+                    };
+                    if let Some(at) = at {
+                        let d = t.depth(at);
                         if best.is_none_or(|b| d > b.0) {
-                            best = Some((d, ii, k));
+                            best = Some((d, ii, k, at));
                         }
                     }
                 }
             }
-            if let Some((_, ii, k)) = best {
+            if let Some((_, ii, k, at)) = best {
                 let ins = &a.insights[ii];
                 let it = &ins.items[k];
                 let m = self.mode_of(vi, ins, k);
                 let (clean, bytes) = how(it, m);
+                let dup = !it.copies.is_empty();
+                // a duplicate's copy is what "Clean this" takes
+                let bytes = it.copies.iter().find(|c| c.node == at).map_or(bytes, |c| c.bytes);
                 let col = pal.safety(ins.safety);
                 ui.add_space(10.0);
                 egui::Frame::new().fill(pal.card).stroke(Stroke::new(1.0, pal.border_soft)).corner_radius(CornerRadius::same(10)).inner_margin(Margin::same(10)).show(ui, |ui| {
@@ -1235,7 +1348,12 @@ impl StrataApp {
                             paint_wsl_tag(ui, &pal, r.right_top(), d, w - 26.0);
                         }
                     });
-                    let what = if it.node == n { it.label.clone() } else { format!("inside {}", it.label) };
+                    let what = match (dup, at == n) {
+                        (false, true) => it.label.clone(),
+                        (false, false) => format!("inside {}", it.label),
+                        (true, true) => format!("{} · {}", it.label, dup_head(it)),
+                        (true, false) => format!("inside {} · {}", it.label, dup_head(it)),
+                    };
                     ui.horizontal_wrapped(|ui| {
                         ui.label(egui::RichText::new(format!("{} · {} · {}", ins.safety.label(), what, fmt::size(bytes))).font(font(12.0)).color(pal.text3));
                         if !it.alts.is_empty() {
@@ -1246,10 +1364,12 @@ impl StrataApp {
                     ui.add_space(4.0);
                     ui.horizontal(|ui| {
                         if *clean != Clean::None && widgets::button(ui, &pal, Some(Icon::Broom), "Clean this…", 0, true).clicked() {
-                            match self.item_entry(vi, &t, ins, k) {
-                                Ok(e) => {
+                            // a duplicate's copies to pick from, as its card lists them, the one holding the selection ticked
+                            let found = if dup { self.dup_entries(vi, &t, ins, k, 0, |c| c.node == at) } else { self.item_entry(vi, &t, ins, k).map(|e| vec![e]) };
+                            match found {
+                                Ok(entries) => {
                                     let permanent = self.settings.permanent_default || matches!(ins.safety, Safety::Safe | Safety::Rebuild);
-                                    let mut plan = CleanPlan::new(ins.title.clone(), PlanKind::Insights, vec![e], permanent);
+                                    let mut plan = CleanPlan::new(ins.title.clone(), PlanKind::Insights, entries, permanent);
                                     plan.compact = self.compact_opts(&plan.entries);
                                     self.acts.push(Act::Clean(plan));
                                 }
@@ -1832,6 +1952,12 @@ fn dup_head(it: &insights::Item) -> &str {
     it.note.split_once(" · ").map_or(it.note.as_str(), |(h, _)| h)
 }
 
+/// The drive of a Windows path ("C:"), None for a share or a Linux path.
+fn drive_of(path: &str) -> Option<String> {
+    let b = path.as_bytes();
+    (b.len() >= 2 && b[0].is_ascii_alphabetic() && b[1] == b':').then(|| path[..2].to_ascii_uppercase())
+}
+
 /// Marks an insight item inside a WSL distro, right-aligned at `right` on the
 /// label line: penguin and distro name, or just "WSL" when the label needs the
 /// room (or names the distro already). Returns the width taken from the label.
@@ -2160,6 +2286,169 @@ mod tests {
     fn item_at(a: &insights::Analysis, id: &str, label: &str) -> (usize, usize) {
         let ii = a.insights.iter().position(|i| i.id == id).unwrap_or_else(|| panic!("{id}"));
         (ii, a.insights[ii].items.iter().position(|it| it.label == label).unwrap_or_else(|| panic!("{label}")))
+    }
+
+    #[test]
+    fn duplicate_plans_list_every_copy_and_keep_one() {
+        let (mut app, t, a) = demo_app_dupes();
+        let sc = scope_items(&t, &a, (0, 1, 1, t.root), &FxHashMap::default());
+        let (fi, iso) = item_at(&a, "duplicates", "ubuntu-24.04.2-desktop-amd64.iso");
+        let ins = &a.insights[fi];
+        let it = &ins.items[iso];
+        assert!(app.card_plan(0, &t, &a, fi, &sc).is_err(), "nothing is ticked by default");
+        app.item_sel.insert(sel_key(0, ins, iso), true);
+        let mut plan = app.card_plan(0, &t, &a, fi, &sc).unwrap();
+        // every copy in the item's order, the one kept first and unticked
+        assert_eq!(plan.entries.iter().map(|e| e.node).collect::<Vec<_>>(), it.copies.iter().map(|c| c.node).collect::<Vec<_>>());
+        assert_eq!(plan.entries.iter().map(|e| e.on).collect::<Vec<_>>(), [false, true, true]);
+        let dups: Vec<&DupRef> = plan.entries.iter().map(|e| e.dup.as_ref().unwrap()).collect();
+        assert_eq!(dups.iter().map(|d| (d.set, d.copy, d.keep)).collect::<Vec<_>>(), [(0, 0, true), (0, 1, false), (0, 2, false)]);
+        assert!(dups.iter().all(|d| d.name == it.label && d.head == "3 likely copies" && d.stays.is_empty()));
+        // where each one is: a short path, its date and side; found anywhere, so judged as a delete by hand
+        assert_eq!(plan.entries[0].label, "~\\Documents\\ISOs\\ubuntu-24.04.2-desktop-amd64.iso");
+        assert!(dups[0].detail.starts_with("modified ") && dups[0].detail.ends_with(" · C:"), "{}", dups[0].detail);
+        assert!(plan.entries[1].linux.is_some() && dups[1].detail.ends_with(" · WSL Ubuntu-24.04"), "{}", dups[1].detail);
+        assert!(plan.entries.iter().all(|e| e.mode == Clean::Delete && e.danger.is_none() && e.group == ins.title));
+        // what the ticked copies free is what the card says
+        assert_eq!(plan.entries.iter().filter(|e| e.on).map(|e| e.bytes).sum::<u64>(), it.bytes);
+        assert!(!plan.permanent || app.settings.permanent_default, "duplicates go to the Recycle Bin by default");
+        // deleting 1 or 2 of 3 is fine; all 3 is not
+        assert!(every_copy_goes(&plan.entries).is_empty());
+        plan.entries[1].on = false;
+        assert!(every_copy_goes(&plan.entries).is_empty());
+        for e in plan.entries.iter_mut() {
+            e.on = true;
+        }
+        assert_eq!(every_copy_goes(&plan.entries), [(0, it.label.clone())]);
+        // and such a plan never runs
+        app.open_plan(plan);
+        app.execute_plan();
+        assert!(app.plan.as_ref().is_some_and(|p| !p.running && p.progress.is_none()));
+    }
+
+    #[test]
+    fn in_a_folder_a_duplicate_plan_ticks_the_copies_there() {
+        let (mut app, t, a) = demo_app_dupes();
+        let n = |p: &str| t.resolve(p).unwrap_or_else(|| panic!("{p}"));
+        let (fi, iso) = item_at(&a, "duplicates", "ubuntu-24.04.2-desktop-amd64.iso");
+        let ins = &a.insights[fi];
+        app.item_sel.insert(sel_key(0, ins, iso), true);
+        let dl = n("C:\\Users\\sam\\Downloads\\ubuntu-24.04.2-desktop-amd64.iso");
+        let dl_bytes = ins.items[iso].copies.iter().find(|c| c.node == dl).unwrap().bytes;
+        let sc = |s: u32| scope_items(&t, &a, (0, 1, 1, s), &FxHashMap::default());
+        let frees = |sc: &ScopeCache| selected_frees(ins, &sc.items[fi], sc.here[fi].as_ref(), |i| app.item_selected(0, ins, i), |_| 0);
+        let on = |sc: &ScopeCache| app.card_plan(0, &t, &a, fi, sc).unwrap().entries.iter().filter(|e| e.on).map(|e| (e.node, e.bytes)).collect::<Vec<_>>();
+        // Downloads: the copy there is ticked, the others are listed to pick; the button says the same
+        let d = sc(n("C:\\Users\\sam\\Downloads"));
+        assert_eq!(app.card_plan(0, &t, &a, fi, &d).unwrap().entries.len(), 3);
+        assert_eq!(on(&d), [(dl, dl_bytes)]);
+        assert_eq!(frees(&d), (dl_bytes, 0, 0, true));
+        // Documents holds only the copy kept: nothing goes there
+        let docs = sc(n("C:\\Users\\sam\\Documents"));
+        assert_eq!((on(&docs), frees(&docs)), (vec![], (0, 0, 0, true)));
+        // the whole volume: every copy but the one kept, as the card says
+        let all = sc(t.root);
+        assert_eq!(on(&all).len(), 2);
+        assert_eq!(frees(&all), (ins.items[iso].bytes, 0, 0, true));
+    }
+
+    #[test]
+    fn a_copy_two_sets_share_is_shown_in_the_second_without_a_tick() {
+        let (mut app, t, a) = demo_app_dupes();
+        let (fi, iso) = item_at(&a, "duplicates", "ubuntu-24.04.2-desktop-amd64.iso");
+        // the copy kept and the one in WSL, then all three (as a repo partly in a third hub)
+        let mut b = (*a).clone();
+        let whole = b.insights[fi].items[iso].clone();
+        let wsl = whole.copies.iter().position(|c| t.graft_of(c.node).is_some()).unwrap();
+        let mut part = whole.clone();
+        (part.copies, part.node, part.label) = (vec![whole.copies[0].clone(), whole.copies[wsl].clone()], whole.copies[wsl].node, "part".into());
+        b.insights[fi].items = vec![part, whole];
+        let b = Arc::new(b);
+        for i in 0..2 {
+            app.item_sel.insert(sel_key(0, &b.insights[fi], i), true);
+        }
+        let sc = scope_items(&t, &b, (0, 1, 1, t.root), &FxHashMap::default());
+        let mut plan = app.card_plan(0, &t, &b, fi, &sc).unwrap();
+        // the second set ticks its own copy and shows the two the first one lists
+        let second: Vec<&CleanEntry> = plan.entries.iter().filter(|e| e.dup.as_ref().is_some_and(|d| d.set == 1)).collect();
+        assert_eq!(second.len(), 1);
+        let stays = &second[0].dup.as_ref().unwrap().stays;
+        assert!(stays.len() == 2 && stays.iter().all(|s| s.listed && s.why == "listed above" && !s.path.is_empty()), "{stays:?}");
+        // the copy the first one keeps is left for both
+        assert!(every_copy_goes(&plan.entries).is_empty());
+        plan.entries.iter_mut().for_each(|e| e.on = true);
+        assert_eq!(every_copy_goes(&plan.entries).len(), 2);
+    }
+
+    #[test]
+    fn duplicate_folders_go_whole_and_copies_inside_them_stay() {
+        let (mut app, t, a) = demo_app_dupes();
+        let sc = scope_items(&t, &a, (0, 1, 1, t.root), &FxHashMap::default());
+        let n = |p: &str| t.resolve(p).unwrap_or_else(|| panic!("{p}"));
+        // the recording: one copy in Downloads to tick, the two inside the thesis copies shown without a tick
+        let (fi, wav) = item_at(&a, "duplicates", "interview-01.wav");
+        let ins = &a.insights[fi];
+        let es = app.dup_entries(0, &t, ins, wav, 4, |c| !c.keep).unwrap();
+        assert_eq!(es.iter().map(|e| e.node).collect::<Vec<_>>(), [n("C:\\Users\\sam\\Downloads\\interview-01.wav")]);
+        let d = es[0].dup.as_ref().unwrap();
+        assert!(es[0].on && d.set == 4);
+        let rec = "\\interviews\\interview-01.wav";
+        assert_eq!(
+            d.stays.iter().map(|s| (s.label.as_str(), s.why)).collect::<Vec<_>>(),
+            [
+                (format!("~\\Documents\\Thesis 2023{rec}").as_str(), "inside a duplicate folder"),
+                (format!("~\\Documents\\Backup\\Thesis 2023{rec}").as_str(), "inside a duplicate folder")
+            ]
+        );
+        assert!(d.stays.iter().all(|s| s.detail.starts_with("modified ") && s.detail.ends_with(" · C:") && s.bytes == 182 << 20));
+        assert!(every_copy_goes(&es).is_empty(), "a copy inside a duplicate folder is left");
+        // unless the plan also deletes a folder around both
+        let mut docs = es[0].clone();
+        (docs.node, docs.dup) = (n("C:\\Users\\sam\\Documents"), None);
+        let mut with_docs = es.clone();
+        with_docs.push(docs.clone());
+        assert_eq!(every_copy_goes(&with_docs), [(4, "interview-01.wav".to_string())]);
+        // and goes around one of them, unticked
+        let mut keeper = docs;
+        keeper.node = n("C:\\Users\\sam\\Documents\\Thesis 2023");
+        keeper.on = false;
+        with_docs.push(keeper);
+        assert!(every_copy_goes(&with_docs).is_empty());
+        // a copy that cannot be deleted by hand is shown with why, and is left too
+        let mut b = (*a).clone();
+        let copies = &mut b.insights[fi].items[wav].copies;
+        copies[0].node = t.grafts[0].container;
+        copies.iter_mut().for_each(|c| c.inside = false);
+        let mut es = app.dup_entries(0, &t, &b.insights[fi], wav, 0, |c| !c.keep).unwrap();
+        assert_eq!(es.len(), 2);
+        es.iter_mut().for_each(|e| e.on = true);
+        let stays = &es[0].dup.as_ref().unwrap().stays;
+        assert!(stays.len() == 1 && stays[0].why == "not deletable from here" && stays[0].reason.as_ref().is_some_and(|r| r.contains("wsl --unregister")), "{stays:?}");
+        assert!(every_copy_goes(&es).is_empty());
+        // the thesis folders: the backup copy goes whole, what other cards found inside it too
+        let (di, thesis) = item_at(&a, "duplicate-folders", "Thesis 2023");
+        let backup = n("C:\\Users\\sam\\Documents\\Backup\\Thesis 2023");
+        let inner = n("C:\\Users\\sam\\Documents\\Backup\\Thesis 2023\\interviews");
+        let mut b = (*a).clone();
+        let other = b.insights.iter().position(|i| i.category == Category::ColdData).unwrap();
+        let mut planted = b.insights[other].items[0].clone();
+        let elsewhere = planted.node;
+        planted.node = inner;
+        b.insights[other].items.push(planted);
+        app.vols[0].analysis = Some(Arc::new(b));
+        app.item_sel.insert(sel_key(0, &a.insights[di], thesis), true);
+        let plan = app.card_plan(0, &t, &a, di, &sc).unwrap();
+        assert_eq!(plan.entries.iter().map(|e| (e.node, e.on)).collect::<Vec<_>>(), [(n("C:\\Users\\sam\\Documents\\Thesis 2023"), false), (backup, true)]);
+        app.open_plan(plan);
+        let keep = &app.plan.as_ref().unwrap().keep[&0];
+        assert!(!keep.contains(&inner) && keep.contains(&elsewhere));
+        // model repos are removed with their own tool, one command per copy
+        let (_, qwen) = item_at(&a, "duplicate-folders", "Qwen/Qwen3-8B");
+        let es = app.dup_entries(0, &t, &a.insights[di], qwen, 0, |c| !c.keep).unwrap();
+        assert_eq!(es.len(), 2);
+        assert!(es.iter().all(|e| e.mode == Clean::Command));
+        assert_eq!(es.iter().map(|e| e.on).collect::<Vec<_>>(), [false, true]);
+        assert!(es[1].cmd.as_ref().is_some_and(|c| c.shell.starts_with("wsl:") && c.text.contains("hf cache rm")));
     }
 
     #[test]

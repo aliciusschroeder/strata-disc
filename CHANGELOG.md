@@ -6,10 +6,12 @@
 
 - Insight cards: Ctrl+click and Shift+click select several items, and the right-click menu excludes all selected ones from insights at once (also for a multi-selection in the tree); Esc clears the selection. The exclusion list in Settings scrolls and keeps Remove in reach for long paths.
 - Duplicate folders card: folders whose whole contents are identical, confirmed by the hashes of every file, with model repos stored on both Windows and WSL. Their files are not listed again under Duplicate files.
+- Duplicates show every copy: in the row hover, in the treemap hover (also for a file inside a duplicate folder), in the Details tab and in the clean dialog with its path (whole in the hover), size, date and drive or distro. The clean dialog ticks copies one by one, so 1 or 2 of 3 can go; the copy kept by default is marked, copies inside a duplicate folder or not deletable from there are listed without a tick, and a plan that would leave no copy of a set (every copy ticked or inside a ticked folder) does not run.
 
 ### Changed
 
 - One duplicate item per file or folder, naming the places of its copies ("3 copies · ISOs, Ubuntu-24.04 isos, Downloads") instead of one item per extra copy. Duplicate cards follow the insight size threshold per item.
+- Card summaries in a folder scope list only the item names that fit whole, with a count of the rest. Duplicate cards there count the copies in the folder ("3 copies here, 1 kept"), size each item by the copies deleted there, and Clean selected ticks only those; a file whose copies there are all inside duplicate folders is left to the Duplicate folders card.
 - Copies of a duplicate hard linked elsewhere, which free nothing, are never ticked by default.
 - Ctrl+click on a selected row clears its highlight, as in Explorer, and Del leaves that row out.
 - The duplicate hash cache is written only when it changed; when full it keeps the hashes in use instead of starting over.
@@ -17,6 +19,8 @@
 ### Fixed
 
 - Excluding an item from insights hides it in every card: Largest files, cold data, Downloads, model caches, toolchains, system and WSL cards refill or drop it. A duplicate leaves when one of its copies is excluded; a copy inside an excluded folder is kept and the other copies are still offered.
+- Duplicate folders as big as the folder around them (an archive extracted twice with one folder inside, plus a third copy of that folder) are counted once, and cleaning no longer empties the copy it keeps.
+- A model repo that one hub holds only part of is one duplicate item, not two with the same name; a copy two sets share no longer blocks a cleanup.
 
 ## [1.1.0] - 2026-10-21
 

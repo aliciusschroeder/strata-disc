@@ -445,6 +445,7 @@ impl StrataApp {
                                 on: true,
                                 danger: None,
                                 keep: Vec::new(),
+                                dup: None,
                             };
                             follow = Some(Act::Clean(CleanPlan::new("Empty the Recycle Bin".into(), PlanKind::Delete, vec![e], true)));
                         }
@@ -571,7 +572,8 @@ impl StrataApp {
             }
             // ---------------- deletions and commands
             if !plan.running && plan.done.is_none() {
-                // biggest groups first; inside a group deletions before commands, biggest first
+                // biggest groups first; inside a group deletions before commands, biggest first,
+                // and the copies of a duplicate together in their own order
                 let mut gt: rustc_hash::FxHashMap<String, u64> = rustc_hash::FxHashMap::default();
                 for e in &plan.entries {
                     *gt.entry(e.group.clone()).or_default() += e.bytes;
@@ -580,6 +582,7 @@ impl StrataApp {
                     gt[&b.group]
                         .cmp(&gt[&a.group])
                         .then(a.group.cmp(&b.group))
+                        .then(a.dup.as_ref().map(|d| (d.set, d.copy)).cmp(&b.dup.as_ref().map(|d| (d.set, d.copy))))
                         .then(matches!(a.mode, Clean::Command).cmp(&matches!(b.mode, Clean::Command)))
                         .then(b.bytes.cmp(&a.bytes))
                 });
@@ -621,6 +624,10 @@ impl StrataApp {
             let mut groups: rustc_hash::FxHashMap<&str, (usize, usize, u64, u64)> = rustc_hash::FxHashMap::default();
             for e in &plan.entries {
                 let g = groups.entry(e.group.as_str()).or_default();
+                // a duplicate's copy kept by default counts once it is ticked
+                if e.kept_copy() {
+                    continue;
+                }
                 g.1 += 1;
                 if e.on {
                     g.0 += 1;
@@ -635,6 +642,9 @@ impl StrataApp {
             let groups: rustc_hash::FxHashMap<String, (usize, usize, u64, u64)> =
                 if groups.len() > 1 { groups.into_iter().map(|(k, v)| (k.to_string(), v)).collect() } else { Default::default() };
             let mut tick: Option<(Option<String>, bool)> = None;
+            // duplicates of which no copy would be left: the plan does not run so
+            let all_copies = every_copy_goes(&plan.entries);
+            let fate = plan_fate(&plan.entries);
             egui::Frame::new().fill(pal.card).stroke(Stroke::new(1.0, pal.border_soft)).corner_radius(CornerRadius::same(8)).inner_margin(Margin::same(6)).show(ui, |ui| {
                 if plan.entries.len() > 1 {
                     if tick_row(ui, &pal, "Select all", all, font(13.0), pal.text) {
@@ -646,8 +656,17 @@ impl StrataApp {
                 }
                 let shown = egui::ScrollArea::vertical().max_height(list_h).auto_shrink([false, true]).show(ui, |ui| {
                     let mut last_group: Option<String> = None;
+                    let mut last_set: Option<u32> = None;
+                    // the copies of the set listed last that the plan leaves where they are, shown after it
+                    let mut stays: Option<(usize, Vec<DupStay>)> = None;
                     let running = plan.running;
                     for e in plan.entries.iter_mut() {
+                        let set = e.dup.as_ref().map(|d| d.set);
+                        if set != last_set {
+                            if let Some((vol, s)) = stays.take() {
+                                stay_rows(ui, &pal, &s, |up| left_by(&fate, vol, up));
+                            }
+                        }
                         if !e.group.is_empty() && last_group.as_deref() != Some(e.group.as_str()) {
                             ui.add_space(4.0);
                             match groups.get(&e.group) {
@@ -662,6 +681,13 @@ impl StrataApp {
                             }
                             last_group = Some(e.group.clone());
                         }
+                        if let Some(d) = e.dup.as_ref().filter(|d| last_set != Some(d.set)) {
+                            set_header(ui, &pal, d, all_copies.iter().any(|s| s.0 == d.set));
+                        }
+                        if let Some(d) = e.dup.as_ref().filter(|d| !d.stays.is_empty()) {
+                            stays = Some((e.vol, d.stays.clone()));
+                        }
+                        last_set = set;
                         let (r, resp) = ui.allocate_exact_size(vec2(ui.available_width(), 36.0), Sense::click());
                         if resp.hovered() {
                             ui.painter().rect_filled(r, CornerRadius::same(5), pal.hover);
@@ -679,11 +705,24 @@ impl StrataApp {
                         icons::paint(ui.painter(), Rect::from_min_size(pos2(r.min.x + 30.0, r.min.y + 9.0), vec2(16.0, 16.0)), icon, col);
                         let tx = r.min.x + 54.0;
                         let tw = r.width() - 150.0;
-                        widgets::text_trunc(ui, pos2(tx, r.min.y + 3.0), Align2::LEFT_TOP, &e.label, font(12.5), if e.on { pal.text } else { pal.text3 }, tw);
-                        let sub = match (&e.mode, &e.cmd) {
-                            (Clean::Command, Some(c)) => c.text.clone(),
-                            (Clean::Contents, _) => format!("contents of {}", e.path),
-                            (Clean::OlderThan(d), _) => format!("items older than {d} days in {}", e.path),
+                        let fg = if e.on { pal.text } else { pal.text3 };
+                        match &e.dup {
+                            // a copy's label is its path: the end tells copies apart
+                            Some(_) => {
+                                let short = widgets::middle_ellipsis(ui, &e.label, &font(12.5), tw);
+                                ui.painter().text(pos2(tx, r.min.y + 3.0), Align2::LEFT_TOP, short, font(12.5), fg);
+                            }
+                            None => {
+                                widgets::text_trunc(ui, pos2(tx, r.min.y + 3.0), Align2::LEFT_TOP, &e.label, font(12.5), fg, tw);
+                            }
+                        }
+                        let sub = match (&e.mode, &e.cmd, &e.dup) {
+                            // a copy says when and where it is, one a tool removes also which (the hover has the command)
+                            (Clean::Command, Some(c), Some(d)) => format!("{} · {}", d.detail, if c.text.contains("hf cache rm") { "hf cache rm" } else { "command" }),
+                            (_, _, Some(d)) => d.detail.clone(),
+                            (Clean::Command, Some(c), _) => c.text.clone(),
+                            (Clean::Contents, _, _) => format!("contents of {}", e.path),
+                            (Clean::OlderThan(d), _, _) => format!("items older than {d} days in {}", e.path),
                             _ => e.path.clone(),
                         };
                         let short = widgets::middle_ellipsis(ui, &sub, &font(11.0), tw);
@@ -691,7 +730,9 @@ impl StrataApp {
                         if !matches!(e.mode, Clean::Command) || e.bytes > 0 {
                             ui.painter().text(pos2(r.max.x - 6.0, r.min.y + 4.0), Align2::RIGHT_TOP, fmt::size(e.bytes), font_semi(12.5), if e.on { pal.text } else { pal.text3 });
                         }
-                        let tag = if e.danger.is_some() {
+                        let tag = if !e.on && e.dup.as_ref().is_some_and(|d| d.keep) {
+                            Some(("keep", pal.safe))
+                        } else if e.danger.is_some() {
                             Some(("system", pal.danger))
                         } else if e.admin && !elevated && !demo {
                             Some(("needs admin", pal.review))
@@ -703,13 +744,26 @@ impl StrataApp {
                         if let Some((t, c)) = tag {
                             ui.painter().text(pos2(r.max.x - 6.0, r.min.y + 21.0), Align2::RIGHT_TOP, t, font(10.5), c);
                         }
+                        // a copy's row is cut to fit: the hover has its whole path (and the command)
+                        match (&e.dup, &e.cmd) {
+                            (Some(_), Some(c)) => {
+                                resp.on_hover_text(format!("{}\n{}", e.path, c.text));
+                            }
+                            (Some(_), None) => {
+                                resp.on_hover_text(&e.path);
+                            }
+                            _ => {}
+                        }
+                    }
+                    if let Some((vol, s)) = stays.take() {
+                        stay_rows(ui, &pal, &s, |up| left_by(&fate, vol, up));
                     }
                 });
                 ui.ctx().data_mut(|d| d.insert_temp(list_key, shown.inner_rect.height()));
             });
             if let Some((g, on)) = tick.filter(|_| !plan.running) {
                 for e in plan.entries.iter_mut().filter(|e| g.as_ref().is_none_or(|g| &e.group == g)) {
-                    e.on = on;
+                    e.tick(on);
                 }
             }
             ui.add_space(12.0);
@@ -774,7 +828,29 @@ impl StrataApp {
                 };
                 modal_note(ui, &pal, Icon::Terminal, text);
             }
+            if plan.entries.iter().any(|e| e.dup.is_some()) {
+                let mut text = "Unticked copies stay. By default one copy of each stays, preferring one outside Downloads and Temp, then one on Windows rather than inside WSL, then the oldest.".to_string();
+                if plan.entries.iter().any(|e| e.dup.as_ref().is_some_and(|d| !d.stays.is_empty())) {
+                    text.push_str(" Copies shown without a tick are inside a duplicate folder, whose own set decides, cannot be deleted from here, or are listed above.");
+                }
+                modal_note(ui, &pal, Icon::Info, &text);
+            }
             let mut blocked = false;
+            // as ticked now (the list may have changed it this frame)
+            let all_copies = every_copy_goes(&plan.entries);
+            if let Some((_, name)) = all_copies.first() {
+                let text = match all_copies.len() {
+                    1 => format!("No copy of {name} would be left; untick the one to keep."),
+                    k => format!("No copy of {name} or of {} more would be left; untick one copy of each to keep.", k - 1),
+                };
+                ui.add_space(4.0);
+                ui.horizontal_top(|ui| {
+                    let (r, _) = ui.allocate_exact_size(vec2(16.0, 16.0), Sense::hover());
+                    icons::paint(ui.painter(), r, Icon::Warning, pal.danger);
+                    ui.add(egui::Label::new(egui::RichText::new(text).font(font_semi(12.0)).color(pal.danger)).wrap());
+                });
+                blocked = true;
+            }
             if !dangers.is_empty() {
                 ui.add_space(6.0);
                 egui::Frame::new()
@@ -795,7 +871,7 @@ impl StrataApp {
                         ui.label(egui::RichText::new("Type DELETE to confirm.").font(font(12.0)).color(pal.text2));
                         ui.add(egui::TextEdit::singleline(&mut plan.typed).desired_width(140.0).hint_text("DELETE"));
                     });
-                blocked = plan.typed.trim() != "DELETE";
+                blocked |= plan.typed.trim() != "DELETE";
             }
             ui.add_space(14.0);
             ui.horizontal(|ui| {
@@ -1100,6 +1176,53 @@ fn tick_row(ui: &mut egui::Ui, pal: &crate::theme::Pal, label: &str, (on, total,
     let sr = ui.painter().text(pos2(r.max.x - 6.0, r.center().y), Align2::RIGHT_CENTER, stat, font(11.5), pal.text3);
     widgets::text_trunc(ui, pos2(r.min.x + 30.0, r.center().y), Align2::LEFT_CENTER, label, f, color, sr.min.x - r.min.x - 42.0);
     resp.on_hover_cursor(egui::CursorIcon::PointingHand).clicked()
+}
+
+/// The line over the copies of one duplicate in the clean dialog: its name,
+/// count and size, and a warning while no copy would be left.
+fn set_header(ui: &mut egui::Ui, pal: &crate::theme::Pal, d: &DupRef, none_left: bool) {
+    ui.add_space(2.0);
+    let (r, _) = ui.allocate_exact_size(vec2(ui.available_width(), 22.0), Sense::hover());
+    let y = r.center().y;
+    let mut right = r.max.x - 6.0;
+    if none_left {
+        right = ui.painter().text(pos2(right, y), Align2::RIGHT_CENTER, "no copy left", font_semi(11.0), pal.danger).min.x - 12.0;
+    }
+    let rest = format!("  ·  {}  ·  {} each", d.head, fmt::size(d.each));
+    let rest_w = ui.fonts_mut(|f| f.layout_no_wrap(rest.clone(), font(11.5), Color32::PLACEHOLDER)).size().x;
+    let x = r.min.x + 8.0;
+    let name = widgets::text_trunc(ui, pos2(x, y), Align2::LEFT_CENTER, &d.name, font_semi(12.0), pal.text2, (right - x - rest_w).max(80.0));
+    widgets::text_trunc(ui, pos2(name.max.x, y), Align2::LEFT_CENTER, &rest, font(11.5), pal.text3, (right - name.max.x).max(0.0));
+}
+
+/// The copies of a duplicate a plan does not list to tick, under the ones it
+/// does: where each is and why it has no tick. `left` says whether the plan
+/// leaves it (a ticked folder around it takes it along).
+fn stay_rows(ui: &mut egui::Ui, pal: &crate::theme::Pal, stays: &[DupStay], left: impl Fn(&[u32]) -> bool) {
+    for s in stays {
+        let (r, resp) = ui.allocate_exact_size(vec2(ui.available_width(), 36.0), Sense::hover());
+        let (tag, col) = match (left(&s.up), s.listed) {
+            (true, _) => ("stays", pal.safe),
+            (false, true) => ("ticked above", pal.danger),
+            (false, false) => ("in a ticked folder", pal.danger),
+        };
+        icons::paint(ui.painter(), Rect::from_min_size(pos2(r.min.x + 5.0, r.center().y - 8.0), vec2(16.0, 16.0)), Icon::Shield, col);
+        if s.linux {
+            icons::paint(ui.painter(), Rect::from_min_size(pos2(r.min.x + 30.0, r.min.y + 9.0), vec2(16.0, 16.0)), Icon::Penguin, pal.text3);
+        }
+        let tx = r.min.x + 54.0;
+        let tw = r.width() - 150.0;
+        let label = widgets::middle_ellipsis(ui, &s.label, &font(12.5), tw);
+        ui.painter().text(pos2(tx, r.min.y + 3.0), Align2::LEFT_TOP, label, font(12.5), pal.text3);
+        let sub = widgets::middle_ellipsis(ui, &format!("{} · {}", s.why, s.detail), &font(11.0), tw);
+        ui.painter().text(pos2(tx, r.min.y + 20.0), Align2::LEFT_TOP, sub, font(11.0), pal.text3);
+        ui.painter().text(pos2(r.max.x - 6.0, r.min.y + 4.0), Align2::RIGHT_TOP, fmt::size(s.bytes), font_semi(12.5), pal.text3);
+        ui.painter().text(pos2(r.max.x - 6.0, r.min.y + 21.0), Align2::RIGHT_TOP, tag, font(10.5), col);
+        match &s.reason {
+            Some(why) => resp.on_hover_text(format!("{}\n{why}", s.path)),
+            None => resp.on_hover_text(&s.path),
+        };
+    }
 }
 
 fn modal_note(ui: &mut egui::Ui, pal: &crate::theme::Pal, icon: Icon, text: &str) {

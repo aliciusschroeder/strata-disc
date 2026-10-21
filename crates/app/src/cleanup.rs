@@ -1253,6 +1253,7 @@ mod tests {
             on,
             danger: None,
             keep: Vec::new(),
+            dup: None,
         }
     }
 
@@ -1689,6 +1690,7 @@ mod tests {
             on: true,
             danger: None,
             keep: Vec::new(),
+            dup: None,
         };
         let mut j = job(&t, vec![e], &[], true, None);
         j.demo = false;
@@ -1763,6 +1765,7 @@ mod tests {
             on: true,
             danger: None,
             keep: Vec::new(),
+            dup: None,
         };
         let mut j = job(&t, vec![e(nm), e(gone)], &[], true, None);
         j.demo = false;
@@ -1927,6 +1930,7 @@ mod tests {
             on: true,
             danger: None,
             keep: Vec::new(),
+            dup: None,
         };
         let mut j = job(&t, vec![e], &[], true, None);
         j.demo = false;

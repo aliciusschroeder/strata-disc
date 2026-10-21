@@ -1722,7 +1722,7 @@ impl StrataApp {
     pub(crate) fn entry_for(&self, vi: usize, t: &Tree, n: u32, bytes: u64, label: String, mode: Clean, cmd: Option<Cmd>, admin: bool) -> CleanEntry {
         let (linux, path) =
             if (n as usize) < t.nodes.len() { (t.graft_of(n).map(|g| (g.distro.clone(), t.linux_path(n).unwrap_or_default())), t.path(n)) } else { (None, String::new()) };
-        CleanEntry { vol: vi, node: n, path, linux, bytes, label, mode, cmd, admin, group: String::new(), on: true, danger: None, keep: Vec::new() }
+        CleanEntry { vol: vi, node: n, path, linux, bytes, label, mode, cmd, admin, group: String::new(), on: true, danger: None, keep: Vec::new(), dup: None }
     }
 
     /// The account whose Recycle Bin is "yours" on volume `vi` (the demo has its own).
@@ -1753,15 +1753,22 @@ impl StrataApp {
                 if let Some(a) = &self.vols[vi].analysis {
                     // the items whose sizes were taken out of the folders around them
                     // (duplicates and large files are listed on top of everything else)
-                    let nodes: FxHashSet<u32> = a
+                    let mut nodes: FxHashSet<u32> = a
                         .insights
                         .iter()
                         .filter(|i| !matches!(i.category, insights::Category::LargeFiles | insights::Category::Duplicates))
                         .flat_map(|i| i.items.iter().map(|it| it.node))
                         .collect();
+                    // a duplicate folder copy goes whole: the other copies hold what is inside it
+                    let t = &plan.snap[&vi].1;
+                    let copies: FxHashSet<u32> =
+                        plan.entries.iter().filter(|e| e.vol == vi && e.dup.is_some() && e.mode != Clean::Command && t.is_dir(e.node)).map(|e| e.node).collect();
+                    if !copies.is_empty() {
+                        nodes.retain(|&n| !t.ancestors(n).any(|x| copies.contains(&x)));
+                    }
                     plan.keep.insert(vi, Arc::new(nodes));
                     // what an item always leaves in place goes with its entry
-                    for e in plan.entries.iter_mut().filter(|e| e.vol == vi && e.mode != Clean::Command) {
+                    for e in plan.entries.iter_mut().filter(|e| e.vol == vi && e.mode != Clean::Command && e.dup.is_none()) {
                         if let Some(it) = a.insights.iter().flat_map(|i| i.items.iter()).find(|it| it.node == e.node && !it.keep.is_empty()) {
                             e.keep = it.keep.clone();
                         }
@@ -1784,7 +1791,8 @@ impl StrataApp {
         let Some(plan) = self.plan.as_mut() else {
             return;
         };
-        if plan.running {
+        // one copy of a duplicate is always left (the dialog says so and disables the button)
+        if plan.running || !every_copy_goes(&plan.entries).is_empty() {
             return;
         }
         plan.running = true;
