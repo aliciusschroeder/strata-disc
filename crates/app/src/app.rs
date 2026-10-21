@@ -599,7 +599,7 @@ impl StrataApp {
             let mut a = insights::analyze(&tree, &env);
             // duplicates are found after the first analysis; their cards join the next ones
             if let Some(d) = &dupes {
-                a.insights.extend(strata_core::dupes::cards(&tree, d, &env));
+                strata_core::dupes::add_cards(&tree, d, &env, &mut a);
             }
             let _ = tx.send(Msg::Analyzed(i, gen, a));
             ctx.request_repaint();

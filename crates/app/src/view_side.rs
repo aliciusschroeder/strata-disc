@@ -2157,11 +2157,16 @@ mod tests {
 
     #[test]
     fn a_folder_shows_no_part_below_the_size_threshold() {
+        use strata_core::dupes;
         // the demo's own 64 MB: a folder picked in the tree shows its share of the cards,
         // made of items that each reach it (Downloads held a 30.7 MB installer)
         let (t, env) = strata_core::demo::build(42);
-        let a = insights::analyze(&t, &env);
-        for p in ["Users\\sam\\Downloads", "Users\\sam\\AppData\\Local", "Users\\sam\\code"] {
+        let mut a = insights::analyze(&t, &env);
+        let idx =
+            dupes::index(&t, &dupes::by_name_and_size(&t, &dupes::size_groups(&t, 32 << 20, 6000)), &dupes::folders_by_name(&t, &dupes::folder_groups(&t, 32 << 20, 100_000)));
+        dupes::add_cards(&t, &idx, &env, &mut a);
+        let mut kept_here = 0;
+        for p in ["Users\\sam\\Downloads", "Users\\sam\\AppData\\Local", "Users\\sam\\code", "Users\\sam\\Documents", "Users\\sam\\OneDrive"] {
             let n = t.resolve(p).unwrap();
             let sc = scope_items(&t, &a, (0, 1, 1, n), &FxHashMap::default());
             for (ii, ins) in a.insights.iter().enumerate().filter(|(_, i)| i.safety != Safety::Info) {
@@ -2169,9 +2174,20 @@ mod tests {
                     let it = &ins.items[i as usize];
                     assert!(it.big_enough(env.min_bytes), "{p}: {} / {} {}", ins.id, it.label, fmt::size(it.shown_bytes()));
                 }
-                assert!(sc.items[ii].is_empty() || sc.bytes[ii] >= env.min_bytes, "{p}: {}", ins.id);
+                if ins.category != Category::Duplicates {
+                    assert!(sc.items[ii].is_empty() || sc.bytes[ii] >= env.min_bytes, "{p}: {}", ins.id);
+                    continue;
+                }
+                // a duplicate is here through a copy here, its set reaching the threshold: what
+                // cleaning deletes here can be less, down to nothing where the copy kept is (its
+                // line says so, and Clean selected lists the set to pick another)
+                let Some(h) = &sc.here[ii] else { panic!("{p}: {} counts no copies", ins.id) };
+                assert_eq!(h.bytes.iter().sum::<u64>(), sc.bytes[ii], "{p}: {}", ins.id);
+                kept_here += h.bytes.iter().filter(|&&b| b == 0).count();
             }
         }
+        // the ISO kept in Documents, the synced recording in OneDrive
+        assert_eq!(kept_here, 2);
     }
 
     #[test]
@@ -2387,7 +2403,7 @@ mod tests {
         let idx =
             dupes::index(&t, &dupes::by_name_and_size(&t, &dupes::size_groups(&t, 32 << 20, 6000)), &dupes::folders_by_name(&t, &dupes::folder_groups(&t, 32 << 20, 100_000)));
         let mut a = (*a).clone();
-        a.insights.extend(dupes::cards(&t, &idx, &app.vols[0].env));
+        dupes::add_cards(&t, &idx, &app.vols[0].env, &mut a);
         let a = Arc::new(a);
         app.vols[0].analysis = Some(a.clone());
         app.vols[0].dupes = Some(Arc::new(idx));
@@ -2517,13 +2533,16 @@ mod tests {
         let (mut app, t, a) = demo_app_dupes();
         let sc = scope_items(&t, &a, (0, 1, 1, t.root), &FxHashMap::default());
         let n = |p: &str| t.resolve(p).unwrap_or_else(|| panic!("{p}"));
-        // the recording: one copy in Downloads to tick, the two inside the thesis copies shown without a tick
+        // the recording: the copy in Downloads to tick, the synced one in OneDrive kept (it says what
+        // deleting it does), the two inside the thesis copies shown without a tick
         let (fi, wav) = item_at(&a, "duplicates", "interview-01.wav");
         let ins = &a.insights[fi];
         let es = app.dup_entries(0, &t, ins, wav, 4, |c| !c.keep).unwrap();
-        assert_eq!(es.iter().map(|e| e.node).collect::<Vec<_>>(), [n("C:\\Users\\sam\\Downloads\\interview-01.wav")]);
+        let (synced, dl) = (n("C:\\Users\\sam\\OneDrive\\Recordings\\interview-01.wav"), n("C:\\Users\\sam\\Downloads\\interview-01.wav"));
+        assert_eq!(es.iter().map(|e| (e.node, e.on)).collect::<Vec<_>>(), [(synced, false), (dl, true)]);
         let d = es[0].dup.as_ref().unwrap();
-        assert!(es[0].on && d.set == 4);
+        assert!(d.keep && d.set == 4 && d.detail.ends_with(" · C: · synced: deleting it deletes it in the cloud too"), "{}", d.detail);
+        assert!(es[1].dup.as_ref().is_some_and(|d| !d.keep && !d.detail.contains("synced")));
         let rec = "\\interviews\\interview-01.wav";
         assert_eq!(
             d.stays.iter().map(|s| (s.label.as_str(), s.why)).collect::<Vec<_>>(),
@@ -2534,10 +2553,13 @@ mod tests {
         );
         assert!(d.stays.iter().all(|s| s.detail.starts_with("modified ") && s.detail.ends_with(" · C:") && s.bytes == 182 << 20));
         assert!(every_copy_goes(&es).is_empty(), "a copy inside a duplicate folder is left");
+        let mut all = es.clone();
+        all.iter_mut().for_each(|e| e.on = true);
+        assert!(every_copy_goes(&all).is_empty(), "also with the synced copy ticked");
         // unless the plan also deletes a folder around both
-        let mut docs = es[0].clone();
+        let mut docs = es[1].clone();
         (docs.node, docs.dup) = (n("C:\\Users\\sam\\Documents"), None);
-        let mut with_docs = es.clone();
+        let mut with_docs = all;
         with_docs.push(docs.clone());
         assert_eq!(every_copy_goes(&with_docs), [(4, "interview-01.wav".to_string())]);
         // and goes around one of them, unticked
@@ -2552,7 +2574,7 @@ mod tests {
         copies[0].node = t.grafts[0].container;
         copies.iter_mut().for_each(|c| c.inside = false);
         let mut es = app.dup_entries(0, &t, &b.insights[fi], wav, 0, |c| !c.keep).unwrap();
-        assert_eq!(es.len(), 2);
+        assert_eq!(es.len(), 3);
         es.iter_mut().for_each(|e| e.on = true);
         let stays = &es[0].dup.as_ref().unwrap().stays;
         assert!(stays.len() == 1 && stays[0].why == "not deletable from here" && stays[0].reason.as_ref().is_some_and(|r| r.contains("wsl --unregister")), "{stays:?}");

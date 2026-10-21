@@ -601,7 +601,8 @@ fn win_tree(seed: u64) -> (Tree, u32, u32) {
         }
     }
     // duplicates (fixed sizes and dates, no random draws, so nothing above moves): a
-    // second ISO (a third is in WSL), a thesis backed up whole and one recording of it
+    // second ISO (a third is in WSL), a thesis backed up whole and one recording of it,
+    // also shared from OneDrive (kept on this device: synced, the copy cleaning keeps)
     let isos = s.path(home, "Documents\\ISOs");
     s.fl(isos, "ubuntu-24.04.2-desktop-amd64.iso", (6.1 * GB as f64) as u64, 420, 0);
     let th = s.path(home, "Documents\\Thesis 2023");
@@ -609,6 +610,8 @@ fn win_tree(seed: u64) -> (Tree, u32, u32) {
     let th = s.path(home, "Documents\\Backup\\Thesis 2023");
     thesis(&mut s, th);
     s.fl(dl, "interview-01.wav", 182 * MB, 650, 0);
+    let odr = s.dir(od, "Recordings");
+    s.fl(odr, "interview-01.wav", 182 * MB, 400, flags::REPARSE | flags::SYNCED);
     let t = s.b.finalize(TreeInfo {
         label: "C:".into(),
         root_path: "C:\\".into(),

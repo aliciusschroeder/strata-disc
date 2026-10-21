@@ -6,7 +6,7 @@
 //! into sets in which no file is counted twice, `cards` into insights.
 
 use crate::fmt;
-use crate::insights::{hide_small, is_excluded, Category, Clean, Cmd, DupCopy, Env, Insight, Item, Safety};
+use crate::insights::{hide_small, is_excluded, Analysis, Category, Clean, Cmd, DupCopy, Env, Insight, Item, Safety};
 use crate::tree::{flags, Tree};
 use rustc_hash::{FxHashMap, FxHashSet};
 use serde::{Deserialize, Serialize};
@@ -713,8 +713,11 @@ fn set_item(t: &Tree, s: &DupSet, env: &Env) -> Option<Item> {
     };
     out.sort_by_cached_key(order);
     inn.sort_by_cached_key(order);
-    // a set with copies inside duplicate folders keeps those: the folders' set keeps one of them
+    // a set with copies inside duplicate folders keeps those: the folders' set keeps one of
+    // them. The first synced copy stays either way (a synced folder is never a duplicate
+    // folder, so it is outside): deleting it would delete it in the cloud too
     let kept = if inn.is_empty() { 1 } else { 0 };
+    let synced = out.iter().position(|&c| t.node(c).flags & flags::SYNCED != 0);
     let all: Vec<u32> = out.iter().chain(&inn).copied().collect();
     let places = places(t, &all, &s.kind);
     let copies: Vec<DupCopy> = all
@@ -723,7 +726,8 @@ fn set_item(t: &Tree, s: &DupSet, env: &Env) -> Option<Item> {
         .enumerate()
         .map(|(i, (&c, place))| {
             let bytes = bytes_of(c);
-            DupCopy { node: c, place: place.clone(), keep: i < kept || i >= out.len() || bytes == 0 || held.contains(&c), inside: i >= out.len(), bytes }
+            let keep = i < kept || synced == Some(i) || i >= out.len() || bytes == 0 || held.contains(&c);
+            DupCopy { node: c, place: place.clone(), keep, inside: i >= out.len(), bytes }
         })
         .collect();
     let bytes: u64 = copies.iter().filter(|c| !c.keep).map(|c| c.bytes).sum();
@@ -805,10 +809,24 @@ impl Card {
     }
 }
 
+/// Adds the duplicate cards (`cards`) to analysis `a`, the items the size
+/// threshold left out to what it says it hid.
+pub fn add_cards(t: &Tree, idx: &DupIndex, env: &Env, a: &mut Analysis) {
+    let (cards, hidden) = cards_hiding(t, idx, env);
+    a.insights.extend(cards);
+    a.hidden.0 += hidden.len();
+    a.hidden.1 += hidden.iter().map(|h| h.1).sum::<u64>();
+}
+
 /// The "Duplicate folders" and "Duplicate files" cards. Items below the
 /// insight threshold are left out as on every card (`hide_small`; copies are
 /// never split per side), and with them a card left empty.
 pub fn cards(t: &Tree, idx: &DupIndex, env: &Env) -> Vec<Insight> {
+    cards_hiding(t, idx, env).0
+}
+
+/// `cards`, and the items the threshold left out as (node, bytes).
+fn cards_hiding(t: &Tree, idx: &DupIndex, env: &Env) -> (Vec<Insight>, Vec<(u32, u64)>) {
     let [mut folders, mut files] = [Card::default(), Card::default()];
     for s in &idx.sets {
         let Some(it) = set_item(t, s, env) else { continue };
@@ -823,8 +841,9 @@ pub fn cards(t: &Tree, idx: &DupIndex, env: &Env) -> Vec<Insight> {
         }
         c.items.push(it);
     }
+    let mut hidden = Vec::new();
     for c in [&mut folders, &mut files] {
-        hide_small(&mut c.items, env.min_bytes, |_| ());
+        hidden.extend(hide_small(&mut c.items, env.min_bytes, |_| ()));
     }
     let cross = files.items.iter().any(|it| {
         let linux = it.copies.iter().filter(|c| t.node(c.node).flags & flags::LINUX != 0).count();
@@ -853,7 +872,7 @@ pub fn cards(t: &Tree, idx: &DupIndex, env: &Env) -> Vec<Insight> {
         "Files with identical content stored more than once. Files inside a folder of the Duplicate folders card are not listed again. Hard links are not counted: they already share their bytes. Likely copies have the same size and sampled content but were not read in full.",
         format!("{keeper} On the same NTFS volume, a hard link (`New-Item -ItemType HardLink`) keeps both paths with one copy of the bytes."),
     );
-    folders.into_iter().chain(files).collect()
+    (folders.into_iter().chain(files).collect(), hidden)
 }
 
 /// What a hover says about the copies of `node` or of the duplicate folder it
@@ -1381,9 +1400,11 @@ mod tests {
         let iso = files.items.iter().find(|i| i.label == "ubuntu-24.04.2-desktop-amd64.iso").expect("iso");
         assert_eq!(iso.copies.iter().map(|c| c.keep).collect::<Vec<_>>(), [true, false, false]);
         assert_eq!(iso.copies[0].node, n(&format!("{docs}\\ISOs\\ubuntu-24.04.2-desktop-amd64.iso")));
+        // the recording: the OneDrive copy is synced and stays besides the two inside the thesis copies
         let wav = files.items.iter().find(|i| i.label == "interview-01.wav").expect("recording");
-        assert_eq!((wav.node, wav.bytes, wav.copies.len()), (n("C:\\Users\\sam\\Downloads\\interview-01.wav"), 182 * MB, 3));
-        assert!(wav.copies[1..].iter().all(|c| c.keep && c.inside));
+        assert_eq!((wav.node, wav.bytes, wav.copies.len()), (n("C:\\Users\\sam\\Downloads\\interview-01.wav"), 182 * MB, 4));
+        assert_eq!(wav.copies[0].node, n("C:\\Users\\sam\\OneDrive\\Recordings\\interview-01.wav"));
+        assert_eq!(wav.copies.iter().map(|c| (c.keep, c.inside)).collect::<Vec<_>>(), [(true, false), (false, false), (true, true), (true, true)]);
         // nothing inside a thesis copy is an item of its own
         for c in &cs {
             for it in &c.items {
@@ -1402,6 +1423,10 @@ mod tests {
         let files = card(&cs, "duplicates").unwrap();
         assert_eq!((files.items.len(), files.items[0].label.as_str(), files.bytes), (1, "big.iso", 200 * MB));
         assert!(cards(&t, &idx, &env(1 << 30)).is_empty());
+        // what was left out is counted with the analysis' own
+        let mut a = Analysis { hidden: (3, 10 * MB), ..Default::default() };
+        add_cards(&t, &idx, &env(64 * MB), &mut a);
+        assert_eq!((a.insights.len(), a.hidden), (1, (4, 50 * MB)));
     }
 
     #[test]
@@ -1497,5 +1522,25 @@ mod tests {
         let sidx = index(&small, &by_name_and_size(&small, &size_groups(&small, 32 * MB, 6000)), &[]);
         assert_eq!(card(&cards(&small, &sidx, &env(64 * MB)), "duplicates").map(|c| c.items.len()), Some(2));
         assert!(cards(&t, &idx, &env(400 * MB)).is_empty());
+        // copies inside duplicate folders do not take its place: the folders' set keeps one of
+        // those and the synced copy stays too; with no other copy outside, nothing is offered
+        let t = win(&[
+            ("OneDrive\\t.wav", 100 * MB, synced, 20),
+            ("OneDrive\\v.wav", 90 * MB, synced, 20),
+            ("Docs\\t.wav", 100 * MB, 0, 10),
+            ("Docs\\Thesis\\t.wav", 100 * MB, 0, 10),
+            ("Docs\\Thesis\\v.wav", 90 * MB, 0, 10),
+            ("Docs\\Backup\\Thesis\\t.wav", 100 * MB, 0, 10),
+            ("Docs\\Backup\\Thesis\\v.wav", 90 * MB, 0, 10),
+        ]);
+        let idx = index(&t, &by_name_and_size(&t, &size_groups(&t, 32 * MB, 6000)), &folders_by_name(&t, &folder_groups(&t, 32 * MB, 100_000)));
+        let cs = cards(&t, &idx, &env(64 * MB));
+        assert_eq!(card(&cs, "duplicate-folders").map(|c| c.items.len()), Some(1));
+        let files = card(&cs, "duplicates").unwrap();
+        assert_eq!(files.items.len(), 1, "v.wav has no copy to offer");
+        let tw = &files.items[0];
+        assert_eq!((tw.label.as_str(), t.rel_path(t.root, tw.node).as_str(), tw.bytes), ("t.wav", "Docs\\t.wav", 100 * MB));
+        let kept: Vec<(String, bool)> = tw.copies.iter().filter(|c| c.keep).map(|c| (t.rel_path(t.root, c.node), c.inside)).collect();
+        assert_eq!(kept, [("OneDrive\\t.wav".into(), false), ("Docs\\Thesis\\t.wav".into(), true), ("Docs\\Backup\\Thesis\\t.wav".into(), true)]);
     }
 }

@@ -9,12 +9,13 @@
 - Duplicates show every copy: in the row hover, in the treemap hover (also for a file inside a duplicate folder), in the Details tab and in the clean dialog with its path (whole in the hover), size, date and drive or distro. The clean dialog ticks copies one by one, so 1 or 2 of 3 can go; the copy kept by default is marked, copies inside a duplicate folder or not deletable from there are listed without a tick, and a plan that would leave no copy of a set (every copy ticked or inside a ticked folder) does not run.
 - `--bench-delete DIR [FILES]` (with `--threads N` and `--like SRC`) times deleting a node_modules-like folder with std, the 1.1 way and the current way.
 - Cleanup progress names how many more items are being deleted along with the one shown.
+- Demo machine: the thesis recording also has a copy synced by OneDrive, the one cleaning keeps, marked synced in the row hover and the clean dialog.
 - Crash dumps & error reports covers WSL's crash dumps (`%TEMP%\wsl-crashes`), crash dumps of Windows services and per-user error reports (previously under Temporary files).
 
 ### Changed
 
-- One duplicate item per file or folder, naming the places of its copies ("3 copies · ISOs, Ubuntu-24.04 isos, Downloads") instead of one item per extra copy. Duplicate cards follow the insight size threshold per item.
-- Card summaries in a folder scope list only the item names that fit whole, with a count of the rest. Duplicate cards there count the copies in the folder ("3 copies here, 1 kept"), size each item by the copies deleted there, and Clean selected ticks only those; a file whose copies there are all inside duplicate folders is left to the Duplicate folders card.
+- One duplicate item per file or folder, naming the places of its copies ("3 copies · ISOs, Ubuntu-24.04 isos, Downloads") instead of one item per extra copy. The insight size threshold weighs each by what cleaning it frees, small ones together as on every card.
+- Card summaries in a folder scope list only the item names that fit whole, with a count of the rest. Duplicate cards there count the copies in the folder ("3 copies here, 1 kept"), size each item by the copies deleted there (a copy kept there still shows: "1 copy here, kept"), and Clean selected ticks only those; a file whose copies there are all inside duplicate folders is left to the Duplicate folders card.
 - Copies of a duplicate hard linked elsewhere, which free nothing, are never ticked by default.
 - Ctrl+click on a selected row clears its highlight, as in Explorer, and Del leaves that row out.
 - The duplicate hash cache is written only when it changed; when full it keeps the hashes in use instead of starting over.
