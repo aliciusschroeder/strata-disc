@@ -814,8 +814,7 @@ impl Card {
 pub fn add_cards(t: &Tree, idx: &DupIndex, env: &Env, a: &mut Analysis) {
     let (cards, hidden) = cards_hiding(t, idx, env);
     a.insights.extend(cards);
-    a.hidden.0 += hidden.len();
-    a.hidden.1 += hidden.iter().map(|h| h.1).sum::<u64>();
+    a.add_hidden(t, hidden);
 }
 
 /// The "Duplicate folders" and "Duplicate files" cards. Items below the
@@ -1415,7 +1414,7 @@ mod tests {
 
     #[test]
     fn cards_respect_the_size_threshold() {
-        let t = win(&[f("a\\big.iso", 200 * MB), f("b\\big.iso", 200 * MB), f("a\\small.bin", 40 * MB), f("b\\small.bin", 40 * MB)]);
+        let t = win(&[f("a\\big.iso", 200 * MB), f("b\\big.iso", 200 * MB), f("a\\small.bin", 40 * MB), f("b\\small.bin", 40 * MB), f("c\\cache.tmp", 10 * MB)]);
         let idx = index(&t, &by_name_and_size(&t, &size_groups(&t, 32 * MB, 6000)), &[]);
         assert_eq!(card(&cards(&t, &idx, &env(1)), "duplicates").unwrap().items.len(), 2);
         // the smaller item goes, the bigger one in the same card stays
@@ -1424,9 +1423,16 @@ mod tests {
         assert_eq!((files.items.len(), files.items[0].label.as_str(), files.bytes), (1, "big.iso", 200 * MB));
         assert!(cards(&t, &idx, &env(1 << 30)).is_empty());
         // what was left out is counted with the analysis' own
-        let mut a = Analysis { hidden: (3, 10 * MB), ..Default::default() };
+        let at = |p: &str| t.resolve_from(t.root, &[p]).unwrap();
+        let mut a = Analysis::default();
+        a.add_hidden(&t, [(at("c"), 10 * MB)]);
         add_cards(&t, &idx, &env(64 * MB), &mut a);
-        assert_eq!((a.insights.len(), a.hidden), (1, (4, 50 * MB)));
+        assert_eq!((a.insights.len(), a.hidden), (1, (2, 50 * MB)));
+        // a small copy inside folders other cards left out is in their size already
+        let mut a = Analysis::default();
+        a.add_hidden(&t, [(at("a"), 240 * MB), (at("b"), 240 * MB)]);
+        add_cards(&t, &idx, &env(64 * MB), &mut a);
+        assert_eq!(a.hidden, (2, 480 * MB));
     }
 
     #[test]

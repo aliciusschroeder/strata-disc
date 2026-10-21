@@ -392,6 +392,23 @@ pub struct Analysis {
     pub ms: u64,
     /// Items the size threshold left out (`hide_small`), and what they hold.
     pub hidden: (usize, u64),
+    /// Those items as (node, size counted), each once (`add_hidden`).
+    pub hidden_items: Vec<(u32, u64)>,
+}
+
+impl Analysis {
+    /// Adds items the size threshold left out to `hidden`. An item hidden by
+    /// two cards counts once, one inside another hidden item is in its size already.
+    pub fn add_hidden(&mut self, t: &Tree, more: impl IntoIterator<Item = (u32, u64)>) {
+        let mut hidden = std::mem::take(&mut self.hidden_items);
+        hidden.extend(more);
+        hidden.sort_unstable();
+        hidden.dedup_by_key(|h| h.0);
+        let set: FxHashSet<u32> = hidden.iter().map(|h| h.0).collect();
+        hidden.retain(|h| !t.ancestors(h.0).any(|a| set.contains(&a)));
+        self.hidden = (hidden.len(), hidden.iter().map(|h| h.1).sum());
+        self.hidden_items = hidden;
+    }
 }
 
 pub fn analyze(t: &Tree, env: &Env) -> Analysis {
@@ -1227,13 +1244,9 @@ impl<'a> Ctx<'a> {
             i.score = i.bytes.max(i.items.iter().map(|x| x.size).sum::<u64>() / 4) as f64 * w;
         }
         out.sort_by(|a, b| b.score.partial_cmp(&a.score).unwrap_or(std::cmp::Ordering::Equal));
-        // a hidden folder inside another one is in its size already
-        hidden.sort_unstable();
-        hidden.dedup_by_key(|h| h.0);
-        let set: FxHashSet<u32> = hidden.iter().map(|h| h.0).collect();
-        hidden.retain(|h| !self.t.ancestors(h.0).any(|a| set.contains(&a)));
-        let hidden = (hidden.len(), hidden.iter().map(|h| h.1).sum());
-        Analysis { insights: out, known: self.known, ms: 0, hidden }
+        let mut a = Analysis { insights: out, known: self.known, ..Default::default() };
+        a.add_hidden(self.t, hidden);
+        a
     }
 
     /// Cuts a card into the cards `Env::wsl_cards` asks for. Separate: the
