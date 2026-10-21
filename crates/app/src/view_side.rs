@@ -1092,28 +1092,34 @@ impl StrataApp {
             }
         }
         // attributes
-        let mut attrs: Vec<(&str, Color32)> = Vec::new();
-        for (f, l) in [
-            (flags::HIDDEN, "hidden"),
-            (flags::SYSTEM, "system"),
-            (flags::COMPRESSED, "compressed"),
-            (flags::SPARSE, "sparse"),
-            (flags::CLOUD, "cloud placeholder"),
-            (flags::HARDLINK, "hard link"),
-            (flags::REPARSE, "reparse point"),
-            (flags::ENCRYPTED, "encrypted"),
-            (flags::LINUX, "inside WSL"),
-            (flags::ERROR, "not readable"),
+        let mut attrs: Vec<(&str, Option<&str>)> = Vec::new();
+        for (f, l, tip) in [
+            (flags::HIDDEN, "hidden", None),
+            (flags::SYSTEM, "system", None),
+            (flags::COMPRESSED, "compressed", None),
+            (flags::SPARSE, "sparse", None),
+            (flags::CLOUD, "cloud placeholder", None),
+            // any program can set it: it says nothing about where the data is
+            (flags::OFFLINE, "offline attribute", Some("Set by a program or a storage tool; it is not a cloud placeholder. The size on disk is what this drive holds of it. Duplicate search skips it, since reading it could make such a tool fetch data from elsewhere.")),
+            (flags::HARDLINK, "hard link", None),
+            (flags::REPARSE, "reparse point", None),
+            (flags::ENCRYPTED, "encrypted", None),
+            (flags::LINUX, "inside WSL", None),
+            (flags::ERROR, "not readable", None),
         ] {
-            if nd.flags & f != 0 {
-                attrs.push((l, pal.text3));
+            // an online-only file is offline too; the cloud pill says so
+            if nd.flags & f != 0 && !(f == flags::OFFLINE && nd.flags & flags::CLOUD != 0) {
+                attrs.push((l, tip));
             }
         }
         if !attrs.is_empty() {
             ui.add_space(8.0);
             ui.horizontal_wrapped(|ui| {
-                for (l, c) in attrs {
-                    widgets::pill(ui, l, c, false);
+                for (l, tip) in attrs {
+                    let r = widgets::pill(ui, l, pal.text3, false);
+                    if let Some(tip) = tip {
+                        r.on_hover_text(tip);
+                    }
                 }
             });
         }
