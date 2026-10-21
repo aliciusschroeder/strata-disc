@@ -1,5 +1,11 @@
 # Changelog
 
+## Unreleased
+
+### Fixed
+
+- Excluding an item from insights hides it in every card: Largest files, cold data, Downloads, model caches, toolchains, system and WSL cards refill or drop it.
+
 ## [1.1.0] - 2026-10-21
 
 ### Added

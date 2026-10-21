@@ -329,6 +329,15 @@ fn lower(s: &str) -> String {
     s.to_ascii_lowercase()
 }
 
+/// Whether `path` (lowercase) is one of the `excluded` paths (lowercase, as
+/// `Env::excluded`) or inside one: "…\\web" does not exclude "…\\webapp".
+pub fn is_excluded(path: &str, excluded: &[String]) -> bool {
+    excluded.iter().any(|e| {
+        let e = e.trim_end_matches(['\\', '/']);
+        path.starts_with(e) && path[e.len()..].chars().next().is_none_or(|c| c == '\\' || c == '/')
+    })
+}
+
 /// Simple glob for one path component: '*' matches any run of characters.
 pub fn glob_match(pat: &str, name: &str) -> bool {
     let p = pat.as_bytes();
@@ -381,12 +390,9 @@ impl<'a> Ctx<'a> {
         if self.env.excluded.is_empty() {
             return false;
         }
-        let p = lower(&self.t.path(id));
-        // the folder itself or anything inside it ("…\\web" does not exclude "…\\webapp")
-        self.env.excluded.iter().any(|e| {
-            let e = e.trim_end_matches(['\\', '/']);
-            p.starts_with(e) && p[e.len()..].chars().next().is_none_or(|c| c == '\\' || c == '/')
-        })
+        // a virtual row (a WSL disk's unused space) goes with the node it belongs to
+        let id = if self.t.node(id).flags & flags::VIRTUAL != 0 { self.t.parent(id).unwrap_or(id) } else { id };
+        is_excluded(&lower(&self.t.path(id)), &self.env.excluded)
     }
 
     /// Finds Windows profiles and Linux homes.
@@ -1207,9 +1213,17 @@ impl<'a> Ctx<'a> {
 
     /// Adds a special analyzer's card, cut per side as `split` does; `fill`
     /// recomputes what depends on the items (bytes, summary) for each card.
-    fn push_split(&mut self, ins: Insight, fill: impl Fn(&Self, &mut Insight)) {
+    fn push_split(&mut self, mut ins: Insight, fill: impl Fn(&Self, &mut Insight)) {
         if ins.bytes == 0 && ins.safety != Safety::Info && ins.items.is_empty() {
             return;
+        }
+        // excluded items never show (the analyzers leave most out before counting);
+        // a card about nothing but excluded items goes with them
+        if !self.env.excluded.is_empty() && !ins.items.is_empty() {
+            ins.items.retain(|it| !self.excluded(it.node));
+            if ins.items.is_empty() {
+                return;
+            }
         }
         for mut p in self.split(ins) {
             fill(self, &mut p);
@@ -1477,6 +1491,9 @@ impl<'a> Ctx<'a> {
                 }
                 v.sort_by_key(|&c| std::cmp::Reverse(t.node(c).mtime));
                 for &old in &v[1..] {
+                    if self.excluded(old) {
+                        continue;
+                    }
                     let mut it = self.item(old, Clean::Command, fam.clone(), format!("older package, {}", fmt::age(t.node(old).mtime, self.env.now)), false);
                     it.bytes = t.node(old).alloc;
                     ins.items.push(it);
@@ -1502,7 +1519,7 @@ impl<'a> Ctx<'a> {
                     "Emptying is permanent. Strata empties it through the shell, the same as Explorer.",
                 );
                 for &u in t.children(rb) {
-                    if t.node(u).alloc > 0 {
+                    if t.node(u).alloc > 0 && !self.excluded(u) {
                         let sid = t.name(u);
                         let mine = self.env.user_sid.as_deref().is_some_and(|s| s.eq_ignore_ascii_case(sid));
                         let label = if mine { "Your Recycle Bin".to_string() } else { format!("Recycle Bin of another account ({})", sid.rsplit('-').next().unwrap_or(sid)) };
@@ -1604,6 +1621,9 @@ impl<'a> Ctx<'a> {
                     } else {
                         continue;
                     };
+                    if self.excluded(m) {
+                        continue;
+                    }
                     let repo = rest.replacen("--", "/", 1);
                     let id = format!("{kind}/{repo}");
                     let nd = t.node(m);
@@ -1621,7 +1641,7 @@ impl<'a> Ctx<'a> {
                         if kids.len() >= 2 {
                             let newest = kids.iter().copied().max_by_key(|&k| t.node(k).mtime).unwrap_or(kids[0]);
                             for &k in &kids {
-                                if k == newest || t.node(k).alloc < (64 << 20) {
+                                if k == newest || t.node(k).alloc < (64 << 20) || self.excluded(k) {
                                     continue;
                                 }
                                 let short: String = t.name(k).chars().take(7).collect();
@@ -1682,7 +1702,7 @@ impl<'a> Ctx<'a> {
         let mut names_of: FxHashMap<u32, Vec<String>> = FxHashMap::default();
         for om in ollama {
             let blobs = t.find_child_ci(om, "blobs").map(|b| t.node(b).alloc).unwrap_or(0);
-            if blobs < (512 << 20) {
+            if blobs < (512 << 20) || self.excluded(om) {
                 continue;
             }
             let mut names: Vec<String> = Vec::new();
@@ -1738,7 +1758,7 @@ impl<'a> Ctx<'a> {
             for root in lm {
                 for &publisher in t.children(root) {
                     for &repo in t.children(publisher) {
-                        if !t.is_dir(repo) {
+                        if !t.is_dir(repo) || self.excluded(repo) {
                             continue;
                         }
                         let nd = t.node(repo);
@@ -1775,7 +1795,7 @@ impl<'a> Ctx<'a> {
             for &k in &kids {
                 let nm = t.name(k);
                 let stable = nm.starts_with("stable-");
-                if stable && lone_stable {
+                if (stable && lone_stable) || self.excluded(k) {
                     continue;
                 }
                 let note = if stable { "stable channel".into() } else { format!("installed {}", fmt::age(t.node(k).mtime, self.env.now)) };
@@ -1823,6 +1843,9 @@ impl<'a> Ctx<'a> {
                     }
                     kids.sort_by_key(|&c| std::cmp::Reverse(t.node(c).mtime));
                     for &k in &kids[1..] {
+                        if self.excluded(k) {
+                            continue;
+                        }
                         let commit: String = t.name(k).chars().take(7).collect();
                         ins.items.push(self.item(
                             k,
@@ -1867,6 +1890,9 @@ impl<'a> Ctx<'a> {
                 }
                 v.sort_by(|&a, &b| t.name(b).cmp(t.name(a)));
                 for &old in &v[1..] {
+                    if self.excluded(old) {
+                        continue;
+                    }
                     let used = format!("last used {}", fmt::age(t.node(old).mtime, self.env.now));
                     let note = match who.as_deref().filter(|_| many) {
                         Some(w) => format!("{w} · {used}"),
@@ -1901,7 +1927,7 @@ impl<'a> Ctx<'a> {
                 vers.sort();
                 let app_name = t.name(app).to_string();
                 for (_, k) in &vers[..vers.len() - 1] {
-                    if self.claimed.contains(k) {
+                    if self.claimed.contains(k) || self.excluded(*k) {
                         continue;
                     }
                     let it = self.item(*k, Clean::Delete, format!("{app_name} {}", &t.name(*k)[4..]), "older version; the newest is kept".into(), true);
@@ -1921,6 +1947,9 @@ impl<'a> Ctx<'a> {
                 v.sort();
                 if v.len() >= 2 {
                     for (_, k) in &v[..v.len() - 1] {
+                        if self.excluded(*k) {
+                            continue;
+                        }
                         let installed = format!("installed {}", fmt::age(t.node(*k).mtime, self.env.now));
                         let note = if many { format!("{who} · {installed}") } else { installed };
                         ndks.items.push(self.item(*k, Clean::Delete, format!("NDK {}", t.name(*k)), note, false));
@@ -1935,7 +1964,7 @@ impl<'a> Ctx<'a> {
                 v.sort();
                 if v.len() >= 2 {
                     for (_, k) in &v[..v.len() - 1] {
-                        if self.claimed.contains(k) || self.is_claimed_or_inside(*k) {
+                        if self.claimed.contains(k) || self.is_claimed_or_inside(*k) || self.excluded(*k) {
                             continue;
                         }
                         let it = self.item(*k, Clean::Delete, t.name(*k).to_string(), "settings and caches of an older Android Studio".into(), true);
@@ -1987,7 +2016,7 @@ impl<'a> Ctx<'a> {
                     let ln = lower(nm);
                     let installer = matches!(k, Kind::Installer | Kind::DiskImage) || ln.ends_with(".exe") || ln.ends_with(".msi");
                     let archive = k == Kind::Archive;
-                    if !(installer || archive) || nd.alloc < (8 << 20) {
+                    if !(installer || archive) || nd.alloc < (8 << 20) || self.excluded(c) {
                         continue;
                     }
                     let stem = ln.rsplit_once('.').map(|x| x.0).unwrap_or(&ln).trim_end_matches(".tar").to_string();
@@ -2019,11 +2048,12 @@ impl<'a> Ctx<'a> {
                 v.push(id);
             }
         });
+        v.sort_by_key(|&id| std::cmp::Reverse(t.node(id).alloc));
+        // excluded files make room for the next ones
+        let v: Vec<u32> = v.into_iter().filter(|&id| !self.excluded(id)).take(40).collect();
         if v.is_empty() {
             return;
         }
-        v.sort_by_key(|&id| std::cmp::Reverse(t.node(id).alloc));
-        v.truncate(40);
         let mut ins = self.mk(
             "large-files",
             "Largest files".into(),
@@ -2090,7 +2120,8 @@ impl<'a> Ctx<'a> {
             while let Some((d, depth)) = stack.pop() {
                 for &c in t.children(d) {
                     let nd = t.node(c);
-                    if !nd.is_dir() || nd.alloc < (1 << 30) || self.is_claimed_or_inside(c) {
+                    // an excluded folder is left out with everything in it
+                    if !nd.is_dir() || nd.alloc < (1 << 30) || self.is_claimed_or_inside(c) || self.excluded(c) {
                         continue;
                     }
                     if nd.mtime > 0 && nd.mtime < year_ago && !t.name(c).starts_with('.') {
@@ -2261,7 +2292,7 @@ impl<'a> Ctx<'a> {
                         continue;
                     }
                     v.sort_by_key(|&c| std::cmp::Reverse(t.name(c).trim_end_matches(".snap").rsplit('_').next().and_then(|r| r.parse::<u64>().ok()).unwrap_or(0)));
-                    for &old in &v[1..] {
+                    for &old in v[1..].iter().filter(|&&x| !self.excluded(x)) {
                         ins.items.push(self.item(old, Clean::Command, t.name(old).to_string(), String::new(), true));
                     }
                 }
@@ -3296,6 +3327,73 @@ mod tests {
             assert!(a.insights.iter().any(|i| i.id == "linux-system@wsl:Debian"));
         }
         assert_eq!(total(&sep), total(&merged));
+    }
+
+    #[test]
+    fn exclusions_cover_a_folder_and_what_is_inside() {
+        let ex = |v: &[&str]| v.iter().map(|s| s.to_string()).collect::<Vec<_>>();
+        let web = ex(&["c:\\code\\web"]);
+        assert!(is_excluded("c:\\code\\web", &web));
+        assert!(is_excluded("c:\\code\\web\\node_modules", &web));
+        assert!(!is_excluded("c:\\code\\webapp", &web));
+        assert!(!is_excluded("c:\\code", &web));
+        // a trailing separator, either kind, changes nothing
+        for e in ["c:\\code\\web\\", "c:\\code\\web/"] {
+            assert!(is_excluded("c:\\code\\web\\x", &ex(&[e])));
+            assert!(!is_excluded("c:\\code\\webapp", &ex(&[e])));
+        }
+        // a drive root covers the drive
+        assert!(is_excluded("c:\\users\\sam", &ex(&["c:\\"])));
+        assert!(!is_excluded("d:\\users", &ex(&["c:\\"])));
+        // WSL paths as the tree names them
+        let uv = ex(&["\\\\wsl.localhost\\ubuntu-24.04\\home\\sam\\.cache\\uv"]);
+        assert!(is_excluded("\\\\wsl.localhost\\ubuntu-24.04\\home\\sam\\.cache\\uv\\archive-v0", &uv));
+        assert!(!is_excluded("\\\\wsl.localhost\\ubuntu-24.04\\home\\sam\\.cache\\uv2", &uv));
+        assert!(!is_excluded("c:\\x", &[]));
+    }
+
+    #[test]
+    fn excluded_items_leave_every_card() {
+        let (t, mut e) = crate::demo::build(42);
+        let a = analyze(&t, &e);
+        let card = |a: &Analysis, id: &str| a.insights.iter().find(|i| i.id == id).cloned();
+        // cards the special analyzers build, a location rule's card and one inside WSL
+        let large = card(&a, "large-files").expect("large files");
+        let cold = card(&a, "cold").or_else(|| card(&a, "downloads-old")).expect("cold data or downloads");
+        let loc = a.insights.iter().find(|i| kb::GROUPS.iter().any(|g| g.id == i.id) && i.items.len() >= 3).expect("location card").clone();
+        let wsl = a.insights.iter().find(|i| i.distro.is_some() && i.category != Category::Wsl && i.items.len() >= 3).expect("WSL card").clone();
+        assert!(large.items.len() >= 3);
+        let gone: Vec<u32> = vec![large.items[0].node, large.items[1].node, cold.items[0].node, loc.items[0].node, wsl.items[0].node];
+        assert!(t.graft_of(wsl.items[0].node).is_some());
+        e.excluded = gone.iter().map(|&n| lower(&t.path(n))).collect();
+        assert!(e.excluded.iter().any(|p| p.starts_with("\\\\wsl.localhost\\")));
+        let b = analyze(&t, &e);
+        // by path: a distro's files are not inside the folder (or .vhdx) holding its disk
+        let inside = |n: u32| gone.iter().any(|&g| t.is_ancestor(g, n) && t.graft_of(n).is_none_or(|x| !t.is_ancestor(g, x.container)));
+        for ins in &b.insights {
+            for it in &ins.items {
+                assert!(!inside(it.node), "{} still lists {}", ins.id, it.label);
+            }
+        }
+        // the cards keep their other items
+        for c in [&large, &cold, &loc, &wsl] {
+            let after = card(&b, &c.id).unwrap_or_else(|| panic!("{} gone", c.id));
+            for it in c.items.iter().filter(|it| !inside(it.node)) {
+                assert!(after.items.iter().any(|x| x.node == it.node), "{} lost {}", c.id, it.label);
+            }
+        }
+        // the largest files refill, and the summary counts what is listed
+        let after = card(&b, "large-files").unwrap();
+        assert!(after.items.len() >= large.items.len().min(40) - 2);
+        assert!(after.summary.starts_with(&fmt::count_of(after.items.len() as u64, "file", "files")), "{}", after.summary);
+        // a card about one excluded thing goes with it
+        let single = a
+            .insights
+            .iter()
+            .find(|i| i.items.len() == 1 && kb::GROUPS.iter().all(|g| g.id != i.id) && t.node(i.items[0].node).flags & flags::VIRTUAL == 0)
+            .expect("a one-item special card");
+        e.excluded = vec![lower(&t.path(single.items[0].node))];
+        assert!(card(&analyze(&t, &e), &single.id).is_none(), "{}", single.id);
     }
 
     #[test]
