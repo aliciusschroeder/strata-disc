@@ -1,6 +1,6 @@
 # Changelog
 
-## Unreleased
+## [1.2.0] - 2026-10-21
 
 ### Added
 
@@ -36,6 +36,7 @@
 - The duplicate hash cache is written only when it changed; when full it keeps the hashes in use instead of starting over.
 
 ### Fixed
+
 - Excluding an item from insights hides it in every card: Largest files, cold data, Downloads, model caches, toolchains, system and WSL cards refill or drop it. A duplicate leaves when one of its copies is excluded; a copy inside an excluded folder is kept and the other copies are still offered.
 - Duplicate folders as big as the folder around them (an archive extracted twice with one folder inside, plus a third copy of that folder) are counted once, and cleaning no longer empties the copy it keeps.
 - A model repo that one hub holds only part of is one duplicate item, not two with the same name; a copy two sets share no longer blocks a cleanup.
@@ -111,5 +112,6 @@ Initial release.
 - Command line: scan given folders, `--demo`, `--no-scan`, `--no-elevate`, `--bench`, `--bench-demo`.
 - CI, build and release workflows.
 
+[1.2.0]: https://github.com/aliciusschroeder/strata-disc/compare/v1.1.0...v1.2.0
 [1.1.0]: https://github.com/aliciusschroeder/strata-disc/compare/v1.0.0...v1.1.0
 [1.0.0]: https://github.com/aliciusschroeder/strata-disc/releases/tag/v1.0.0
