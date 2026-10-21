@@ -5,6 +5,7 @@ pub mod fmt;
 pub mod hash;
 pub mod history;
 pub mod insights;
+pub mod inventory;
 pub mod kind;
 pub mod ntfs;
 pub mod paged;
