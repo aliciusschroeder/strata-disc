@@ -62,6 +62,7 @@ Space-separated terms; all must match.
 
 ```
 strata [PATH...] [--demo] [--no-scan] [--no-elevate] [--bench [DRIVE]] [--bench-demo]
+       [--bench-delete DIR [FILES] [--threads N] [--like SRC]]
 ```
 
 | Argument | Effect |
@@ -72,6 +73,7 @@ strata [PATH...] [--demo] [--no-scan] [--no-elevate] [--bench [DRIVE]] [--bench-
 | `--no-elevate` | skip the administrator prompt |
 | `--bench [DRIVE]` | scan fixed drives (or `DRIVE`, e.g. `C:`) and print timings to the console |
 | `--bench-demo` | build the demo tree and time the insights analysis |
+| `--bench-delete DIR [FILES] [--threads N] [--like SRC]` | build a node_modules-like folder of FILES files (100,000) in DIR three times and time deleting it with std, the 1.1 way and the current way; deletes only what it built. `--threads` sets the delete threads (two per core, at most 32); `--like SRC` copies the shape of a real folder (names and nesting, sizes capped at 64 KB) instead |
 
 On start, Strata asks to relaunch as administrator for the MFT scan. Declining is remembered; the status bar offers elevation again. Settings live in `%LOCALAPPDATA%\Strata\settings.json`.
 

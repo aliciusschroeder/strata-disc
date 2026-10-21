@@ -4,6 +4,7 @@
 
 ### Added
 
+- `--bench-delete DIR [FILES]` (with `--threads N` and `--like SRC`) times deleting a node_modules-like folder with std, the 1.1 way and the current way.
 - Cleanup progress names how many more items are being deleted along with the one shown.
 
 ### Fixed
