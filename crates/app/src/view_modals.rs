@@ -1041,8 +1041,9 @@ fn progress_view(ui: &mut egui::Ui, pal: &crate::theme::Pal, p: &crate::cleanup:
             ui.label(egui::RichText::new("Stopping…").font(font(13.0)).color(pal.text2));
         } else if widgets::button(ui, pal, None, "Cancel", 0, true)
             .on_hover_text(
-                "Starts nothing new: no more deletions, commands or compaction. What is being deleted right now still finishes: one subfolder of each folder \
-             being emptied, the batch moving to the Recycle Bin (a big folder goes alone), and inside WSL the current item and at most one more.",
+                "Starts nothing new: no more deletions, commands or compaction. Items not begun stay whole; those being deleted (one big item, or \
+             several small ones) stop part-way and keep the rest. Still finishing: the files on their way out, the batch moving to the Recycle Bin \
+             (a big folder goes alone), and inside WSL the current item and at most one more.",
             )
             .clicked()
         {

@@ -1,5 +1,16 @@
 # Changelog
 
+## Unreleased
+
+### Fixed
+
+- An error inside a deleted folder names the file or folder that stayed, and how many more did.
+- A permanently deleted item that is still there afterwards, although the file system accepted the delete (seen under Wine), is reported as not removed instead of cleaned. A new folder or file an app makes at the same path right away does not count.
+
+### Performance
+
+- Permanent deletes empty every folder of an item in parallel, and the next item begins as the one before nears its end instead of after it; small items go together. Each file is opened once, by name inside its open folder. A stop takes effect within moments and leaves only the items under way part-deleted.
+
 ## [1.1.0] - 2026-10-21
 
 ### Added
