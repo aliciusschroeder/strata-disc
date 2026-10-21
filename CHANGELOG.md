@@ -4,6 +4,15 @@
 
 ### Added
 
+- Settings › Diagnostics: export the diagnostics file, open the cleanup history or the data folder, and see the last cleanup, also before anything was cleaned.
+- The diagnostics file tells Windows 11 from Windows 10 and lists each volume's scan time, files and nodes.
+- Rescan just the selected items (Shift+F5, right-click › Rescan). A folder, a file, a WSL disk file or a place inside WSL is scanned again and spliced into the tree. A toast shows the change, e.g. "docker_data.vhdx: 64.3 GB → 29.7 GB (−34.6 GB)". The growth card follows; no history snapshot is written.
+- Folders a rescan cannot read keep their sizes from the last scan, and no rescan runs alongside a cleanup on the same drive.
+- Insight cards have a "Rescan these N locations" link. When WSL items have cards of their own, it also takes the same card's places on the other side.
+- After cleaning commands or a WSL disk compaction, the cleanup dialog offers to rescan the places they work on. Closed without it, the offer stays in the status bar.
+- Rescanning Docker's data disk reads Docker's figures again; the toast tells what a prune freed inside the disk.
+- Demo mode: a rescan shows what disk compaction, DISM's component cleanup, `uv cache prune` and `conda clean` would have freed, and the cleanup dialog offers it after those commands only.
+- Folder, drive and system reports (right-click menu, drive tab menu, Settings › Diagnostics), saved to `%LOCALAPPDATA%\Strata`. Each is a JSON inventory of file types per extension, the rules that matched, and the large folders and frequent folder names Strata cannot identify yet, to help it recognize more. User names and account SIDs in paths are replaced unless turned off.
 - Insight cards: Ctrl+click and Shift+click select several items, and the right-click menu excludes all selected ones from insights at once (also for a multi-selection in the tree), or all the rows you ticked (not the analysis' default ticks); Esc clears the selection. The exclusion list in Settings scrolls and keeps Remove in reach for long paths.
 - Duplicate folders card: folders whose whole contents are identical, confirmed by the hashes of every file, with model repos stored on both Windows and WSL. Their files are not listed again under Duplicate files.
 - Duplicates show every copy: in the row hover, in the treemap hover (also for a file inside a duplicate folder), in the Details tab and in the clean dialog with its path (whole in the hover), size, date and drive or distro. The clean dialog ticks copies one by one, so 1 or 2 of 3 can go; the copy kept by default is marked, copies inside a duplicate folder or not deletable from there are listed without a tick, and a plan that would leave no copy of a set (every copy ticked or inside a ticked folder) does not run.
@@ -21,7 +30,6 @@
 - The duplicate hash cache is written only when it changed; when full it keeps the hashes in use instead of starting over.
 
 ### Fixed
-
 - Excluding an item from insights hides it in every card: Largest files, cold data, Downloads, model caches, toolchains, system and WSL cards refill or drop it. A duplicate leaves when one of its copies is excluded; a copy inside an excluded folder is kept and the other copies are still offered.
 - Duplicate folders as big as the folder around them (an archive extracted twice with one folder inside, plus a third copy of that folder) are counted once, and cleaning no longer empties the copy it keeps.
 - A model repo that one hub holds only part of is one duplicate item, not two with the same name; a copy two sets share no longer blocks a cleanup.
@@ -36,6 +44,8 @@
 - Growth card: what one of the two scans could not read is no longer shown as growth or a saving. The headline is the drive's used space as Windows reports it, folders only one scan could open are left out with a note, and the files directly in the drive root (hiberfil.sys, pagefile.sys) have one row instead of a "C:\" row offsetting a folder.
 - Growth card: no change is listed twice (a download inside WSL is one row, not one for its folder and one for the disk file), rows inside WSL name their distro, and without a net change worth naming the headline reads "Largest changes in the last …" instead of "+0 B".
 - Demo machine: a file hard-linked into several places (the uv cache's libraries in each Python environment) is one file with all its links, so a cleanup that keeps one of them no longer counts it toward the free space and the growth card.
+- Insight items that share a place, such as Docker's prune and compact steps, can be ticked one by one.
+- Settings scroll when the window is short; the keyboard list and the cleanup history use the window's height instead of a fixed one.
 
 ### Performance
 

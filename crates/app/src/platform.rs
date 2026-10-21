@@ -452,12 +452,7 @@ pub fn scan_folder(path: &str, prog: &Progress) -> Result<Tree, String> {
     // file ids on network and WSL shares (\\server\…, \\wsl.localhost\…) are not
     // unique across the mounts below them, so files there are never merged as hard links
     #[cfg(windows)]
-    let b = {
-        // the drive letter of a mapped network share counts as a share too
-        let remote =
-            path.starts_with("\\\\") || strata_core::win::volume_info(&path.chars().take(3).collect::<String>()).is_some_and(|v| v.drive_type == strata_core::win::DRIVE_REMOTE);
-        walk::walk(&walk::windows::WinFs::new(!remote), walk::windows::wide_path(path), &label, true, prog, threads)
-    };
+    let b = walk::walk(&walk::windows::WinFs::new(!is_remote(path)), walk::windows::wide_path(path), &label, true, prog, threads);
     #[cfg(not(windows))]
     let b = {
         let be = walk::linux::LinuxFs::for_path(path).map_err(|e| e.to_string())?;
@@ -470,6 +465,58 @@ pub fn scan_folder(path: &str, prog: &Progress) -> Result<Tree, String> {
     t.info.scan_ms = t0.elapsed().as_millis() as u64;
     t.info.records = t.nodes.len() as u64;
     Ok(t)
+}
+
+/// A network share, or the drive letter of a mapped one.
+#[cfg(windows)]
+fn is_remote(path: &str) -> bool {
+    path.starts_with("\\\\") || strata_core::win::volume_info(&path.chars().take(3).collect::<String>()).is_some_and(|v| v.drive_type == strata_core::win::DRIVE_REMOTE)
+}
+
+/// Scans `paths` (all on one volume) again, in the shape `Tree::splice`
+/// takes: a root named "" with one child per path, named by it (a folder
+/// walked, anything else read from the file itself). A path that cannot be
+/// read is a child with ERROR, one that is gone is left out. The virtual
+/// disks among `disks` inside a folder walked are read from the file too: a
+/// running VM's disk is listed with the figures it had when it was opened
+/// (see `walk::restat_inside`).
+pub fn rescan_paths(paths: &[String], disks: &[String], prog: &Progress) -> Tree {
+    let threads = walk::default_threads();
+    #[cfg(windows)]
+    let b = {
+        use strata_core::tree::NONE;
+        let dedupe = !paths.first().is_some_and(|p| is_remote(p));
+        let be = walk::windows::WinFs::new(dedupe);
+        let mut b = TreeBuilder::new(true);
+        let root = b.push(NONE, "", flags::DIR, 0, 0, 0);
+        b.root = root;
+        for p in paths {
+            if prog.cancelled() {
+                break;
+            }
+            let wide = walk::windows::wide_path(p);
+            match walk::windows::stat_entry(&wide, dedupe) {
+                // a junction or other link is read as itself, never followed
+                Some(e) if e.descend => {
+                    let mut sub = walk::walk(&be, wide, p, true, prog, threads);
+                    walk::restat_inside(&mut sub, p, disks, |d| walk::windows::stat_entry(&walk::windows::wide_path(d), dedupe));
+                    b.adopt(root, sub, p);
+                }
+                Some(e) => {
+                    prog.files.fetch_add(1, Ordering::Relaxed);
+                    b.adopt(root, walk::single(e, p, true), p);
+                }
+                None if std::fs::symlink_metadata(exact_path(p)).is_err_and(|e| e.kind() == std::io::ErrorKind::NotFound) => {}
+                None => {
+                    b.push(root, p, flags::ERROR, 0, 0, 0);
+                }
+            }
+        }
+        b
+    };
+    #[cfg(not(windows))]
+    let b = walk::linux::rescan(paths, disks, prog, threads);
+    b.finalize(TreeInfo { label: "rescan".into(), linux: !cfg!(windows), ..Default::default() })
 }
 
 // ---------------------------------------------------------------------------
@@ -536,15 +583,36 @@ fn wsl_running() -> Vec<String> {
 
 /// Runs the embedded helper inside a distro and returns its decoded scan.
 pub fn wsl_scan(distro: &str, prog: &Progress) -> Result<(TreeBuilder, HelperInfo), String> {
+    wsl_tree(distro, "scan /", &[], prog)
+}
+
+/// Scans `paths` (Linux paths) inside a distro again through the helper: a
+/// tree whose root holds one child per path, named by it, none for a path
+/// that is gone (see `Tree::splice`), and the distro's filesystem figures.
+pub fn wsl_rescan(distro: &str, paths: &[String], prog: &Progress) -> Result<(Tree, HelperInfo), String> {
+    let mut input = Vec::new();
+    for p in paths {
+        input.extend_from_slice(p.as_bytes());
+        input.push(0);
+    }
+    let (b, info) = wsl_tree(distro, &format!("rescan {}", paths.len()), &input, prog)?;
+    Ok((b.finalize(TreeInfo { label: distro.to_string(), root_path: "/".into(), linux: true, ..Default::default() }), info))
+}
+
+/// Runs helper command `cmd` inside a distro with `input` on its stdin (after
+/// the helper itself, once it has said hello: a busybox `head -c` reads past
+/// what it copies) and decodes the tree it writes.
+fn wsl_tree(distro: &str, cmd: &str, input: &[u8], prog: &Progress) -> Result<(TreeBuilder, HelperInfo), String> {
     #[cfg(windows)]
     {
         use std::io::{BufRead, Read, Write};
         if HELPER.len() < 1024 {
             return Err("this build has no embedded WSL helper".into());
         }
-        let script = "f=$(mktemp /tmp/.strata.XXXXXX) || exit 1; cat > \"$f\" && chmod 700 \"$f\" && exec \"$f\" scan / --self-delete";
+        // with input after it, the helper's own bytes are counted off; a plain scan reads to the end as always
+        let script = strata_core::wsl::helper_script(cmd, (!input.is_empty()).then_some(HELPER.len()));
         let mut child = win::command("wsl.exe")
-            .args(["-d", distro, "-u", "root", "--exec", "/bin/sh", "-c", script])
+            .args(["-d", distro, "-u", "root", "--exec", "/bin/sh", "-c", &script])
             .env("WSL_UTF8", "1")
             .stdin(std::process::Stdio::piped())
             .stdout(std::process::Stdio::piped())
@@ -552,8 +620,14 @@ pub fn wsl_scan(distro: &str, prog: &Progress) -> Result<(TreeBuilder, HelperInf
             .spawn()
             .map_err(|e| format!("cannot start wsl.exe: {e}"))?;
         let mut stdin = child.stdin.take().unwrap();
+        let input = input.to_vec();
+        // the hello's signal; the helper's end (its stderr closed) drops it, and the input with it
+        let (hello_tx, hello_rx) = std::sync::mpsc::channel::<()>();
         let writer = std::thread::spawn(move || {
             let _ = stdin.write_all(HELPER);
+            if !input.is_empty() && hello_rx.recv().is_ok() {
+                let _ = stdin.write_all(&input);
+            }
         });
         let stderr = child.stderr.take().unwrap();
         let mut stdout = child.stdout.take().unwrap();
@@ -574,6 +648,8 @@ pub fn wsl_scan(distro: &str, prog: &Progress) -> Result<(TreeBuilder, HelperInf
                         dirs.store(v[1], Ordering::Relaxed);
                         bytes.store(v[2], Ordering::Relaxed);
                     }
+                } else if line.trim_end() == "H rescan" {
+                    let _ = hello_tx.send(());
                 } else if !line.starts_with('D') {
                     *le.lock() = line;
                 }
@@ -617,13 +693,13 @@ pub fn wsl_scan(distro: &str, prog: &Progress) -> Result<(TreeBuilder, HelperInf
         let status = status?;
         if !status.success() || out.len() < 12 {
             let e = last_err.lock().clone();
-            return Err(if e.is_empty() { format!("helper exited with {status}") } else { e });
+            return Err(if e.is_empty() { format!("helper exited with {status}") } else { e.strip_prefix("E ").unwrap_or(&e).to_string() });
         }
         strata_core::codec::decode(&out).map_err(|e| e.to_string())
     }
     #[cfg(not(windows))]
     {
-        let _ = (distro, prog);
+        let _ = (distro, cmd, input, prog);
         Err("WSL is only available on Windows".into())
     }
 }

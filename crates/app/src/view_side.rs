@@ -834,7 +834,8 @@ impl StrataApp {
                 let mut x = r.min.x + 4.0;
                 if selectable && it.clean != Clean::None {
                     let cb = Rect::from_min_size(pos2(x, r.center().y - 9.0), vec2(18.0, 18.0));
-                    let cresp = ui.interact(cb, ui.scope_id().with(("cb", &ins.id, it.node)), Sense::click()).on_hover_cursor(egui::CursorIcon::PointingHand);
+                    // by index: items can share a node (Docker's are all its disk)
+                    let cresp = ui.interact(cb, ui.scope_id().with(("cb", &ins.id, i)), Sense::click()).on_hover_cursor(egui::CursorIcon::PointingHand);
                     widgets::check(ui, &pal, sel, cb, cresp.hovered());
                     if cresp.clicked() {
                         self.item_sel.insert(sel_key(vi, ins, i), !sel);
@@ -951,6 +952,17 @@ impl StrataApp {
                 self.search.active = true;
                 self.request_search();
             }
+            // the card's places scanned again, after a command or a cleanup elsewhere, with those of
+            // its cards for the other sides (what a rescan really takes, the outermost places, is
+            // sorted out on the click)
+            let (mut places, more, side) = crate::rescan::card_places(t, a, ii, &sc.items);
+            if !places.is_empty() {
+                let (label, tip) = crate::rescan::card_link(places.len(), more.len(), side);
+                if widgets::link(ui, &pal, Some(Icon::Refresh), &label, 12.0).on_hover_text(tip).clicked() {
+                    places.extend(more);
+                    self.acts.push(Act::RescanItems(vi, crate::rescan::paths_of(t, &places)));
+                }
+            }
             ui.add_space(8.0);
             // actions
             ui.horizontal_wrapped(|ui| {
@@ -987,7 +999,8 @@ impl StrataApp {
                         ui.end_row();
                     }
                     if widgets::button(ui, &pal, Some(Icon::Terminal), &label, 0, true).on_hover_text(&c.text).clicked() {
-                        self.acts.push(Act::RunCmd(ins.title.clone(), c.clone()));
+                        let places = crate::rescan::cmd_places(t, idx.iter().map(|&i| ins.items[i as usize].node), &c.shell);
+                        self.acts.push(Act::RunCmd(ins.title.clone(), c.clone(), places));
                     }
                     if widgets::icon_button(ui, &pal, Icon::Copy, "Copy command", 30.0).clicked() {
                         self.acts.push(Act::Copy(c.text.clone()));

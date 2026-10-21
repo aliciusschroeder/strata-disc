@@ -649,6 +649,7 @@ impl StrataApp {
                     ui.close();
                 }
             }
+            self.rescan_entry(ui, vi, t, n);
             if ui.button("Show in Explorer").clicked() {
                 self.acts.push(Act::Explorer(path.clone()));
                 ui.close();
@@ -713,6 +714,18 @@ impl StrataApp {
                 self.vols[vi].view.multi.clear();
                 ui.close();
             }
+            if nd.is_dir() || nd.flags & flags::CONTAINER != 0 {
+                use crate::report::{self, ReportScope};
+                // the root stands for the whole tab: a drive, or the folder it scanned
+                let root = n == t.root;
+                let drive = root && self.vols[vi].kind != VolKind::Folder;
+                let scope = if root { ReportScope::Drive(vi) } else { ReportScope::Folder(vi, n) };
+                let label = if drive { "Export drive report" } else { "Export folder report" };
+                if ui.add_enabled(!self.report_busy, egui::Button::new(label)).on_hover_text(report::tip(drive)).on_disabled_hover_text("A report is being written").clicked() {
+                    self.acts.push(Act::Report(scope));
+                    ui.close();
+                }
+            }
             if n != t.root && nd.flags & (flags::FS_ROOT | flags::CONTAINER) == 0 {
                 ui.separator();
                 let linux = t.graft_of(n).is_some();
@@ -730,8 +743,39 @@ impl StrataApp {
             }
         } else if nd.flags & flags::SLACK != 0 {
             ui.label("Trapped free space of the virtual disk");
+            // compacting the disk is what frees it
+            if let Some(disk) = t.parent(n).filter(|&p| t.node(p).flags & flags::CONTAINER != 0) {
+                self.rescan_entry(ui, vi, t, disk);
+            }
         }
         exclude_ticked
+    }
+
+    /// "Rescan" in the right-click menu of node `n` (and the items picked with it).
+    fn rescan_entry(&mut self, ui: &mut Ui, vi: usize, t: &Arc<Tree>, n: u32) {
+        let graft = t.grafts.iter().find(|g| g.fs_root == n);
+        if n != t.root && graft.is_none() && !t.rescannable(n) {
+            return;
+        }
+        let multi = &self.vols[vi].view.multi;
+        let nodes: Vec<u32> = if multi.len() > 1 && multi.contains(&n) { multi.iter().copied().collect() } else { vec![n] };
+        let (label, tip) = if nodes.len() > 1 {
+            (format!("Rescan {} items", nodes.len()), "Scan only these again and show what changed".to_string())
+        } else if n == t.root {
+            let what = if self.vols[vi].kind == VolKind::Folder { "folder" } else { "drive" };
+            (format!("Rescan the {what}"), format!("Scan the whole {what} again"))
+        } else if let Some(g) = graft {
+            (format!("Look inside {} again", g.distro), format!("Scan everything inside {} again", g.distro))
+        } else if t.node(n).flags & flags::CONTAINER != 0 {
+            ("Rescan the disk file".to_string(), "Read the disk file's size again, e.g. after compacting it; what is inside stays as it was".to_string())
+        } else {
+            ("Rescan".to_string(), "Scan only this again and show what changed".to_string())
+        };
+        let key = if n == t.root && nodes.len() == 1 { "F5" } else { "Shift+F5" };
+        if ui.add(egui::Button::new(label).shortcut_text(key)).on_hover_text(tip).clicked() {
+            self.acts.push(Act::RescanItems(vi, crate::rescan::paths_of(t, &nodes)));
+            ui.close();
+        }
     }
 
     pub(crate) fn tree_keys(&mut self, ctx: &egui::Context) {
