@@ -296,6 +296,9 @@ pub const ATTR_ENCRYPTED: u32 = 0x4000;
 /// caches on programs, WSL $LX* metadata, ...); enumeration reuses the value as RECALL_ON_OPEN.
 /// Never a cloud sign.
 pub const ATTR_EA: u32 = 0x4_0000;
+/// FILE_ATTRIBUTE_RECALL_ON_OPEN, the same bit in directory enumeration only: the item is not
+/// on this disk, and opening it fetches it (a cloud folder whose listing is not here yet).
+pub const ATTR_RECALL_ON_OPEN: u32 = ATTR_EA;
 pub const ATTR_PINNED: u32 = 0x8_0000;
 /// Only kernel-mode callers (sync providers, HSM filters) can set it.
 pub const ATTR_RECALL_ON_DATA_ACCESS: u32 = 0x40_0000;
@@ -310,6 +313,17 @@ pub fn is_cloud_tag(tag: u32) -> bool {
 /// Junctions, symlinks, mount points: stand for another place.
 pub fn is_name_surrogate(tag: u32) -> bool {
     tag & 0x2000_0000 != 0
+}
+
+/// Whether the directory walker lists a folder with these enumeration attributes and reparse
+/// tag (0 = none): plain folders and cloud-synced ones, whose files are on this disk or
+/// placeholders for it, as the MFT reader sees them. Links stand for another place. Other
+/// filters' folders (ProjFS, WCI, DFS, unknown tags) list what their filter projects, which need
+/// not be on this disk at all. A cloud folder whose listing the provider has not fetched yet
+/// (providers that fill folders on demand mark it RECALL_ON_OPEN) holds nothing on this disk,
+/// and opening it would fetch the listing and write placeholders.
+pub fn descends(attr: u32, tag: u32) -> bool {
+    attr & ATTR_REPARSE == 0 || (is_cloud_tag(tag) && attr & ATTR_RECALL_ON_OPEN == 0)
 }
 
 pub fn reparse_flags(tag: u32) -> u32 {
@@ -1076,6 +1090,17 @@ mod tests {
         }
         for t in [0x9000_601A, 0x9000_001A, 0x9000_001C, 0x9000_1018, 0x8000_0017] {
             assert!(!is_name_surrogate(t), "{t:#x}");
+        }
+        // the walker lists plain and cloud folders only
+        assert!(descends(0x10, 0));
+        for t in [0x9000_001A, 0x9000_601A, 0x9000_F01A] {
+            assert!(descends(0x10 | ATTR_REPARSE, t), "{t:#x}");
+            // not one whose listing is still in the cloud
+            assert!(!descends(0x10 | ATTR_REPARSE | ATTR_RECALL_ON_OPEN, t), "{t:#x}");
+        }
+        // links, ProjFS, WCI, DFS, an unknown tag, a tag that could not be read
+        for t in [0xA000_0003, 0xA000_000C, 0xA000_001D, 0xA000_0019, 0x9000_001C, 0x9000_1018, 0x8000_000A, 0x8000_0023, 0] {
+            assert!(!descends(0x10 | ATTR_REPARSE, t), "{t:#x}");
         }
     }
 

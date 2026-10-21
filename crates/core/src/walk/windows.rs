@@ -160,8 +160,8 @@ impl Backend for WinFs {
                         e.flags = attr_flags(info.attr, info.tag);
                         e.mtime = filetime_to_minutes(info.mtime.max(0) as u64);
                         if e.flags & flags::DIR != 0 {
-                            // Never follow junctions / symlinks / mount points.
-                            e.descend = info.attr & ATTR_REPARSE == 0;
+                            // never links; cloud folders hold their own files (see ntfs::descends)
+                            e.descend = crate::ntfs::descends(info.attr, info.tag);
                         } else {
                             e.size = info.size.max(0) as u64;
                             e.alloc = info.alloc.max(0) as u64;

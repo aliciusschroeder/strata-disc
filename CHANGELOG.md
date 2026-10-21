@@ -11,6 +11,7 @@
 - Copy path, Copy Linux path (now also in the Details panel), Copy command and Ctrl+C reach the Windows clipboard; text copied in other programs pastes into the search box.
 - "Hide insights smaller than" applies to every item of every card, special checks and duplicates included: an item below it is hidden unless the small ones on its side of the card (Windows, each WSL distro) add up to it, a card left without items is hidden, and the Insights list says how many items it hid. Good to know cards always show in full.
 - Only online-only files are marked as cloud placeholders. Programs and files written through WSL (both carry extended attributes) are no longer marked and are included in duplicate search; OneDrive files and folders kept on this device show as local, and of duplicate files the synced copy is the one kept. Files a program only marked offline show an "offline attribute" pill instead.
+- Scans without administrator rights look inside OneDrive and other cloud-synced folders instead of showing them empty, except folders whose listing the provider has not fetched yet.
 
 ## [1.1.0] - 2026-10-21
 

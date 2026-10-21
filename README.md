@@ -6,7 +6,7 @@ Ships as one portable `strata.exe` with the WSL helper embedded. No installer.
 
 ## Features
 
-- Scanning: elevated, NTFS volumes are read raw from the MFT with concurrent readers and a parser pool. Unelevated, and on ReFS, exFAT and network shares, a parallel directory walker (`GetFileInformationByHandleEx`) is used.
+- Scanning: elevated, NTFS volumes are read raw from the MFT with concurrent readers and a parser pool. Unelevated, and on ReFS, exFAT and network shares, a parallel directory walker (`GetFileInformationByHandleEx`) is used. It follows no links and lists cloud-synced folders (OneDrive and others), but not one whose listing the provider has not fetched yet, which opening would download.
 - WSL: each WSL 2 distro is scanned from inside by a static Linux helper streamed in through `wsl.exe`. The result is grafted into the Windows tree under the distro's `ext4.vhdx`, together with the virtual disk's trapped free space.
 - Treemap: squarified cushion treemap rendered on worker threads, colored by file type, age or cleanup safety. Grafted WSL file systems are framed and tagged with their distro.
 - Tree table: sortable by size, name, file count and modification time. "Collapse all" keeps the path to the selection open; a folder's context menu expands or collapses everything within it.
