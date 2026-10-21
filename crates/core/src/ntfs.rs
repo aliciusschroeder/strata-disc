@@ -283,47 +283,83 @@ fn attrs(rec: &[u8]) -> AttrIter<'_> {
     AttrIter { rec, off: first, end: used }
 }
 
+// File attribute bits: the same values on disk in $STANDARD_INFORMATION and in directory enumeration.
+pub const ATTR_READONLY: u32 = 0x1;
+pub const ATTR_HIDDEN: u32 = 0x2;
+pub const ATTR_SYSTEM: u32 = 0x4;
+pub const ATTR_SPARSE: u32 = 0x200;
+pub const ATTR_REPARSE: u32 = 0x400;
+pub const ATTR_COMPRESSED: u32 = 0x800;
+pub const ATTR_OFFLINE: u32 = 0x1000;
+pub const ATTR_ENCRYPTED: u32 = 0x4000;
+/// FILE_ATTRIBUTE_EA: on disk NTFS sets it on any file with extended attributes (code-integrity
+/// caches on programs, WSL $LX* metadata, ...); enumeration reuses the value as RECALL_ON_OPEN.
+/// Never a cloud sign.
+pub const ATTR_EA: u32 = 0x4_0000;
+/// FILE_ATTRIBUTE_RECALL_ON_OPEN, the same bit in directory enumeration only: the item is not
+/// on this disk, and opening it fetches it (a cloud folder whose listing is not here yet).
+pub const ATTR_RECALL_ON_OPEN: u32 = ATTR_EA;
+pub const ATTR_PINNED: u32 = 0x8_0000;
+/// Only kernel-mode callers (sync providers, HSM filters) can set it.
+pub const ATTR_RECALL_ON_DATA_ACCESS: u32 = 0x40_0000;
+
+/// IO_REPARSE_TAG_CLOUD (0x9000001A) and CLOUD_1..F, which differ only in IO_REPARSE_TAG_CLOUD_MASK
+/// (0xF000). The tag alone means "synced by a provider", not "online-only": a downloaded or pinned
+/// file keeps it, so it is never CLOUD on its own.
+pub fn is_cloud_tag(tag: u32) -> bool {
+    tag & 0xFFFF_0FFF == 0x9000_001A
+}
+
+/// Junctions, symlinks, mount points: stand for another place.
+pub fn is_name_surrogate(tag: u32) -> bool {
+    tag & 0x2000_0000 != 0
+}
+
+/// Whether the directory walker lists a folder with these enumeration attributes and reparse
+/// tag (0 = none): plain folders and cloud-synced ones, whose files are on this disk or
+/// placeholders for it, as the MFT reader sees them. Links stand for another place. Other
+/// filters' folders (ProjFS, WCI, DFS, unknown tags) list what their filter projects, which need
+/// not be on this disk at all. A cloud folder whose listing the provider has not fetched yet
+/// (providers that fill folders on demand mark it RECALL_ON_OPEN) holds nothing on this disk,
+/// and opening it would fetch the listing and write placeholders.
+pub fn descends(attr: u32, tag: u32) -> bool {
+    attr & ATTR_REPARSE == 0 || (is_cloud_tag(tag) && attr & ATTR_RECALL_ON_OPEN == 0)
+}
+
 pub fn reparse_flags(tag: u32) -> u32 {
     match tag {
         0xA000_000C | 0xA000_0003 | 0xA000_001D => flags::SYMLINK,
         0x8000_0017 => flags::WOF | flags::COMPRESSED,
-        t if t & 0xFFFF_0FFF == 0x9000_001A => flags::CLOUD,
-        0x9000_001A..=0x9000_F01A => flags::CLOUD,
+        t if is_cloud_tag(t) => flags::SYNCED,
         _ => 0,
     }
 }
 
-fn attr_flags(fattr: u32) -> u32 {
+/// Node flags for a file's attribute bits and reparse tag (0 = none), shared by the MFT reader and
+/// the directory walker. CLOUD means the data is not (all) on this disk: providers mark such files
+/// RECALL_ON_DATA_ACCESS (kernel-only). OFFLINE alone is any app's say-so and counts only on a cloud
+/// placeholder; a downloaded placeholder keeps its cloud tag but is a local file.
+pub fn attr_flags(attr: u32, tag: u32) -> u32 {
     let mut f = 0;
-    if fattr & 0x2 != 0 {
-        f |= flags::HIDDEN;
+    for (a, fl) in [
+        (ATTR_HIDDEN, flags::HIDDEN),
+        (ATTR_SYSTEM, flags::SYSTEM),
+        (ATTR_READONLY, flags::READONLY),
+        (ATTR_COMPRESSED, flags::COMPRESSED),
+        (ATTR_SPARSE, flags::SPARSE),
+        (ATTR_OFFLINE, flags::OFFLINE),
+        (ATTR_ENCRYPTED, flags::ENCRYPTED),
+        (ATTR_PINNED, flags::PINNED),
+    ] {
+        if attr & a != 0 {
+            f |= fl;
+        }
     }
-    if fattr & 0x4 != 0 {
-        f |= flags::SYSTEM;
+    if attr & ATTR_REPARSE != 0 || tag != 0 {
+        f |= flags::REPARSE | reparse_flags(tag);
     }
-    if fattr & 0x1 != 0 {
-        f |= flags::READONLY;
-    }
-    if fattr & 0x800 != 0 {
-        f |= flags::COMPRESSED;
-    }
-    if fattr & 0x200 != 0 {
-        f |= flags::SPARSE;
-    }
-    if fattr & 0x400 != 0 {
-        f |= flags::REPARSE;
-    }
-    if fattr & 0x1000 != 0 {
-        f |= flags::OFFLINE | flags::CLOUD;
-    }
-    if fattr & 0x4000 != 0 {
-        f |= flags::ENCRYPTED;
-    }
-    if fattr & (0x0040_0000 | 0x0004_0000) != 0 {
+    if attr & ATTR_RECALL_ON_DATA_ACCESS != 0 || (attr & ATTR_OFFLINE != 0 && is_cloud_tag(tag)) {
         f |= flags::CLOUD;
-    }
-    if fattr & 0x0008_0000 != 0 {
-        f |= flags::PINNED;
     }
     f
 }
@@ -565,6 +601,7 @@ fn parse_record(rec: &mut [u8], rno: u32, node: &mut Node, seq: &mut u16, pseq: 
     let mut alloc = 0u64;
     let mut extra = 0u32;
     let mut reparse_tag = 0u32;
+    let mut fn_tag = 0u32;
     // up to a handful of names inline
     let mut names: [(u64, usize, usize); 8] = [(0, 0, 0); 8];
     let mut nnames = 0usize;
@@ -582,6 +619,9 @@ fn parse_record(rec: &mut [u8], rno: u32, node: &mut Node, seq: &mut u16, pseq: 
             0x30 => {
                 if let Some(v) = a.value() {
                     if v.len() >= 0x42 {
+                        if fn_tag == 0 && u32le(v, 0x38) & ATTR_REPARSE != 0 {
+                            fn_tag = u32le(v, 0x3C);
+                        }
                         let nlen = v[0x40] as usize;
                         let ns = v[0x41];
                         if ns != 2 && 0x42 + nlen * 2 <= v.len() && nnames < names.len() {
@@ -633,10 +673,18 @@ fn parse_record(rec: &mut [u8], rno: u32, node: &mut Node, seq: &mut u16, pseq: 
             _ => {}
         }
     }
+    // A non-resident $REPARSE_POINT (or one in an extension record) leaves no tag here; the
+    // $FILE_NAME dup info has one at 0x3C. Best effort: that copy is updated lazily and may miss a
+    // tag set after the name was written, but it never invents one, as both SI and FN must say
+    // reparse point. With EAs the field is the EA size, which maps to no flag.
+    if reparse_tag == 0 && fattr & ATTR_REPARSE != 0 {
+        reparse_tag = fn_tag;
+    }
 
     if base != 0 {
         // Extension record: route everything to the base record.
-        let mut e = ExtRec { base: base as u32, size, alloc_add: alloc, flags_add: extra, names: Vec::new() };
+        let tag_flags = if reparse_tag != 0 { flags::REPARSE | reparse_flags(reparse_tag) } else { 0 };
+        let mut e = ExtRec { base: base as u32, size, alloc_add: alloc, flags_add: extra | tag_flags, names: Vec::new() };
         for &(pref, off, len) in &names[..nnames] {
             let (o, l) = push_name_utf16(&mut out.names, &rec_ro[off..off + len]);
             e.names.push((pref, o, l));
@@ -647,12 +695,9 @@ fn parse_record(rec: &mut [u8], rno: u32, node: &mut Node, seq: &mut u16, pseq: 
         return;
     }
 
-    let mut fl = flags::IN_USE | attr_flags(fattr) | extra;
+    let mut fl = flags::IN_USE | attr_flags(fattr, reparse_tag) | extra;
     if is_dir {
         fl |= flags::DIR;
-    }
-    if reparse_tag != 0 {
-        fl |= flags::REPARSE | reparse_flags(reparse_tag);
     }
     *seq = u16le(rec_ro, 0x10);
     node.flags = fl;
@@ -996,5 +1041,147 @@ mod tests {
         bad[510..512].copy_from_slice(&[0xAB, 0xCD]);
         bad[0x30..0x32].copy_from_slice(&[0xAB, 0xCD]);
         assert!(!apply_fixup(&mut bad));
+    }
+
+    #[test]
+    fn ea_bit_is_not_cloud() {
+        // a signed program with a code-integrity cache EA
+        assert_eq!(attr_flags(0x0004_0020, 0) & flags::CLOUD, 0);
+        assert_eq!(attr_flags(ATTR_EA | ATTR_READONLY, 0), flags::READONLY);
+    }
+
+    #[test]
+    fn cloud_means_online_only() {
+        let online = attr_flags(0x0040_1620, 0x9000_001A);
+        let want = flags::CLOUD | flags::OFFLINE | flags::SPARSE | flags::REPARSE;
+        assert_eq!(online & want, want);
+        assert_ne!(attr_flags(0x0050_1620, 0x9000_301A) & flags::CLOUD, 0);
+        // locally available, always kept on this device: synced, but here
+        assert_eq!(attr_flags(0x0420, 0x9000_001A) & (flags::CLOUD | flags::SYNCED), flags::SYNCED);
+        let pinned = attr_flags(0x8_0420, 0x9000_101A);
+        assert_eq!(pinned & (flags::PINNED | flags::CLOUD | flags::SYNCED), flags::PINNED | flags::SYNCED);
+        // OFFLINE alone is any app's say-so
+        assert_eq!(attr_flags(0x1020, 0), flags::OFFLINE);
+        assert_ne!(attr_flags(0x1420, 0x9000_001A) & flags::CLOUD, 0);
+        // HSM / Azure File Sync without a cloud tag
+        assert_ne!(attr_flags(0x40_0020, 0) & flags::CLOUD, 0);
+        // a folder placeholder kept on this device; the directory bit is the caller's
+        assert_eq!(attr_flags(0x0410, 0x9000_601A), flags::REPARSE | flags::SYNCED);
+    }
+
+    #[test]
+    fn reparse_tags() {
+        for t in [0x9000_001A, 0x9000_101A, 0x9000_F01A] {
+            assert!(is_cloud_tag(t), "{t:#x}");
+        }
+        // ProjFS, WCI, Azure File Sync folder, AF_UNIX
+        for t in [0x9000_001C, 0x9000_1018, 0x9000_0027, 0x8000_0023] {
+            assert!(!is_cloud_tag(t), "{t:#x}");
+            assert_eq!(reparse_flags(t), 0, "{t:#x}");
+        }
+        for t in [0xA000_000C, 0xA000_0003, 0xA000_001D] {
+            assert_eq!(reparse_flags(t), flags::SYMLINK, "{t:#x}");
+        }
+        assert_eq!(reparse_flags(0x8000_0017), flags::WOF | flags::COMPRESSED);
+        assert_eq!(reparse_flags(0x9000_101A), flags::SYNCED);
+        assert_eq!(attr_flags(0, 0xA000_000C), flags::REPARSE | flags::SYMLINK);
+        for t in [0xA000_0003, 0xA000_000C, 0xA000_001D, 0xA000_0019] {
+            assert!(is_name_surrogate(t), "{t:#x}");
+        }
+        for t in [0x9000_601A, 0x9000_001A, 0x9000_001C, 0x9000_1018, 0x8000_0017] {
+            assert!(!is_name_surrogate(t), "{t:#x}");
+        }
+        // the walker lists plain and cloud folders only
+        assert!(descends(0x10, 0));
+        for t in [0x9000_001A, 0x9000_601A, 0x9000_F01A] {
+            assert!(descends(0x10 | ATTR_REPARSE, t), "{t:#x}");
+            // not one whose listing is still in the cloud
+            assert!(!descends(0x10 | ATTR_REPARSE | ATTR_RECALL_ON_OPEN, t), "{t:#x}");
+        }
+        // links, ProjFS, WCI, DFS, an unknown tag, a tag that could not be read
+        for t in [0xA000_0003, 0xA000_000C, 0xA000_001D, 0xA000_0019, 0x9000_001C, 0x9000_1018, 0x8000_000A, 0x8000_0023, 0] {
+            assert!(!descends(0x10 | ATTR_REPARSE, t), "{t:#x}");
+        }
+    }
+
+    /// A 1 KiB in-use FILE record (no fixups) holding resident attributes.
+    fn record(base: u64, attrs: &[(u32, Vec<u8>)]) -> Vec<u8> {
+        let mut r = vec![0u8; 1024];
+        r[0..4].copy_from_slice(b"FILE");
+        r[0x10..0x12].copy_from_slice(&1u16.to_le_bytes());
+        r[0x14..0x16].copy_from_slice(&0x38u16.to_le_bytes());
+        r[0x16..0x18].copy_from_slice(&1u16.to_le_bytes());
+        r[0x20..0x28].copy_from_slice(&base.to_le_bytes());
+        let mut off = 0x38;
+        for (ty, v) in attrs {
+            let len = (0x18 + v.len()).div_ceil(8) * 8;
+            r[off..off + 4].copy_from_slice(&ty.to_le_bytes());
+            r[off + 4..off + 8].copy_from_slice(&(len as u32).to_le_bytes());
+            r[off + 0x10..off + 0x14].copy_from_slice(&(v.len() as u32).to_le_bytes());
+            r[off + 0x14..off + 0x16].copy_from_slice(&0x18u16.to_le_bytes());
+            r[off + 0x18..off + 0x18 + v.len()].copy_from_slice(v);
+            off += len;
+        }
+        r[off..off + 4].copy_from_slice(&0xFFFF_FFFFu32.to_le_bytes());
+        r[0x18..0x1C].copy_from_slice(&(off as u32 + 8).to_le_bytes());
+        r
+    }
+
+    fn si(attr: u32) -> (u32, Vec<u8>) {
+        let mut v = vec![0u8; 0x48];
+        v[0x20..0x24].copy_from_slice(&attr.to_le_bytes());
+        (0x10, v)
+    }
+
+    fn fname(parent: u64, fa: u32, ext: u32, name: &str) -> (u32, Vec<u8>) {
+        let w: Vec<u16> = name.encode_utf16().collect();
+        let mut v = vec![0u8; 0x42 + 2 * w.len()];
+        v[0..8].copy_from_slice(&parent.to_le_bytes());
+        v[0x38..0x3C].copy_from_slice(&fa.to_le_bytes());
+        v[0x3C..0x40].copy_from_slice(&ext.to_le_bytes());
+        v[0x40] = w.len() as u8;
+        v[0x41] = 1;
+        for (i, c) in w.iter().enumerate() {
+            v[0x42 + 2 * i..0x44 + 2 * i].copy_from_slice(&c.to_le_bytes());
+        }
+        (0x30, v)
+    }
+
+    fn reparse(tag: u32) -> (u32, Vec<u8>) {
+        let mut v = tag.to_le_bytes().to_vec();
+        v.extend_from_slice(&4u16.to_le_bytes());
+        v.extend_from_slice(&[0, 0, 1, 2, 3, 4]);
+        (0xC0, v)
+    }
+
+    fn parse(mut rec: Vec<u8>) -> (Node, ChunkOut) {
+        let (mut node, mut seq, mut pseq, mut out) = (Node::default(), 0u16, 0u16, ChunkOut::default());
+        parse_record(&mut rec, 40, &mut node, &mut seq, &mut pseq, &mut out);
+        (node, out)
+    }
+
+    #[test]
+    fn record_flags() {
+        let both = flags::REPARSE | flags::SYMLINK;
+        // (a) a program with an EA
+        let (n, _) = parse(record(0, &[si(0x0004_0020), fname(5, 0x0004_0020, 0x80, "app.exe")]));
+        assert_eq!(n.flags & (flags::IN_USE | flags::CLOUD), flags::IN_USE);
+        assert_eq!(n.name_len, 7);
+        // (b) online-only placeholder with a resident reparse point
+        let (n, _) = parse(record(0, &[si(0x0040_1620), fname(5, 0x0040_1620, 0x9000_001A, "a.pdf"), reparse(0x9000_001A)]));
+        assert_eq!(n.flags & (flags::CLOUD | flags::REPARSE), flags::CLOUD | flags::REPARSE);
+        // (c) non-resident reparse point: the tag comes from $FILE_NAME
+        let (n, _) = parse(record(0, &[si(0x1420), fname(5, 0x1420, 0x9000_001A, "b.pdf")]));
+        assert_eq!(n.flags & (flags::CLOUD | flags::REPARSE), flags::CLOUD | flags::REPARSE);
+        // (d) same for a symlink
+        let (n, _) = parse(record(0, &[si(0x420), fname(5, 0x420, 0xA000_000C, "link")]));
+        assert_eq!(n.flags & both, both);
+        // (e) a reparse point in an extension record reaches the base record
+        let (_, out) = parse(record(7, &[reparse(0xA000_000C)]));
+        assert_eq!(out.ext.len(), 1);
+        assert_eq!(out.ext[0].flags_add, both);
+        // (f) the fallback needs the reparse bit in $STANDARD_INFORMATION too
+        let (n, _) = parse(record(0, &[si(0x20), fname(5, 0x420, 0xA000_000C, "stale")]));
+        assert_eq!(n.flags & both, 0);
     }
 }

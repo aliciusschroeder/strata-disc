@@ -314,6 +314,8 @@ impl StrataApp {
         let mut confirm = false;
         let mut history = false;
         let mut follow: Option<Act> = None;
+        // copying keeps the dialog open, unlike `follow`
+        let mut copy_cmd: Option<String> = None;
         let screen_h = ctx.content_rect().height();
         let id = egui::Id::unique("clean-modal");
         // while reviewing, the dialog is placed for the tallest it has been, so
@@ -553,7 +555,7 @@ impl StrataApp {
                         close = true;
                     }
                     if widgets::button(ui, &pal, Some(Icon::Copy), "Copy", 0, true).clicked() {
-                        ui.ctx().copy_text(c.text.clone());
+                        copy_cmd = Some(c.text.clone());
                     }
                     if plan.running {
                         let (r, _) = ui.allocate_exact_size(vec2(18.0, 18.0), Sense::hover());
@@ -840,6 +842,9 @@ impl StrataApp {
         if resp.should_close() && !self.plan.as_ref().map(|p| p.running).unwrap_or(false) {
             close = true;
         }
+        if let Some(s) = copy_cmd {
+            self.acts.push(Act::Copy(s));
+        }
         if confirm {
             self.execute_plan();
         }
@@ -901,7 +906,9 @@ impl StrataApp {
             );
             ui.horizontal(|ui| {
                 ui.label(egui::RichText::new("Hide insights smaller than").font(font(13.0)));
-                let r = ui.add(egui::DragValue::new(&mut s.min_insight_mb).range(1..=10_000).suffix(" MB"));
+                let r = ui
+                    .add(egui::DragValue::new(&mut s.min_insight_mb).range(1..=10_000).suffix(" MB"))
+                    .on_hover_text("Items smaller than this are hidden unless the small ones on their side of a card (Windows, each WSL distro) add up to it. Good to know cards always show in full.");
                 if r.changed() {
                     rescan_insights = true;
                 }
