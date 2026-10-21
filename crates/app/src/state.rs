@@ -532,6 +532,18 @@ pub struct ScopeCache {
     pub bytes: Vec<u64>,
     /// Safe, rebuildable and review-first bytes in scope, each folder counted once.
     pub totals: [u64; 3],
+    /// Per insight: for a duplicates card in a folder scope, its copies there.
+    pub here: Vec<Option<CopiesHere>>,
+}
+
+/// The copies of a duplicates card's items inside the sidebar scope.
+#[derive(Clone, Debug, Default)]
+pub struct CopiesHere {
+    /// Per item in scope (as `ScopeCache::items`): what cleaning deletes here.
+    pub bytes: Vec<u64>,
+    /// Copies here, and those cleaning leaves.
+    pub copies: u32,
+    pub kept: u32,
 }
 
 impl ScopeCache {

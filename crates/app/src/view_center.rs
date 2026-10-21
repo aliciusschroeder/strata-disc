@@ -1263,6 +1263,16 @@ impl StrataApp {
         if let Some(s) = self.cleanup_safety(t, node) {
             lines.push((format!("\u{25CF} {}", s.label()), font_semi(12.0), pal.safety(s)));
         }
+        // a duplicate, or inside a duplicate folder: where else it is (paths keep their distinguishing end)
+        if let Some(c) = self.vol().and_then(|v| v.dupes.as_deref()).filter(|_| !it.lumped).and_then(|d| strata_core::dupes::copy_lines(t, d, node, 4)) {
+            lines.push((c.header, font(12.0), pal.text2));
+            for p in &c.paths {
+                lines.push((widgets::middle_ellipsis(ui, &self.short_path(self.cur, p), &font(11.5), 400.0), font(11.5), pal.text3));
+            }
+            if c.more > 0 {
+                lines.push((format!("+{} more", c.more), font(11.5), pal.text3));
+            }
+        }
         let galleys: Vec<_> = lines.into_iter().map(|(s, f, c)| crate::widgets::galley_trunc(ui, &s, f, c, 420.0)).collect();
         let w = galleys.iter().map(|g| g.size().x).fold(0.0, f32::max) + 20.0;
         let h = galleys.iter().map(|g| g.size().y + 2.0).sum::<f32>() + 14.0;

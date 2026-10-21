@@ -688,14 +688,19 @@ impl StrataApp {
                 }
             }
             widgets::text_trunc(ui, pos2(ic.max.x + 10.0, hr.min.y + 3.0), Align2::LEFT_TOP, ins.plain_title(), font_semi(13.5), pal.text, tw);
-            let summary = if idx.len() < ins.items.len() {
-                // the card's own summary names items that are not here
-                let names: Vec<&str> = idx.iter().take(3).map(|&i| ins.items[i as usize].label.as_str()).collect();
-                format!("{} of {} here · {}", idx.len(), ins.items.len(), names.join(", "))
+            let sum_w = hr.width() - 44.0;
+            let summary = if let Some(h) = &sc.here[ii] {
+                // a duplicates card in a folder: its copies there, the names of the items that fit whole
+                let names: Vec<&str> = idx.iter().take(6).map(|&i| ins.items[i as usize].label.as_str()).collect();
+                widgets::fit_parts(ui, &copies_here(h.copies, h.kept), &names, idx.len(), &font(12.0), sum_w)
+            } else if idx.len() < ins.items.len() {
+                // the card's own summary names items that are not here: the names of those here that fit whole
+                let names: Vec<&str> = idx.iter().take(6).map(|&i| ins.items[i as usize].label.as_str()).collect();
+                widgets::fit_parts(ui, &format!("{} of {} here", idx.len(), ins.items.len()), &names, idx.len(), &font(12.0), sum_w)
             } else {
                 ins.summary.clone()
             };
-            widgets::text_trunc(ui, pos2(ic.max.x + 10.0, hr.min.y + 22.0), Align2::LEFT_TOP, &summary, font(12.0), pal.text3, hr.width() - 44.0);
+            widgets::text_trunc(ui, pos2(ic.max.x + 10.0, hr.min.y + 22.0), Align2::LEFT_TOP, &summary, font(12.0), pal.text3, sum_w);
             if hresp.on_hover_cursor(egui::CursorIcon::PointingHand).clicked() {
                 if open {
                     self.open_cards.remove(&ins.id);
@@ -751,7 +756,7 @@ impl StrataApp {
             }
             // the marking shows on rows of the live tree only (dimmed earlier insights hold another tree's ids)
             let live = self.vols[vi].tree.as_ref().is_some_and(|x| Arc::ptr_eq(x, t));
-            for &i in &idx[..listed] {
+            for (pos, &i) in idx[..listed].iter().enumerate() {
                 let i = i as usize;
                 let it = &ins.items[i];
                 let sel = self.item_selected(vi, ins, i);
@@ -785,7 +790,8 @@ impl StrataApp {
                 let mut label_w = r.max.x - x - size_w - 6.0;
                 let ty = if one_line { r.center().y - 8.0 } else { r.min.y + 3.0 };
                 // items inside a WSL distro say so, whatever card they are in
-                let distro = t.graft_of(it.node).map(|g| g.distro.clone());
+                let dup = !it.copies.is_empty();
+                let distro = item_distro(t, it);
                 if let Some(d) = &distro {
                     label_w -= wsl_tag(ui, &pal, pos2(x + label_w, ty - 0.5), d, &it.label, label_w);
                 }
@@ -795,23 +801,48 @@ impl StrataApp {
                     nx += self.mode_chip(ui, pos2(x, r.min.y + 26.0), vi, ins, i) + 6.0;
                 }
                 if !it.note.is_empty() {
-                    widgets::text_trunc(ui, pos2(nx, r.min.y + 19.0), Align2::LEFT_TOP, &it.note, font(11.0), pal.text3, r.max.x - nx - size_w - 6.0);
+                    // a duplicate's places take the row's width: nothing sits under its size (`shared` is 0)
+                    let note_w = if dup { r.max.x - nx - 4.0 } else { r.max.x - nx - size_w - 6.0 };
+                    let note = if dup {
+                        // "3 copies · ISOs, Downloads +1": the places that fit whole, the hover lists every copy
+                        let places: Vec<&str> = it.copies.iter().take(6).map(|c| c.place.as_str()).collect();
+                        std::borrow::Cow::Owned(widgets::fit_parts(ui, dup_head(it), &places, it.copies.len(), &font(11.0), note_w))
+                    } else {
+                        std::borrow::Cow::Borrowed(it.note.as_str())
+                    };
+                    widgets::text_trunc(ui, pos2(nx, r.min.y + 19.0), Align2::LEFT_TOP, &note, font(11.0), pal.text3, note_w);
                 }
                 let shown = if bytes > 0 || it.size == 0 { bytes } else { it.size };
-                ui.painter().text(pos2(r.max.x - 4.0, ty), Align2::RIGHT_TOP, if shown > 0 { fmt::size(shown) } else { String::new() }, font_semi(12.0), pal.text);
+                match sc.here[ii].as_ref().map(|h| h.bytes[pos]) {
+                    // a duplicate in a folder scope: what goes here, as the card's size counts it
+                    Some(0) => {
+                        ui.painter().text(pos2(r.max.x - 4.0, ty), Align2::RIGHT_TOP, "kept", font(12.0), pal.text3);
+                    }
+                    Some(b) => {
+                        ui.painter().text(pos2(r.max.x - 4.0, ty), Align2::RIGHT_TOP, fmt::size(b), font_semi(12.0), pal.text);
+                    }
+                    None => {
+                        ui.painter().text(pos2(r.max.x - 4.0, ty), Align2::RIGHT_TOP, if shown > 0 { fmt::size(shown) } else { String::new() }, font_semi(12.0), pal.text);
+                    }
+                }
                 // hard links the deletion leaves behind: known for the item's own mode only
                 // (another mode's size also leaves out the items inside)
                 if m == 0 && it.shared > (64 << 20) {
                     ui.painter().text(pos2(r.max.x - 4.0, r.min.y + 19.0), Align2::RIGHT_TOP, format!("of {}", fmt::size(it.size)), font(10.5), pal.text3);
                 }
                 let node = it.node;
-                let tt = t.clone();
-                let resp = resp.on_hover_ui(move |ui| {
-                    ui.label(tt.path(node));
-                    if let Some(d) = &distro {
-                        ui.label(egui::RichText::new(format!("Inside WSL · {d}")).color(pal.text3));
-                    }
-                });
+                let resp = if dup {
+                    // every copy, built only while hovered
+                    resp.on_hover_ui(|ui| self.dup_hover(ui, vi, t, it))
+                } else {
+                    let tt = t.clone();
+                    resp.on_hover_ui(move |ui| {
+                        ui.label(tt.path(node));
+                        if let Some(d) = &distro {
+                            ui.label(egui::RichText::new(format!("Inside WSL · {d}")).color(pal.text3));
+                        }
+                    })
+                };
                 if resp.clicked() {
                     let m = ui.input(|i| i.modifiers);
                     if m.command || m.shift {
@@ -860,15 +891,8 @@ impl StrataApp {
             ui.add_space(8.0);
             // actions
             ui.horizontal_wrapped(|ui| {
-                let picked = || {
-                    idx.iter()
-                        .map(|&i| i as usize)
-                        .map(|i| (i, how(&ins.items[i], self.mode_of(vi, ins, i))))
-                        .filter(|(i, h)| self.item_selected(vi, ins, *i) && *h.0 != Clean::None)
-                };
                 // what deleting frees, and apart from it what commands may (as the summary and the dialog count)
-                let (del, cmd, cmd_n) = picked().fold((0, 0, 0), |a, (_, (c, b))| if *c == Clean::Command { (a.0, a.1 + b, a.2 + 1) } else { (a.0 + b, a.1, a.2) });
-                let any_sel = picked().next().is_some();
+                let (del, cmd, cmd_n, any_sel) = selected_frees(ins, idx, sc.here[ii].as_ref(), |i| self.item_selected(vi, ins, i), |i| self.mode_of(vi, ins, i));
                 if selectable {
                     let label = match (del, cmd_n) {
                         (0, 0) => "Clean selected".to_string(),
@@ -926,6 +950,39 @@ impl StrataApp {
                 ui.label(job);
             }
         });
+    }
+
+    /// The hover of a duplicate's row: every copy where it is, the ones cleaning
+    /// leaves marked (they come first, those inside a duplicate folder last).
+    fn dup_hover(&self, ui: &mut Ui, vi: usize, t: &Tree, it: &insights::Item) {
+        const MAX: usize = 12;
+        let pal = self.pal;
+        ui.label(egui::RichText::new(&it.label).font(font_semi(12.5)).color(pal.text));
+        ui.label(egui::RichText::new(dup_head(it)).font(font(12.0)).color(pal.text2));
+        ui.add_space(2.0);
+        // rows as tall as their text (the grid's default is the button height)
+        egui::Grid::new("dup-hover").num_columns(2).spacing(vec2(8.0, 3.0)).min_row_height(0.0).show(ui, |ui| {
+            for c in it.copies.iter().take(MAX) {
+                let keep = if c.keep { "keep" } else { "" };
+                ui.label(egui::RichText::new(keep).font(font_semi(11.5)).color(pal.safe));
+                let room = if c.inside { 380.0 } else { 460.0 };
+                let mut job = egui::text::LayoutJob::default();
+                let fmt = |color| egui::TextFormat { font_id: font(11.5), color, ..Default::default() };
+                job.append(&widgets::middle_ellipsis(ui, &self.short_path(vi, &t.path(c.node)), &font(11.5), room), 0.0, fmt(pal.text));
+                if c.inside {
+                    job.append("(in a duplicate folder)", 6.0, fmt(pal.text3));
+                }
+                ui.add(egui::Label::new(job).extend());
+                ui.end_row();
+            }
+        });
+        if it.copies.len() > MAX {
+            ui.label(egui::RichText::new(format!("+{} more", it.copies.len() - MAX)).font(font(11.5)).color(pal.text3));
+        }
+        ui.add_space(2.0);
+        for line in ["Cleaning deletes the copies not marked keep.", "Clean selected lists every copy to pick which go."] {
+            ui.label(egui::RichText::new(line).font(font(11.5)).color(pal.text3));
+        }
     }
 
     /// The cleanup entry for item `i` of `ins`, in the clean mode picked for it;
@@ -1207,6 +1264,22 @@ impl StrataApp {
                         }
                     });
                 });
+            }
+        }
+        // a duplicate, or inside a duplicate folder: where the other copies are (whichever card it is part of)
+        if let Some(c) = self.vols[vi].dupes.as_deref().and_then(|d| strata_core::dupes::copy_lines(&t, d, n, 8)) {
+            ui.add_space(10.0);
+            ui.horizontal(|ui| {
+                let (r, _) = ui.allocate_exact_size(vec2(14.0, 14.0), Sense::hover());
+                icons::paint(ui.painter(), r, Icon::Copy, pal.text2);
+                ui.label(egui::RichText::new(&c.header).font(font_semi(12.5)).color(pal.text2));
+            });
+            for p in &c.paths {
+                let short = widgets::middle_ellipsis(ui, &self.short_path(vi, p), &font(12.0), ui.available_width() - 8.0);
+                ui.add(egui::Label::new(egui::RichText::new(short).font(font(12.0)).color(pal.text3)).truncate()).on_hover_text(p);
+            }
+            if c.more > 0 {
+                ui.label(egui::RichText::new(format!("+{} more", c.more)).font(font(12.0)).color(pal.text3));
             }
         }
         // actions
@@ -1605,8 +1678,10 @@ fn top_on_change(ui: &mut Ui, tab: &str, key: (usize, u64)) {
 /// Splits an analysis by the sidebar scope `key.3` (see `ScopeCache`). Items
 /// count when their node is the scope, inside it, or around it: a folder
 /// picked inside a `node_modules` still shows that `node_modules` (large files
-/// and duplicates only inside it). Sizes are
-/// in the clean modes picked in `modes`.
+/// and duplicates only inside it). A duplicate counts through any of its
+/// copies outside the duplicate folders (a folder copy also around the scope),
+/// sized by the copies cleaning deletes there. Sizes are in the clean modes
+/// picked in `modes`.
 fn scope_items(t: &Tree, a: &insights::Analysis, key: (usize, u64, u64, u32), modes: &FxHashMap<(usize, u64, u32, u64), usize>) -> ScopeCache {
     let scope = key.3;
     let all = scope == t.root;
@@ -1614,21 +1689,51 @@ fn scope_items(t: &Tree, a: &insights::Analysis, key: (usize, u64, u64, u32), mo
     let mut bytes = Vec::with_capacity(a.insights.len());
     // (node, bytes, the picked mode deletes, the analysis took nested items out of the folders around them)
     let mut by_safety: [Vec<(u32, u64, bool, bool)>; 3] = Default::default();
+    let mut here = Vec::with_capacity(a.insights.len());
+    let copy_here = |c: &insights::DupCopy| copy_in(t, scope, c);
+    // the copies cleaning deletes here: one item spans folders, so it is sized per copy
+    let gone_here = |it: &insights::Item| it.copies.iter().filter(|c| !c.keep && copy_here(c)).map(|c| c.bytes).sum::<u64>();
+    // copies inside a duplicate folder are that folder's item's (files are not listed twice)
+    let own_here = |c: &&insights::DupCopy| !c.inside && copy_here(c);
     for ins in &a.insights {
         // a large file or duplicate holding the scope (a WSL disk around its distro) is not about it
         let around = !matches!(ins.category, Category::LargeFiles | Category::Duplicates);
         let idx: Vec<u32> = (0..ins.items.len() as u32)
             .filter(|&i| {
-                let n = ins.items[i as usize].node;
-                all || t.is_ancestor(scope, n) || (around && t.is_ancestor(n, scope))
+                let it = &ins.items[i as usize];
+                if !it.copies.is_empty() {
+                    return it.copies.iter().any(|c| own_here(&c));
+                }
+                all || t.is_ancestor(scope, it.node) || (around && t.is_ancestor(it.node, scope))
             })
             .collect();
         let picked = |i: u32| how(&ins.items[i as usize], mode_in(modes, key.0, ins, i as usize));
-        let freed = |i: u32| picked(i).1;
+        let freed = |i: u32| {
+            let it = &ins.items[i as usize];
+            if it.copies.is_empty() {
+                picked(i).1
+            } else {
+                gone_here(it)
+            }
+        };
         let large = ins.category == Category::LargeFiles;
+        // all of a duplicate's items can be here without all their copies
+        let per_copy = !all && ins.items.iter().any(|it| !it.copies.is_empty());
+        here.push(per_copy.then(|| {
+            let mut h = CopiesHere::default();
+            for &i in &idx {
+                let it = &ins.items[i as usize];
+                for c in it.copies.iter().filter(own_here) {
+                    h.copies += 1;
+                    h.kept += c.keep as u32;
+                }
+                h.bytes.push(gone_here(it));
+            }
+            h
+        }));
         bytes.push(if large {
             idx.iter().map(|&i| ins.items[i as usize].size).sum()
-        } else if idx.len() == ins.items.len() {
+        } else if idx.len() == ins.items.len() && !per_copy {
             // the card's own figure, moved by the items cleaned another way
             idx.iter().filter(|&&i| !ins.items[i as usize].alts.is_empty()).fold(ins.bytes, |b, &i| b.saturating_sub(ins.items[i as usize].bytes) + freed(i))
         } else {
@@ -1643,9 +1748,19 @@ fn scope_items(t: &Tree, a: &insights::Analysis, key: (usize, u64, u64, u32), mo
         if k < 3 && !large {
             // duplicates are found after the analysis, so it never took them out of the folders around them
             let core = ins.category != Category::Duplicates;
-            by_safety[k].extend(
-                idx.iter().map(|&i| (ins.items[i as usize].node, picked(i))).filter(|x| x.1 .1 > 0).map(|(n, (c, b))| (n, b, !matches!(c, Clean::Command | Clean::None), core)),
-            );
+            for &i in &idx {
+                let it = &ins.items[i as usize];
+                if it.copies.is_empty() {
+                    let (c, b) = picked(i);
+                    if b > 0 {
+                        by_safety[k].push((it.node, b, !matches!(c, Clean::Command | Clean::None), core));
+                    }
+                } else {
+                    // each copy deleted here, holding every byte inside it (as a command does: the
+                    // analysis' items inside a folder copy are not counted again)
+                    by_safety[k].extend(it.copies.iter().filter(|c| !c.keep && c.bytes > 0 && copy_here(c)).map(|c| (c.node, c.bytes, false, false)));
+                }
+            }
         }
         items.push(idx);
     }
@@ -1658,7 +1773,63 @@ fn scope_items(t: &Tree, a: &insights::Analysis, key: (usize, u64, u64, u32), mo
         v.iter().filter(|x| seen.insert(x.0) && t.ancestors(x.0).find_map(|n| deletes.get(&n)).is_none_or(|&d| d && x.3)).map(|x| x.1).sum()
     };
     let totals = [dedup(&by_safety[0]), dedup(&by_safety[1]), dedup(&by_safety[2])];
-    ScopeCache { key, items, bytes, totals }
+    ScopeCache { key, items, bytes, totals, here }
+}
+
+/// The WSL distro an item is in, for its tag; a duplicate's when all its
+/// copies are in it (with copies on both sides its places say where).
+fn item_distro(t: &Tree, it: &insights::Item) -> Option<String> {
+    let in_it = |n: u32, d: &str| (n as usize) < t.nodes.len() && t.graft_of(n).is_some_and(|g| g.distro == d);
+    t.graft_of(it.node).filter(|g| it.copies.iter().all(|c| in_it(c.node, &g.distro))).map(|g| g.distro.clone())
+}
+
+/// What "Clean selected" frees for the ticked items among `idx` (a card's
+/// items in scope): by deleting, up to by commands, how many commands, and
+/// whether any is ticked. A duplicate in a folder frees the copies its plan
+/// ticks there (`here`), as its row says.
+fn selected_frees(ins: &Insight, idx: &[u32], here: Option<&CopiesHere>, ticked: impl Fn(usize) -> bool, mode: impl Fn(usize) -> usize) -> (u64, u64, usize, bool) {
+    let mut out = (0, 0, 0, false);
+    for (pos, i) in idx.iter().map(|&i| i as usize).enumerate() {
+        let (clean, bytes) = how(&ins.items[i], mode(i));
+        if *clean == Clean::None || !ticked(i) {
+            continue;
+        }
+        out.3 = true;
+        let bytes = match here {
+            Some(h) if h.bytes[pos] == 0 => continue,
+            Some(h) => h.bytes[pos],
+            None => bytes,
+        };
+        if *clean == Clean::Command {
+            (out.1, out.2) = (out.1 + bytes, out.2 + 1);
+        } else {
+            out.0 += bytes;
+        }
+    }
+    out
+}
+
+/// Whether a duplicate's copy is in the sidebar scope: the whole volume, the
+/// scope or inside it, or (a folder copy) around it.
+fn copy_in(t: &Tree, scope: u32, c: &insights::DupCopy) -> bool {
+    scope == t.root || t.is_ancestor(scope, c.node) || t.is_ancestor(c.node, scope)
+}
+
+/// A duplicates card's line in a folder scope: "3 copies here, 1 kept",
+/// "2 copies here", "1 copy here, kept".
+fn copies_here(n: u32, kept: u32) -> String {
+    let head = fmt::count_of(n as u64, "copy here", "copies here");
+    match kept {
+        0 => head,
+        k if k == n && n == 1 => format!("{head}, kept"),
+        k if k == n => format!("{head}, all kept"),
+        k => format!("{head}, {k} kept"),
+    }
+}
+
+/// A duplicate's count, its note up to the places: "3 copies", "2 likely copies".
+fn dup_head(it: &insights::Item) -> &str {
+    it.note.split_once(" · ").map_or(it.note.as_str(), |(h, _)| h)
 }
 
 /// Marks an insight item inside a WSL distro, right-aligned at `right` on the
@@ -1812,6 +1983,83 @@ mod tests {
     }
 
     #[test]
+    fn duplicates_are_here_through_any_copy_sized_by_the_copies_going() {
+        use strata_core::dupes;
+        let (t, env) = strata_core::demo::build(42);
+        let mut a = insights::analyze(&t, &env);
+        let idx =
+            dupes::index(&t, &dupes::by_name_and_size(&t, &dupes::size_groups(&t, 32 << 20, 6000)), &dupes::folders_by_name(&t, &dupes::folder_groups(&t, 32 << 20, 100_000)));
+        a.insights.extend(dupes::cards(&t, &idx, &env));
+        let n = |p: &str| t.resolve(p).unwrap_or_else(|| panic!("{p}"));
+        let find = |id: &str, label: &str| {
+            let ii = a.insights.iter().position(|i| i.id == id).unwrap();
+            (ii, a.insights[ii].items.iter().position(|it| it.label == label).unwrap())
+        };
+        let (fi, iso) = find("duplicates", "ubuntu-24.04.2-desktop-amd64.iso");
+        let (_, wav) = find("duplicates", "interview-01.wav");
+        let (di, thesis) = find("duplicate-folders", "Thesis 2023");
+        let copy = |ii: usize, i: usize, p: &str| a.insights[ii].items[i].copies.iter().find(|c| c.node == n(p)).unwrap().bytes;
+        let sc = |p: &str| scope_items(&t, &a, (0, 1, 1, n(p)), &FxHashMap::default());
+        // the whole volume: the cards as found
+        let all = scope_items(&t, &a, (0, 1, 1, t.root), &FxHashMap::default());
+        assert_eq!((all.bytes[fi], all.bytes[di]), (a.insights[fi].bytes, a.insights[di].bytes));
+        // Documents holds the ISO kept: here, freeing nothing; the recording only inside both thesis
+        // copies, which are the folder item's (files are not listed twice); the thesis copy deleted is here too
+        let docs = sc("C:\\Users\\sam\\Documents");
+        assert!(docs.has(fi, iso) && !docs.has(fi, wav) && docs.has(di, thesis));
+        assert_eq!(docs.bytes[fi], 0);
+        assert_eq!(docs.bytes[di], copy(di, thesis, "C:\\Users\\sam\\Documents\\Backup\\Thesis 2023"));
+        // Downloads: the copies deleted there only, not the one in WSL
+        let dl = sc("C:\\Users\\sam\\Downloads");
+        assert!(dl.has(fi, iso) && dl.has(fi, wav) && !dl.has(di, thesis));
+        let gone = copy(fi, iso, "C:\\Users\\sam\\Downloads\\ubuntu-24.04.2-desktop-amd64.iso") + copy(fi, wav, "C:\\Users\\sam\\Downloads\\interview-01.wav");
+        assert!(gone < a.insights[fi].items[iso].bytes + a.insights[fi].items[wav].bytes);
+        assert_eq!(dl.bytes[fi], gone);
+        // a copy in WSL counts where it is
+        let wsl = sc("\\\\wsl.localhost\\Ubuntu-24.04\\home\\sam\\isos");
+        assert!(wsl.has(fi, iso) && !wsl.has(fi, wav));
+        assert_eq!(wsl.bytes[fi], copy(fi, iso, "\\\\wsl.localhost\\Ubuntu-24.04\\home\\sam\\isos\\ubuntu-24.04.2-desktop-amd64.iso"));
+        // inside a folder copy the folder is around the scope; a file copy never is
+        let fig = sc("C:\\Users\\sam\\Documents\\Backup\\Thesis 2023\\figures");
+        assert!(fig.has(di, thesis) && !fig.has(fi, iso));
+        assert!(!sc("C:\\Program Files").has(fi, iso));
+        // the review total holds each copy once
+        assert!(dl.totals[2] >= gone && dl.totals[2] <= all.totals[2]);
+        // the cards say what is here: their rows add up to their size, and a line counts the copies
+        let rows = |c: &ScopeCache, ii: usize| c.here[ii].as_ref().map(|h| (h.bytes.iter().sum::<u64>(), h.copies, h.kept));
+        assert!(all.here.iter().all(|h| h.is_none()), "the whole volume shows the cards as found");
+        assert_eq!(rows(&docs, fi), Some((0, 1, 1)));
+        assert_eq!(rows(&docs, di), Some((docs.bytes[di], 2, 1)));
+        assert_eq!(rows(&dl, fi), Some((gone, 2, 0)));
+        assert!(docs.here.iter().zip(&a.insights).all(|(h, i)| h.is_some() == (i.category == Category::Duplicates)));
+        assert_eq!(
+            (copies_here(3, 3), copies_here(2, 1), copies_here(2, 0), copies_here(1, 1)),
+            ("3 copies here, all kept".into(), "2 copies here, 1 kept".into(), "2 copies here".into(), "1 copy here, kept".into())
+        );
+    }
+
+    #[test]
+    fn duplicates_all_inside_one_distro_are_tagged_with_it() {
+        let (_, t, a) = demo_app_dupes();
+        let (fi, iso) = item_at(&a, "duplicates", "ubuntu-24.04.2-desktop-amd64.iso");
+        let mut it = a.insights[fi].items[iso].clone();
+        // copies on both sides: no tag, whichever copy the item stands for
+        assert_eq!(item_distro(&t, &it), None);
+        let wsl: Vec<insights::DupCopy> = it.copies.iter().filter(|c| t.graft_of(c.node).is_some()).cloned().collect();
+        it.node = wsl[0].node;
+        assert_eq!(item_distro(&t, &it), None);
+        // every copy in Ubuntu-24.04 (the WSL ISO and another folder there)
+        let other = t.resolve("\\\\wsl.localhost\\Ubuntu-24.04\\home\\sam").unwrap();
+        it.copies = vec![wsl[0].clone(), insights::DupCopy { node: other, ..wsl[0].clone() }];
+        assert_eq!(item_distro(&t, &it).as_deref(), Some("Ubuntu-24.04"));
+        // any other item by its node
+        it.copies.clear();
+        assert_eq!(item_distro(&t, &it).as_deref(), Some("Ubuntu-24.04"));
+        it.node = t.resolve("C:\\Users\\sam").unwrap();
+        assert_eq!(item_distro(&t, &it), None);
+    }
+
+    #[test]
     fn picked_clean_modes_move_sizes_and_totals() {
         let (t, env) = strata_core::demo::build(42);
         let mut a = insights::analyze(&t, &env);
@@ -1892,6 +2140,26 @@ mod tests {
         let a = Arc::new(insights::analyze(&t, &app.vols[0].env));
         app.vols[0].analysis = Some(a.clone());
         (app, t, a)
+    }
+
+    /// `demo_app` with the duplicate cards (the app adds them once its dupes worker is done).
+    fn demo_app_dupes() -> (StrataApp, Arc<Tree>, Arc<insights::Analysis>) {
+        use strata_core::dupes;
+        let (mut app, t, a) = demo_app();
+        let idx =
+            dupes::index(&t, &dupes::by_name_and_size(&t, &dupes::size_groups(&t, 32 << 20, 6000)), &dupes::folders_by_name(&t, &dupes::folder_groups(&t, 32 << 20, 100_000)));
+        let mut a = (*a).clone();
+        a.insights.extend(dupes::cards(&t, &idx, &app.vols[0].env));
+        let a = Arc::new(a);
+        app.vols[0].analysis = Some(a.clone());
+        app.vols[0].dupes = Some(Arc::new(idx));
+        (app, t, a)
+    }
+
+    /// Card and item index of the item labelled `label` in card `id`.
+    fn item_at(a: &insights::Analysis, id: &str, label: &str) -> (usize, usize) {
+        let ii = a.insights.iter().position(|i| i.id == id).unwrap_or_else(|| panic!("{id}"));
+        (ii, a.insights[ii].items.iter().position(|it| it.label == label).unwrap_or_else(|| panic!("{label}")))
     }
 
     #[test]
