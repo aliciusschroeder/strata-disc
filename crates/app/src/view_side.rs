@@ -3,7 +3,7 @@
 use crate::app::{Act, StrataApp};
 use crate::icons::{self, Icon};
 use crate::state::*;
-use crate::theme::{font, font_mono, font_semi, kind_color, with_alpha, Pal};
+use crate::theme::{age_mark, font, font_mono, font_semi, kind_fill, kind_mark, swatch_edge, with_alpha, Pal};
 use crate::view_center::display_name;
 use crate::widgets;
 use egui::{pos2, vec2, Align2, Color32, CornerRadius, Margin, Rect, Sense, Stroke, StrokeKind, Ui};
@@ -1040,12 +1040,12 @@ impl StrataApp {
             rayon::spawn(move || {
                 let nd = *t2.node(n);
                 let excl = if nd.flags & flags::VIRTUAL == 0 && n != t2.root && nd.alloc < (1u64 << 42) { Some(t2.exclusive_alloc(n)) } else { None };
-                let ages = if nd.is_dir() && nd.child_count > 0 { age_profile(&t2, n, now) } else { [0; 6] };
+                let ages = if nd.is_dir() && nd.child_count > 0 { age_profile(&t2, n, now) } else { [0; 7] };
                 let _ = tx.send(crate::app::Msg::DetailStats(key, excl, ages));
                 ctx.request_repaint();
             });
         }
-        let (excl, buckets) = if ready { self.details_cache.as_ref().map(|c| (c.1, c.2)).unwrap_or((None, [0; 6])) } else { (None, [0; 6]) };
+        let (excl, buckets) = if ready { self.details_cache.as_ref().map(|c| (c.1, c.2)).unwrap_or((None, [0; 7])) } else { (None, [0; 7]) };
         let parent_alloc = t.parent(n).map(|p| t.node(p).alloc).unwrap_or(0);
         let stats: Vec<(&str, String)> = vec![
             ("On disk", fmt::size(nd.alloc)),
@@ -1242,17 +1242,17 @@ impl StrataApp {
             for (i, b) in buckets.iter().enumerate() {
                 let w = br.width() * (*b as f32 / tot as f32);
                 if w >= 0.5 {
-                    ui.painter().rect_filled(Rect::from_min_size(pos2(x, br.min.y), vec2(w, br.height())), CornerRadius::ZERO, crate::treemap::AGE_LEGEND[i].1);
+                    ui.painter().rect_filled(Rect::from_min_size(pos2(x, br.min.y), vec2(w, br.height())), CornerRadius::ZERO, age_mark(i as u8, pal.dark));
                 }
                 x += w;
             }
             ui.add_space(4.0);
             ui.horizontal_wrapped(|ui| {
-                for (i, (label, c)) in crate::treemap::AGE_LEGEND.iter().enumerate() {
+                for (i, label) in crate::treemap::AGE_LABELS.iter().enumerate() {
                     if buckets[i] == 0 {
                         continue;
                     }
-                    widgets::dot_label(ui, *c, &format!("{label} {}", fmt::size(buckets[i])), 11.5, pal.text3);
+                    widgets::dot_label(ui, age_mark(i as u8, pal.dark), &format!("{label} {}", fmt::size(buckets[i])), 11.5, pal.text3);
                     ui.add_space(4.0);
                 }
             });
@@ -1306,12 +1306,13 @@ impl StrataApp {
                 ui.painter().rect_filled(r, CornerRadius::same(6), pal.hover);
             }
             let sw = Rect::from_min_size(pos2(r.min.x + 6.0, r.center().y - 6.0), vec2(12.0, 12.0));
-            ui.painter().rect_filled(sw, CornerRadius::same(3), kind_color(*k));
+            let fill = kind_fill(*k, pal.dark);
+            ui.painter().rect(sw, CornerRadius::same(3), fill, swatch_edge(fill, &pal), StrokeKind::Inside);
             ui.painter().text(pos2(r.min.x + 28.0, r.center().y - 1.0), Align2::LEFT_CENTER, k.label(), font(12.5), pal.text);
             let frac = *bytes as f32 / total as f32;
             let br = Rect::from_min_size(pos2(r.max.x - 190.0, r.center().y - 3.0), vec2(70.0, 6.0));
-            widgets::bar(ui.painter(), br, frac, kind_color(*k), pal.bar_bg);
-            ui.painter().text(pos2(r.max.x - 110.0, r.center().y), Align2::LEFT_CENTER, format!("{:.0}%", frac * 100.0), font(11.5), pal.text3);
+            widgets::bar(ui.painter(), br, frac, kind_mark(*k, pal.dark), pal.bar_bg);
+            ui.painter().text(pos2(r.max.x - 110.0, r.center().y), Align2::LEFT_CENTER, crate::view_center::share_text(frac as f64), font(11.5), pal.text3);
             ui.painter().text(pos2(r.max.x - 6.0, r.center().y), Align2::RIGHT_CENTER, fmt::size(*bytes), font_semi(12.5), pal.text);
             let resp = resp.on_hover_text(fmt::count_of(*count, "file", "files"));
             if resp.clicked() {
@@ -1664,31 +1665,22 @@ fn note(ui: &mut Ui, pal: &Pal, icon: Icon, text: &str) {
 
 /// Whether a node counts as one file in the Types and age figures: a WSL disk
 /// that was looked inside counts through its contents and its unused space.
-fn counts_as_file(nd: &strata_core::tree::Node) -> bool {
+pub(crate) fn counts_as_file(nd: &strata_core::tree::Node) -> bool {
     if nd.flags & flags::SLACK != 0 {
         return true;
     }
     !(nd.is_dir() || nd.flags & (flags::LINK_DUP | flags::VIRTUAL | flags::CONTAINER) != 0)
 }
 
-fn age_profile(t: &Tree, n: u32, now: u32) -> [u64; 6] {
-    let mut b = [0u64; 6];
+fn age_profile(t: &Tree, n: u32, now: u32) -> [u64; 7] {
+    let mut b = [0u64; 7];
     t.for_each_in(n, |id, nd| {
         if !counts_as_file(nd) {
             return;
         }
         // unused space inside a virtual disk is as old as the disk file
         let mtime = if nd.flags & flags::SLACK != 0 { t.parent(id).map(|p| t.node(p).mtime).unwrap_or(nd.mtime) } else { nd.mtime };
-        let d = now.saturating_sub(mtime) / 1440;
-        let i = match d {
-            0..=7 => 0,
-            8..=30 => 1,
-            31..=90 => 2,
-            91..=365 => 3,
-            366..=730 => 4,
-            _ => 5,
-        };
-        b[i] += nd.alloc;
+        b[strata_core::tree::age_bucket(mtime, now) as usize] += nd.alloc;
     });
     b
 }

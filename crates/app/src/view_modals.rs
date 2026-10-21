@@ -282,7 +282,7 @@ impl StrataApp {
                 ("Del, Shift+Del", "move to Recycle Bin / delete permanently"),
                 ("Ctrl+C", "copy the path"),
                 ("Ctrl+B", "show or hide the insights panel"),
-                ("Esc", "clear the search, the type filter or the extra selected items"),
+                ("Esc", "clear the search, the pinned color or the extra selected items"),
                 ("Click (treemap)", "select; click again to go one level deeper"),
                 ("Double-click (treemap)", "select the item under the pointer"),
                 ("Wheel (treemap)", "zoom in / out"),

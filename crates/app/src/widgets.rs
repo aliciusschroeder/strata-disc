@@ -162,8 +162,13 @@ pub fn bar(painter: &egui::Painter, rect: Rect, frac: f32, color: Color32, bg: C
 
 /// Segmented control. Returns the newly selected index if changed.
 pub fn segmented(ui: &mut Ui, pal: &Pal, items: &[&str], selected: usize) -> Option<usize> {
+    segmented_pad(ui, pal, items, selected, 24.0, None)
+}
+
+/// `segmented` with `pad` points around each label and a tooltip on every segment.
+pub fn segmented_pad(ui: &mut Ui, pal: &Pal, items: &[&str], selected: usize, pad: f32, tip: Option<&str>) -> Option<usize> {
     let font = font_semi(12.5);
-    let widths: Vec<f32> = items.iter().map(|t| ui.fonts_mut(|f| f.layout_no_wrap(t.to_string(), font.clone(), pal.text).size().x) + 24.0).collect();
+    let widths: Vec<f32> = items.iter().map(|t| ui.fonts_mut(|f| f.layout_no_wrap(t.to_string(), font.clone(), pal.text).size().x) + pad).collect();
     let total: f32 = widths.iter().sum::<f32>() + 6.0;
     let (rect, _) = ui.allocate_exact_size(vec2(total, 30.0), Sense::hover());
     ui.painter().rect_filled(rect, CornerRadius::same(8), pal.bar_bg);
@@ -175,8 +180,13 @@ pub fn segmented(ui: &mut Ui, pal: &Pal, items: &[&str], selected: usize) -> Opt
         if i != selected {
             resp = resp.on_hover_cursor(egui::CursorIcon::PointingHand);
         }
+        if let Some(t) = tip {
+            resp = resp.on_hover_text(t);
+        }
         if i == selected {
-            ui.painter().rect(r, CornerRadius::same(6), pal.raised, Stroke::new(1.0, pal.border_soft), StrokeKind::Inside);
+            // the dark theme's raised surface is too close to the track to tell
+            let on = if pal.dark { crate::theme::mix(pal.card_hover, Color32::WHITE, 0.07) } else { pal.raised };
+            ui.painter().rect(r, CornerRadius::same(6), on, Stroke::new(1.0, pal.border_soft), StrokeKind::Inside);
         } else if resp.hovered() {
             ui.painter().rect_filled(r, CornerRadius::same(6), pal.hover);
         }
