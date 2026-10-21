@@ -226,13 +226,7 @@ impl StrataApp {
                 if widgets::button(ui, &pal, Some(Icon::Copy), "Copy summary", 0, any).clicked() {
                     copy = true;
                 }
-                if widgets::button(ui, &pal, Some(Icon::Download), "Export diagnostics", 0, true)
-                    .on_hover_text(
-                        "Saves a JSON file for a bug report: every cleanup in detail (paths, sizes, errors), the app version, Windows version, \
-                         settings and WSL distro names. No passwords, tokens or environment variables.",
-                    )
-                    .clicked()
-                {
+                if widgets::button(ui, &pal, Some(Icon::Download), "Export diagnostics", 0, true).on_hover_text(cleanlog::DIAG_TIP).clicked() {
                     export = true;
                 }
                 ui.add_space((ui.available_width() - 70.0).max(0.0));
@@ -857,15 +851,29 @@ impl StrataApp {
     }
 
     fn settings_modal(&mut self, ctx: &egui::Context) {
+        use crate::cleanlog;
         let pal = self.pal;
         let mut close = false;
         let mut theme_changed = None;
         let mut rescan_insights = false;
+        let (mut export_diag, mut open_history, mut open_data) = (false, false, false);
+        // the latest cleanup, and why the history could not be read or written
+        let offset = cleanlog::utc_offset();
+        let last = self.cleanlog.runs().last().map(|r| {
+            let size = if r.total() > 0 { format!(" · {}", fmt::size(r.total())) } else { String::new() };
+            format!("Last cleanup: {} · {}{size}", cleanlog::when(r.started, offset), r.title)
+        });
+        let history_error = self.cleanlog.error.lock().clone();
+        let data_dir = crate::platform::data_dir();
+        // as tall as the window allows; the dialog grows to it (an area only grows
+        // when its content overflows, which a scroll area never does by itself)
+        let body_h = (ctx.content_rect().height() - 140.0).max(260.0);
         let modal = egui::Modal::new(egui::Id::unique("settings-modal"))
             .backdrop_color(Color32::from_black_alpha(if pal.dark { 140 } else { 80 }))
             .frame(egui::Frame::new().fill(pal.raised).stroke(Stroke::new(1.0, pal.border)).corner_radius(CornerRadius::same(14)).inner_margin(Margin::same(20)));
         let resp = modal.show(ctx, |ui| {
-            ui.set_width(520.0);
+            // the WSL row and the scroll bar fit
+            ui.set_width(580.0);
             ui.horizontal(|ui| {
                 ui.label(egui::RichText::new("Settings").font(font_semi(18.0)).color(pal.text));
                 ui.add_space(ui.available_width() - 30.0);
@@ -874,85 +882,103 @@ impl StrataApp {
                 }
             });
             ui.add_space(8.0);
-            let s = &mut self.settings;
-            section(ui, &pal, "Appearance");
-            ui.horizontal(|ui| {
-                ui.label(egui::RichText::new("Theme").font(font(13.0)));
-                ui.add_space(20.0);
-                for (t, l) in [(ThemeChoice::System, "System"), (ThemeChoice::Dark, "Dark"), (ThemeChoice::Light, "Light")] {
-                    if widgets::radio(ui, &pal, s.theme == t, l, 13.0).clicked() && s.theme != t {
-                        s.theme = t;
-                        theme_changed = Some(t);
+            egui::ScrollArea::vertical().id_salt("settings-body").max_height(body_h).min_scrolled_height(body_h).auto_shrink([false, true]).show(ui, |ui| {
+                // room for the scroll bar on the right
+                ui.set_max_width(ui.available_width() - 14.0);
+                let s = &mut self.settings;
+                section(ui, &pal, "Appearance");
+                ui.horizontal(|ui| {
+                    ui.label(egui::RichText::new("Theme").font(font(13.0)));
+                    ui.add_space(20.0);
+                    for (t, l) in [(ThemeChoice::System, "System"), (ThemeChoice::Dark, "Dark"), (ThemeChoice::Light, "Light")] {
+                        if widgets::radio(ui, &pal, s.theme == t, l, 13.0).clicked() && s.theme != t {
+                            s.theme = t;
+                            theme_changed = Some(t);
+                        }
+                        ui.add_space(8.0);
                     }
-                    ui.add_space(8.0);
-                }
-            });
-            widgets::check_row(ui, &pal, &mut s.show_free, "Show free space in the treemap", 13.0);
-            section(ui, &pal, "Scanning");
-            widgets::check_row(ui, &pal, &mut s.scan_on_start, "Scan all fixed drives on startup", 13.0);
-            widgets::check_row(ui, &pal, &mut s.ask_admin, "Ask for administrator rights at startup (raw MFT scan, ~10× faster)", 13.0);
-            widgets::check_row(ui, &pal, &mut s.wsl_auto, "Look inside running WSL distros automatically", 13.0);
-            widgets::check_row(ui, &pal, &mut s.wsl_start_stopped, "Also start stopped distros to scan them", 13.0);
-            section(ui, &pal, "Cleaning");
-            widgets::check_row(ui, &pal, &mut s.permanent_default, "Deletes from the tree, treemap and search skip the Recycle Bin", 13.0);
-            ui.label(
-                egui::RichText::new("Cleaning caches and temp files from Insights deletes permanently by default, since recycling them frees nothing.")
-                    .font(font(11.5))
-                    .color(pal.text3),
-            );
-            ui.horizontal(|ui| {
-                ui.label(egui::RichText::new("Hide insights smaller than").font(font(13.0)));
-                let r = ui.add(egui::DragValue::new(&mut s.min_insight_mb).range(1..=10_000).suffix(" MB"));
-                if r.changed() {
-                    rescan_insights = true;
-                }
-            });
-            ui.horizontal(|ui| {
-                ui.label(egui::RichText::new("WSL items in insights").font(font(13.0)));
-                ui.add_space(12.0);
-                for (m, l) in [(WslCards::Separate, "Separate cards per distro"), (WslCards::Merged, "Together with Windows items")] {
-                    if widgets::radio(ui, &pal, s.wsl_cards == m, l, 13.0).clicked() && s.wsl_cards != m {
-                        s.wsl_cards = m;
+                });
+                widgets::check_row(ui, &pal, &mut s.show_free, "Show free space in the treemap", 13.0);
+                section(ui, &pal, "Scanning");
+                widgets::check_row(ui, &pal, &mut s.scan_on_start, "Scan all fixed drives on startup", 13.0);
+                widgets::check_row(ui, &pal, &mut s.ask_admin, "Ask for administrator rights at startup (raw MFT scan, ~10× faster)", 13.0);
+                widgets::check_row(ui, &pal, &mut s.wsl_auto, "Look inside running WSL distros automatically", 13.0);
+                widgets::check_row(ui, &pal, &mut s.wsl_start_stopped, "Also start stopped distros to scan them", 13.0);
+                section(ui, &pal, "Cleaning");
+                widgets::check_row(ui, &pal, &mut s.permanent_default, "Deletes from the tree, treemap and search skip the Recycle Bin", 13.0);
+                ui.label(
+                    egui::RichText::new("Cleaning caches and temp files from Insights deletes permanently by default, since recycling them frees nothing.")
+                        .font(font(11.5))
+                        .color(pal.text3),
+                );
+                ui.horizontal(|ui| {
+                    ui.label(egui::RichText::new("Hide insights smaller than").font(font(13.0)));
+                    let r = ui.add(egui::DragValue::new(&mut s.min_insight_mb).range(1..=10_000).suffix(" MB"));
+                    if r.changed() {
                         rescan_insights = true;
                     }
-                    ui.add_space(8.0);
-                }
-            });
-            if !s.excluded.is_empty() {
-                ui.add_space(4.0);
-                ui.label(egui::RichText::new("Excluded from insights").font(font_semi(12.5)).color(pal.text2));
-                let mut remove = None;
-                for (i, e) in s.excluded.iter().enumerate() {
-                    ui.horizontal(|ui| {
-                        ui.label(egui::RichText::new(e).font(font_mono(12.0)).color(pal.text2));
-                        if ui.small_button("Remove").clicked() {
-                            remove = Some(i);
+                });
+                ui.horizontal(|ui| {
+                    ui.label(egui::RichText::new("WSL items in insights").font(font(13.0)));
+                    ui.add_space(12.0);
+                    for (m, l) in [(WslCards::Separate, "Separate cards per distro"), (WslCards::Merged, "Together with Windows items")] {
+                        if widgets::radio(ui, &pal, s.wsl_cards == m, l, 13.0).clicked() && s.wsl_cards != m {
+                            s.wsl_cards = m;
+                            rescan_insights = true;
                         }
-                    });
+                        ui.add_space(8.0);
+                    }
+                });
+                if !s.excluded.is_empty() {
+                    ui.add_space(4.0);
+                    ui.label(egui::RichText::new("Excluded from insights").font(font_semi(12.5)).color(pal.text2));
+                    let mut remove = None;
+                    for (i, e) in s.excluded.iter().enumerate() {
+                        ui.horizontal(|ui| {
+                            ui.label(egui::RichText::new(e).font(font_mono(12.0)).color(pal.text2));
+                            if ui.small_button("Remove").clicked() {
+                                remove = Some(i);
+                            }
+                        });
+                    }
+                    if let Some(i) = remove {
+                        s.excluded.remove(i);
+                        rescan_insights = true;
+                    }
                 }
-                if let Some(i) = remove {
-                    s.excluded.remove(i);
-                    rescan_insights = true;
+                section(ui, &pal, "Diagnostics");
+                ui.horizontal(|ui| {
+                    if widgets::button(ui, &pal, Some(Icon::Download), "Export diagnostics", 0, true).on_hover_text(cleanlog::DIAG_TIP).clicked() {
+                        export_diag = true;
+                    }
+                    if widgets::button(ui, &pal, Some(Icon::History), "Cleanup history…", 0, true).clicked() {
+                        open_history = true;
+                    }
+                    if widgets::button(ui, &pal, Some(Icon::Folder), "Open data folder", 0, true).on_hover_text(data_dir.display().to_string()).clicked() {
+                        open_data = true;
+                    }
+                });
+                ui.add_space(4.0);
+                // no runs because the file could not be read is not "none yet"
+                if let Some(l) = last.as_deref().or(history_error.is_none().then_some("No cleanups recorded yet.")) {
+                    ui.label(egui::RichText::new(l).font(font(12.0)).color(pal.text3));
                 }
-            }
-            if widgets::button(ui, &pal, Some(Icon::History), "Cleanup history…", 0, true).clicked() {
-                // in place of Settings, which come back when it closes (a modal over a modal goes under)
-                close = true;
-                self.cleanlog.show(false);
-                self.cleanlog.from_settings = true;
-            }
-            section(ui, &pal, "About");
-            ui.label(egui::RichText::new(format!("Strata {} · fonts: {} / {}", env!("CARGO_PKG_VERSION"), self.fonts.ui, self.fonts.mono)).font(font(12.0)).color(pal.text3));
-            ui.label(egui::RichText::new(format!("Data: {}", crate::platform::data_dir().display())).font(font(12.0)).color(pal.text3));
-            ui.label(
-                egui::RichText::new(format!(
-                    "WSL helper: {} embedded · {}",
-                    fmt::size(crate::platform::HELPER.len() as u64),
-                    if self.elevated { "running as administrator" } else { "standard user" }
-                ))
-                .font(font(12.0))
-                .color(pal.text3),
-            );
+                if let Some(e) = &history_error {
+                    ui.add(egui::Label::new(egui::RichText::new(e).font(font(11.5)).color(pal.review)).wrap());
+                }
+                section(ui, &pal, "About");
+                ui.label(egui::RichText::new(format!("Strata {} · fonts: {} / {}", env!("CARGO_PKG_VERSION"), self.fonts.ui, self.fonts.mono)).font(font(12.0)).color(pal.text3));
+                ui.label(egui::RichText::new(format!("Data: {}", data_dir.display())).font(font(12.0)).color(pal.text3));
+                ui.label(
+                    egui::RichText::new(format!(
+                        "WSL helper: {} embedded · {}",
+                        fmt::size(crate::platform::HELPER.len() as u64),
+                        if self.elevated { "running as administrator" } else { "standard user" }
+                    ))
+                    .font(font(12.0))
+                    .color(pal.text3),
+                );
+            });
         });
         if resp.should_close() {
             close = true;
@@ -971,6 +997,22 @@ impl StrataApp {
                     self.run_analysis(i);
                 }
             }
+        }
+        if export_diag {
+            self.export_diagnostics();
+        }
+        if open_data {
+            // there before anything was saved too; real in demo mode as well
+            match std::fs::create_dir_all(&data_dir) {
+                Ok(()) => crate::platform::open_path(&data_dir.to_string_lossy()),
+                Err(e) => self.toast(format!("Could not open the data folder: {e}"), false),
+            }
+        }
+        if open_history {
+            // in place of Settings, which come back when it closes (a modal over a modal goes under)
+            close = true;
+            self.cleanlog.show(false);
+            self.cleanlog.from_settings = true;
         }
         if close {
             self.show_settings = false;

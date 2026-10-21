@@ -2,11 +2,16 @@
 
 ## Unreleased
 
+### Added
+
+- Settings › Diagnostics: export the diagnostics file, open the cleanup history or the data folder, and see the last cleanup, also before anything was cleaned.
+- The diagnostics file tells Windows 11 from Windows 10 and lists each volume's scan time, files and nodes.
+
 ### Fixed
 
 - Scans without administrator rights go into OneDrive and other cloud-synced folders instead of leaving them empty.
 - Insight items that share a place, such as Docker's prune and compact steps, can be ticked one by one.
-- The keyboard list and the cleanup history use the window's height instead of a fixed one.
+- Settings scroll when the window is short; the keyboard list and the cleanup history use the window's height instead of a fixed one.
 
 ## [1.1.0] - 2026-10-21
 
