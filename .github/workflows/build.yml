@@ -16,7 +16,7 @@ jobs:
     outputs:
       version: ${{ steps.version.outputs.version }}
     steps:
-      - uses: actions/checkout@v5
+      - uses: actions/checkout@v7
       - uses: dtolnay/rust-toolchain@stable
         with:
           targets: x86_64-unknown-linux-musl, x86_64-pc-windows-gnu
@@ -36,7 +36,7 @@ jobs:
           cp target/x86_64-pc-windows-gnu/release/strata.exe dist/
           cd dist && sha256sum strata.exe > strata.exe.sha256
 
-      - uses: actions/upload-artifact@v4
+      - uses: actions/upload-artifact@v7
         with:
           name: strata-${{ steps.version.outputs.version }}-windows-x64
           path: dist/
