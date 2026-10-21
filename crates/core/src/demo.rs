@@ -36,6 +36,8 @@ struct B {
     linux: bool,
     next_key: u64,
     dirs: rustc_hash::FxHashMap<(u32, String), u32>,
+    /// The key of each file linked so far: one per file, as a scan gives.
+    links: rustc_hash::FxHashMap<u32, u64>,
 }
 
 impl B {
@@ -103,9 +105,18 @@ impl B {
         self.next_key += 1;
         self.next_key
     }
+    /// Links `b` to file `a`: a file linked into several places is one ring
+    /// of all its links, so deleting some of them frees nothing.
     fn link(&mut self, a: u32, b: u32) {
-        let k = self.key();
-        self.b.link_keys.push((a, k));
+        let k = match self.links.get(&a) {
+            Some(&k) => k,
+            None => {
+                let k = self.key();
+                self.links.insert(a, k);
+                self.b.link_keys.push((a, k));
+                k
+            }
+        };
         self.b.link_keys.push((b, k));
         self.b.nodes[a as usize].flags |= flags::HARDLINK;
         self.b.nodes[b as usize].flags |= flags::HARDLINK;
@@ -113,7 +124,7 @@ impl B {
 }
 
 fn win_tree(seed: u64) -> (Tree, u32, u32) {
-    let mut s = B { b: TreeBuilder::new(true), r: Rng(seed | 1), linux: false, next_key: 1 << 40, dirs: Default::default() };
+    let mut s = B { b: TreeBuilder::new(true), r: Rng(seed | 1), linux: false, next_key: 1 << 40, dirs: Default::default(), links: Default::default() };
     let root = s.b.push(NONE, "C:", flags::DIR | flags::FS_ROOT, 0, 0, NOW);
     s.b.root = root;
     let sysf = flags::SYSTEM | flags::HIDDEN;
@@ -506,12 +517,14 @@ fn win_tree(seed: u64) -> (Tree, u32, u32) {
     s.many(pexp, 1200, &["jpg", "heic", "dng"], 2 * MB, 40 * MB, (500, 520));
     let docs = s.dir(home, "Documents");
     s.many(docs, 400, &["pdf", "docx", "xlsx", "md"], 10_000, 20 * MB, (5, 1500));
+    // marked offline (attrib +O) but its data is still here
+    s.fl(docs, "Tax return 2019.zip", 48 * MB, 1900, flags::OFFLINE);
     // OneDrive with cloud placeholders
     let od = s.dir(home, "OneDrive");
     let odd = s.dir(od, "Archive");
     for i in 0..300 {
         let sz = s.r.range(MB, 200 * MB);
-        s.fl(odd, &format!("scan_{i:04}.pdf"), sz, 800, flags::CLOUD);
+        s.fl(odd, &format!("scan_{i:04}.pdf"), sz, 800, flags::CLOUD | flags::OFFLINE);
     }
     let odl = s.dir(od, "Work");
     s.many(odl, 150, &["pptx", "xlsx", "pdf"], MB, 80 * MB, (30, 600));
@@ -522,6 +535,18 @@ fn win_tree(seed: u64) -> (Tree, u32, u32) {
     s.pkgtree(ti, 1500 * MB, 40, &["py", "so", "cubin", "json"], (5, 80), 2);
     let gr = s.dir(temp, "gradio");
     s.many(gr, 200, &["png", "wav", "mp4"], 100_000, 20 * MB, (10, 200));
+    // WSL's crash dumps of Linux programs (older than a week: Temp's age sweep holds them too)
+    let wc = s.dir(temp, "wsl-crashes");
+    for (name, mb, age) in [
+        ("wsl-crash-1759322400-4127-_usr_share_code_code-11.dmp", 2300u64, 9u32),
+        ("wsl-crash-1758112800-2981-_usr_bin_rg-6.dmp", 1650, 23),
+        ("wsl-crash-1756557600-198-_usr_bin_weston-11.dmp", 640, 41),
+    ] {
+        s.fl(wc, name, mb * MB, age, 0);
+    }
+    let uwer = s.path(local, "Microsoft\\Windows\\WER\\ReportArchive\\AppCrash_blender.exe_6f2c41d8e0a7b3c5");
+    s.fl(uwer, "memory.hdmp", 310 * MB, 64, 0);
+    s.fl(uwer, "Report.wer", 24 * 1024, 64, 0);
     let pip = s.path(local, "pip\\cache\\http-v2");
     s.pkgtree(pip, 3 * GB, 50, &["", "body"], (5, 500), 2);
     let docker_disk = s.path(local, "Docker\\wsl\\disk");
@@ -575,6 +600,18 @@ fn win_tree(seed: u64) -> (Tree, u32, u32) {
             s.many(vsix, 40, &[""], 2 * MB, 60 * MB, (2, 200));
         }
     }
+    // duplicates (fixed sizes and dates, no random draws, so nothing above moves): a
+    // second ISO (a third is in WSL), a thesis backed up whole and one recording of it,
+    // also shared from OneDrive (kept on this device: synced, the copy cleaning keeps)
+    let isos = s.path(home, "Documents\\ISOs");
+    s.fl(isos, "ubuntu-24.04.2-desktop-amd64.iso", (6.1 * GB as f64) as u64, 420, 0);
+    let th = s.path(home, "Documents\\Thesis 2023");
+    thesis(&mut s, th);
+    let th = s.path(home, "Documents\\Backup\\Thesis 2023");
+    thesis(&mut s, th);
+    s.fl(dl, "interview-01.wav", 182 * MB, 650, 0);
+    let odr = s.dir(od, "Recordings");
+    s.fl(odr, "interview-01.wav", 182 * MB, 400, flags::REPARSE | flags::SYNCED);
     let t = s.b.finalize(TreeInfo {
         label: "C:".into(),
         root_path: "C:\\".into(),
@@ -591,8 +628,23 @@ fn win_tree(seed: u64) -> (Tree, u32, u32) {
     (t, vhdx, 0)
 }
 
+/// A thesis folder with fixed contents (two copies make a duplicate folder).
+fn thesis(s: &mut B, d: u32) {
+    let iv = s.dir(d, "interviews");
+    for (i, mb) in [182u64, 164, 201].into_iter().enumerate() {
+        s.fl(iv, &format!("interview-0{}.wav", i + 1), mb * MB, 650, 0);
+    }
+    s.fl(d, "survey-data.parquet", 48 * MB, 650, 0);
+    s.fl(d, "thesis.docx", 4 * MB, 650, 0);
+    s.fl(d, "thesis.pdf", 7 * MB, 650, 0);
+    let fig = s.dir(d, "figures");
+    for i in 0..24u64 {
+        s.fl(fig, &format!("fig{i:02}.png"), 150_000 + i * 9_000, 650, 0);
+    }
+}
+
 fn linux_tree(seed: u64) -> (TreeBuilder, HelperInfo) {
-    let mut s = B { b: TreeBuilder::new(false), r: Rng(seed.wrapping_mul(7) | 1), linux: true, next_key: 1 << 50, dirs: Default::default() };
+    let mut s = B { b: TreeBuilder::new(false), r: Rng(seed.wrapping_mul(7) | 1), linux: true, next_key: 1 << 50, dirs: Default::default(), links: Default::default() };
     let root = s.b.push(NONE, "/", flags::DIR | flags::FS_ROOT, 0, 4096, NOW);
     s.b.root = root;
     let usr = s.dir(root, "usr");
@@ -707,6 +759,9 @@ fn linux_tree(seed: u64) -> (TreeBuilder, HelperInfo) {
     s.many(tr, 30, &["zip", "tar", "log"], MB, 300 * MB, (10, 200));
     let rt = s.dir(root, "root");
     s.many(rt, 10, &["log", "sh"], 100, 50_000, (10, 300));
+    // the third copy of the ISO in Windows' Downloads and Documents
+    let isos = s.path(home, "isos");
+    s.fl(isos, "ubuntu-24.04.2-desktop-amd64.iso", (6.1 * GB as f64) as u64, 30, 0);
     let files_alloc: u64 = s.b.nodes.iter().map(|n| n.alloc).sum();
     let used = files_alloc + 1900 * MB;
     let total = 1024 * GB;
@@ -1020,5 +1075,22 @@ mod tests {
         let disk = again.resolve(&env.wsl[0].vhdx).unwrap();
         let inside: u64 = again.children(disk).iter().map(|&c| again.node(c)).filter(|c| c.flags & flags::DELETED == 0).map(|c| c.alloc).sum();
         assert_eq!(inside, again.node(disk).alloc);
+    }
+
+    #[test]
+    fn a_file_linked_into_several_places_is_freed_with_its_last_link() {
+        let (mut t, _) = super::build(42);
+        let cache = t.resolve("C:\\Users\\sam\\AppData\\Local\\uv\\cache").unwrap();
+        let envs = ["vision-lab", "pose-coach", "pdf-pipeline", "voice-agent", "wakeword-satellite", "photogrammetry-rack"];
+        let envs: Vec<u32> = envs.iter().map(|p| t.resolve(&format!("C:\\Users\\sam\\code\\{p}\\.venv")).unwrap()).collect();
+        let (cache_alone, alone): (u64, Vec<u64>) = (t.exclusive_alloc(cache), envs.iter().map(|&v| t.exclusive_alloc(v)).collect());
+        // the torch libraries of the cache are in every environment: they go
+        // with the last of their links, whichever that is
+        let mut got = t.remove_subtree(cache);
+        for &v in &envs[1..] {
+            got += t.remove_subtree(v);
+        }
+        assert_eq!(got, cache_alone + alone[1..].iter().sum::<u64>());
+        assert_eq!(t.remove_subtree(envs[0]), alone[0] + 3100 * super::MB);
     }
 }

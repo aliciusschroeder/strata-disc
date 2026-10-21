@@ -144,6 +144,9 @@ fn main() {
     let s = Instant::now();
     let g = strata_core::dupes::size_groups(&demo, 32 << 20, 6000);
     println!("dupes::size_groups: {:.1} ms groups={}", ms(s), g.len());
+    let s = Instant::now();
+    let fg = strata_core::dupes::folder_groups(&demo, 32 << 20, 100_000);
+    println!("dupes::folder_groups: {:.1} ms groups={}", ms(s), fg.len());
 
     ui_costs("demo", &demo);
     {

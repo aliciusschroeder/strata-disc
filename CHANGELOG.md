@@ -13,12 +13,43 @@
 - Rescanning Docker's data disk reads Docker's figures again; the toast tells what a prune freed inside the disk.
 - Demo mode: a rescan shows what disk compaction, DISM's component cleanup, `uv cache prune` and `conda clean` would have freed, and the cleanup dialog offers it after those commands only.
 - Folder, drive and system reports (right-click menu, drive tab menu, Settings › Diagnostics), saved to `%LOCALAPPDATA%\Strata`. Each is a JSON inventory of file types per extension, the rules that matched, and the large folders and frequent folder names Strata cannot identify yet, to help it recognize more. User names and account SIDs in paths are replaced unless turned off.
+- Insight cards: Ctrl+click and Shift+click select several items, and the right-click menu excludes all selected ones from insights at once (also for a multi-selection in the tree), or all the rows you ticked (not the analysis' default ticks); Esc clears the selection. The exclusion list in Settings scrolls and keeps Remove in reach for long paths.
+- Duplicate folders card: folders whose whole contents are identical, confirmed by the hashes of every file, with model repos stored on both Windows and WSL. Their files are not listed again under Duplicate files.
+- Duplicates show every copy: in the row hover, in the treemap hover (also for a file inside a duplicate folder), in the Details tab and in the clean dialog with its path (whole in the hover), size, date and drive or distro. The clean dialog ticks copies one by one, so 1 or 2 of 3 can go; the copy kept by default is marked, copies inside a duplicate folder or not deletable from there are listed without a tick, and a plan that would leave no copy of a set (every copy ticked or inside a ticked folder) does not run.
+- `--bench-delete DIR [FILES]` (with `--threads N` and `--like SRC`) times deleting a node_modules-like folder with std, the 1.1 way and the current way.
+- Cleanup progress names how many more items are being deleted along with the one shown.
+- Demo machine: the thesis recording also has a copy synced by OneDrive, the one cleaning keeps, marked synced in the row hover and the clean dialog.
+- Crash dumps & error reports covers WSL's crash dumps (`%TEMP%\wsl-crashes`), crash dumps of Windows services and per-user error reports (previously under Temporary files).
+
+### Changed
+
+- One duplicate item per file or folder, naming the places of its copies ("3 copies · ISOs, Ubuntu-24.04 isos, Downloads") instead of one item per extra copy. The insight size threshold weighs each by what cleaning it frees, small ones together as on every card.
+- Card summaries in a folder scope list only the item names that fit whole, with a count of the rest. Duplicate cards there count the copies in the folder ("3 copies here, 1 kept"), size each item by the copies deleted there (a copy kept there still shows: "1 copy here, kept"), and Clean selected ticks only those; a file whose copies there are all inside duplicate folders is left to the Duplicate folders card.
+- Copies of a duplicate hard linked elsewhere, which free nothing, are never ticked by default.
+- Ctrl+click on a selected row clears its highlight, as in Explorer, and Del leaves that row out.
+- The duplicate hash cache is written only when it changed; when full it keeps the hashes in use instead of starting over.
 
 ### Fixed
-
-- Scans without administrator rights go into OneDrive and other cloud-synced folders instead of leaving them empty.
+- Excluding an item from insights hides it in every card: Largest files, cold data, Downloads, model caches, toolchains, system and WSL cards refill or drop it. A duplicate leaves when one of its copies is excluded; a copy inside an excluded folder is kept and the other copies are still offered.
+- Duplicate folders as big as the folder around them (an archive extracted twice with one folder inside, plus a third copy of that folder) are counted once, and cleaning no longer empties the copy it keeps.
+- A model repo that one hub holds only part of is one duplicate item, not two with the same name; a copy two sets share no longer blocks a cleanup.
+- Duplicates were not shown when a cleanup ran during the first search after a scan.
+- An error inside a deleted folder names the file or folder that stayed, and how many more did.
+- A permanently deleted item that is still there afterwards, although the file system accepted the delete (seen under Wine), is reported as not removed instead of cleaned. A new folder or file an app makes at the same path right away does not count.
+- Copy path, Copy Linux path (now also in the Details panel), Copy command and Ctrl+C reach the Windows clipboard; text copied in other programs pastes into the search box.
+- "Hide insights smaller than" applies to every item of every card, special checks and duplicates included: an item below it is hidden unless the small ones on its side of the card (Windows, each WSL distro) add up to it, a card left without items is hidden, and the Insights list says how many items it hid. Good to know cards always show in full.
+- Only online-only files are marked as cloud placeholders. Programs and files written through WSL (both carry extended attributes) are no longer marked and are included in duplicate search; OneDrive files and folders kept on this device show as local, and of duplicate files the synced copy is the one kept. Files a program only marked offline show an "offline attribute" pill instead.
+- Scans without administrator rights look inside OneDrive and other cloud-synced folders instead of showing them empty, except folders whose listing the provider has not fetched yet.
+- Growth card: a WSL distro looked inside in only one of the two scans compared is left out of the comparison, with a note and a link to look inside it, instead of showing its disk growing and shrinking by the same amount and all its folders as new.
+- Growth card: what one of the two scans could not read is no longer shown as growth or a saving. The headline is the drive's used space as Windows reports it, folders only one scan could open are left out with a note, and the files directly in the drive root (hiberfil.sys, pagefile.sys) have one row instead of a "C:\" row offsetting a folder.
+- Growth card: no change is listed twice (a download inside WSL is one row, not one for its folder and one for the disk file), rows inside WSL name their distro, and without a net change worth naming the headline reads "Largest changes in the last …" instead of "+0 B".
+- Demo machine: a file hard-linked into several places (the uv cache's libraries in each Python environment) is one file with all its links, so a cleanup that keeps one of them no longer counts it toward the free space and the growth card.
 - Insight items that share a place, such as Docker's prune and compact steps, can be ticked one by one.
 - Settings scroll when the window is short; the keyboard list and the cleanup history use the window's height instead of a fixed one.
+
+### Performance
+
+- Permanent deletes empty every folder of an item in parallel, and the next item begins as the one before nears its end instead of after it; small items go together. Each file is opened once, by name inside its open folder. A stop takes effect within moments and leaves only the items under way part-deleted.
 
 ## [1.1.0] - 2026-10-21
 

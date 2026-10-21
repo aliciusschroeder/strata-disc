@@ -14,18 +14,9 @@ use windows_sys::Win32::Storage::FileSystem::{
     FILE_INFO_BY_HANDLE_CLASS, FILE_LIST_DIRECTORY, FILE_READ_ATTRIBUTES, FILE_SHARE_DELETE, FILE_SHARE_READ, FILE_SHARE_WRITE, FILE_STANDARD_INFO, OPEN_EXISTING,
 };
 
-pub const ATTR_READONLY: u32 = 0x1;
-pub const ATTR_HIDDEN: u32 = 0x2;
-pub const ATTR_SYSTEM: u32 = 0x4;
+pub use crate::ntfs::{ATTR_COMPRESSED, ATTR_ENCRYPTED, ATTR_HIDDEN, ATTR_OFFLINE, ATTR_PINNED, ATTR_READONLY, ATTR_RECALL_ON_DATA_ACCESS, ATTR_REPARSE, ATTR_SPARSE, ATTR_SYSTEM};
+/// Enumeration only: on disk NTFS marks directories in the record header.
 pub const ATTR_DIRECTORY: u32 = 0x10;
-pub const ATTR_SPARSE: u32 = 0x200;
-pub const ATTR_REPARSE: u32 = 0x400;
-pub const ATTR_COMPRESSED: u32 = 0x800;
-pub const ATTR_OFFLINE: u32 = 0x1000;
-pub const ATTR_ENCRYPTED: u32 = 0x4000;
-pub const ATTR_RECALL_ON_OPEN: u32 = 0x40000;
-pub const ATTR_PINNED: u32 = 0x80000;
-pub const ATTR_RECALL_ON_DATA_ACCESS: u32 = 0x400000;
 
 pub struct WinFs {
     /// Track file ids so hard links inside the scanned area are counted once.
@@ -59,7 +50,8 @@ unsafe fn raw_extd<'a>(p: *const u8) -> Raw<'a> {
     Raw {
         next: i.NextEntryOffset,
         attr: i.FileAttributes,
-        tag: i.ReparsePointTag,
+        // only meaningful on reparse points
+        tag: if i.FileAttributes & ATTR_REPARSE != 0 { i.ReparsePointTag } else { 0 },
         mtime: i.LastWriteTime,
         size: i.EndOfFile,
         alloc: i.AllocationSize,
@@ -108,42 +100,7 @@ thread_local! {
 }
 
 pub fn attr_flags(attr: u32, reparse_tag: u32) -> u32 {
-    let mut f = 0;
-    if attr & ATTR_DIRECTORY != 0 {
-        f |= flags::DIR;
-    }
-    if attr & ATTR_HIDDEN != 0 {
-        f |= flags::HIDDEN;
-    }
-    if attr & ATTR_SYSTEM != 0 {
-        f |= flags::SYSTEM;
-    }
-    if attr & ATTR_READONLY != 0 {
-        f |= flags::READONLY;
-    }
-    if attr & ATTR_COMPRESSED != 0 {
-        f |= flags::COMPRESSED;
-    }
-    if attr & ATTR_SPARSE != 0 {
-        f |= flags::SPARSE;
-    }
-    if attr & ATTR_ENCRYPTED != 0 {
-        f |= flags::ENCRYPTED;
-    }
-    if attr & ATTR_OFFLINE != 0 {
-        f |= flags::OFFLINE | flags::CLOUD;
-    }
-    if attr & (ATTR_RECALL_ON_DATA_ACCESS | ATTR_RECALL_ON_OPEN) != 0 {
-        f |= flags::CLOUD;
-    }
-    if attr & ATTR_PINNED != 0 {
-        f |= flags::PINNED;
-    }
-    if attr & ATTR_REPARSE != 0 {
-        f |= flags::REPARSE;
-        f |= crate::ntfs::reparse_flags(reparse_tag);
-    }
-    f
+    crate::ntfs::attr_flags(attr, reparse_tag) | if attr & ATTR_DIRECTORY != 0 { flags::DIR } else { 0 }
 }
 
 impl Backend for WinFs {
@@ -204,8 +161,8 @@ impl Backend for WinFs {
                         e.flags = attr_flags(info.attr, info.tag);
                         e.mtime = filetime_to_minutes(info.mtime.max(0) as u64);
                         if e.flags & flags::DIR != 0 {
-                            // Never follow junctions / symlinks / mount points; cloud folders hold their files.
-                            e.descend = info.attr & ATTR_REPARSE == 0 || crate::ntfs::reparse_descends(info.tag);
+                            // never links; cloud folders hold their own files (see ntfs::descends)
+                            e.descend = crate::ntfs::descends(info.attr, info.tag);
                         } else {
                             e.size = info.size.max(0) as u64;
                             e.alloc = info.alloc.max(0) as u64;
@@ -275,7 +232,7 @@ pub fn stat_entry(path: &WidePath, dedupe_links: bool) -> Option<Entry> {
     let (basic, std_info) = (basic?, std_info?);
     let mut e = Entry { flags: attr_flags(basic.FileAttributes, tag), mtime: filetime_to_minutes(basic.LastWriteTime.max(0) as u64), ..Default::default() };
     if e.flags & flags::DIR != 0 {
-        e.descend = basic.FileAttributes & ATTR_REPARSE == 0 || crate::ntfs::reparse_descends(tag);
+        e.descend = crate::ntfs::descends(basic.FileAttributes, tag);
     } else {
         e.size = std_info.EndOfFile.max(0) as u64;
         e.alloc = std_info.AllocationSize.max(0) as u64;
