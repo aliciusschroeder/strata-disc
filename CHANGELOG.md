@@ -1,5 +1,11 @@
 # Changelog
 
+## Unreleased
+
+### Fixed
+
+- Copy path, Copy Linux path (now also in the Details panel), Copy command and Ctrl+C reach the Windows clipboard; text copied in other programs pastes into the search box.
+
 ## [1.1.0] - 2026-10-21
 
 ### Added
