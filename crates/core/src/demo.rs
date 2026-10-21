@@ -736,6 +736,11 @@ fn linux_tree(seed: u64) -> (TreeBuilder, HelperInfo) {
     (s.b, info)
 }
 
+/// Used space no file accounts for, as a real scan without full access shows it.
+fn add_unaccounted(t: &mut Tree) {
+    t.add_virtual_child(t.root, "Unaccounted space", flags::UNACCOUNTED, 0, 9 * GB);
+}
+
 /// Builds the demo C: drive with a grafted Ubuntu disk, and a matching Env.
 pub fn build(seed: u64) -> (Tree, Env) {
     let (mut t, vhdx, _) = win_tree(seed);
@@ -743,6 +748,7 @@ pub fn build(seed: u64) -> (Tree, Env) {
     let vhdx_alloc = t.node(vhdx).alloc;
     let inner = crate::wsl::wrap_for_graft(lb, &info, vhdx_alloc, "Ubuntu-24.04");
     t.graft(vhdx, &inner, "Ubuntu-24.04");
+    add_unaccounted(&mut t);
     let used = t.used();
     t.info.free_bytes = t.info.total_bytes.saturating_sub(used);
     t.add_virtual_child(t.root, "Free space", flags::FREE, 0, t.info.free_bytes);
@@ -802,6 +808,7 @@ pub fn scan_parts(seed: u64) -> (Tree, Tree) {
     let (mut t, vhdx, _) = win_tree(seed);
     let (lb, info) = linux_tree(seed);
     let inner = crate::wsl::wrap_for_graft(lb, &info, t.node(vhdx).alloc, "Ubuntu-24.04");
+    add_unaccounted(&mut t);
     t.info.free_bytes = t.info.total_bytes.saturating_sub(t.used());
     t.add_virtual_child(t.root, "Free space", flags::FREE, 0, t.info.free_bytes);
     (t, inner)
