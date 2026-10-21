@@ -1876,7 +1876,7 @@ mod tests {
         assert_eq!(paths("C:\\").len(), 3);
         assert_eq!(paths("\\\\wsl.localhost\\Ubuntu\\home"), ["\\\\wsl.localhost\\Ubuntu\\home\\sam\\.cache"]);
         // a folder's own change is in the snapshot when it was big enough then
-        let snap = strata_core::history::Snapshot { ts: 0, key: String::new(), used: 0, total: 0, files: 0, dirs: vec![("C:\\Users\\sam".into(), 5, 1), ("C:\\".into(), 9, 2)] };
+        let snap = strata_core::history::Snapshot { dirs: vec![("C:\\Users\\sam".into(), 5, 1), ("C:\\".into(), 9, 2)], ..Default::default() };
         assert_eq!(snap_alloc(&snap, "c:\\users\\SAM"), Some(5));
         assert_eq!(snap_alloc(&snap, "C:\\Users\\sam\\code"), None);
     }
