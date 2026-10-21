@@ -6,6 +6,7 @@
 
 - Settings › Diagnostics: export the diagnostics file, open the cleanup history or the data folder, and see the last cleanup, also before anything was cleaned.
 - The diagnostics file tells Windows 11 from Windows 10 and lists each volume's scan time, files and nodes.
+- Folder, drive and system reports (right-click menu, drive tab menu, Settings › Diagnostics), saved to `%LOCALAPPDATA%\Strata`. Each is a JSON inventory of file types per extension, the rules that matched, and the large folders and frequent folder names Strata cannot identify yet, to help it recognize more. User names and account SIDs in paths are replaced unless turned off.
 
 ### Fixed
 

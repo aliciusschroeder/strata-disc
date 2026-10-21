@@ -1,7 +1,8 @@
 //! Command-line benchmark: `strata --bench C:` or `strata --bench-demo`.
 
 use std::time::Instant;
-use strata_core::{fmt, insights};
+use strata_core::tree::Tree;
+use strata_core::{fmt, insights, inventory};
 
 pub fn run(args: &[String]) {
     crate::platform::attach_console();
@@ -12,6 +13,7 @@ pub fn run(args: &[String]) {
         println!("demo tree: {} nodes in {:?}", t.nodes.len(), t0.elapsed());
         let a = insights::analyze(&t, &env);
         println!("insights: {} in {} ms", a.insights.len(), a.ms);
+        report(&t, &env);
         return;
     }
     let drives = crate::platform::drives();
@@ -56,8 +58,19 @@ pub fn run(args: &[String]) {
                 for i in a.insights.iter().take(12) {
                     println!("   - [{:?}] {} {}", i.safety, i.title, fmt::size(i.bytes));
                 }
+                report(&t, &env);
             }
             Err(e) => println!("{}: {e}", d.name()),
         }
     }
+}
+
+/// Times what a drive report costs: an analysis that keeps every match, then the inventory.
+fn report(t: &Tree, env: &insights::Env) {
+    let a = insights::analyze(t, &insights::Env { min_bytes: 1, excluded: Vec::new(), ..env.clone() });
+    let t0 = Instant::now();
+    let inv = inventory::inventory(t, t.root, &a, &inventory::Limits::default(), &mut inventory::Anon::new(false));
+    let ms = t0.elapsed().as_millis();
+    let size = serde_json::to_string(&inv).map_or(0, |s| s.len() as u64);
+    println!("  inventory: {ms} ms (analysis of every size {} ms), {} unexplained of {}, report {}", a.ms, fmt::size(inv.unexplained), fmt::size(inv.bytes), fmt::size(size));
 }

@@ -280,7 +280,7 @@ impl StrataApp {
                 ("Click (treemap)", "select; click again to go one level deeper"),
                 ("Double-click (treemap)", "select the item under the pointer"),
                 ("Wheel (treemap)", "zoom in / out"),
-                ("Right-click", "Explorer, terminal, WSL shell, copy, delete"),
+                ("Right-click", "Explorer, terminal, WSL shell, copy, report, delete"),
                 ("Drop a folder", "scan just that folder"),
                 ("F1", "this list"),
             ];
@@ -865,6 +865,14 @@ impl StrataApp {
         });
         let history_error = self.cleanlog.error.lock().clone();
         let data_dir = crate::platform::data_dir();
+        // the report of the tab on screen, named so the button says which one
+        let mut report = None;
+        let busy = self.report_busy;
+        let (cur, tab) = (self.cur, &self.vols[self.cur]);
+        let folder_tab = tab.kind == VolKind::Folder;
+        let short: String = if tab.name.chars().count() > 24 { tab.name.chars().take(23).chain(['…']).collect() } else { tab.name.clone() };
+        let tab_report = format!("Export {} report ({short})", if folder_tab { "folder" } else { "drive" });
+        let tab_ready = tab.tree.is_some();
         // as tall as the window allows; the dialog grows to it (an area only grows
         // when its content overflows, which a scroll area never does by itself)
         let body_h = (ctx.content_rect().height() - 140.0).max(260.0);
@@ -966,6 +974,32 @@ impl StrataApp {
                 if let Some(e) = &history_error {
                     ui.add(egui::Label::new(egui::RichText::new(e).font(font(11.5)).color(pal.review)).wrap());
                 }
+                ui.add_space(6.0);
+                let why = if busy { "A report is being written" } else { "Scan it first" };
+                ui.horizontal(|ui| {
+                    let tip = "Saves a JSON inventory of every scanned drive, with Windows, WSL and Docker details and the cache folders moved by environment variables. \
+                               Sizes, names and paths only.";
+                    if widgets::button(ui, &pal, Some(Icon::Layers), "Export system report", 0, !busy).on_hover_text(if busy { why } else { tip }).clicked() {
+                        report = Some(crate::report::ReportScope::System);
+                    }
+                    let ok = tab_ready && !busy;
+                    let tip = if ok { crate::report::tip(!folder_tab) } else { why.to_string() };
+                    if widgets::button(ui, &pal, Some(if folder_tab { Icon::Folder } else { Icon::Drive }), &tab_report, 0, ok).on_hover_text(tip).clicked() {
+                        report = Some(crate::report::ReportScope::Drive(cur));
+                    }
+                });
+                ui.add(
+                    egui::Label::new(
+                        egui::RichText::new(
+                            "Reports list file types by extension, which of Strata's rules matched, and the large folders and frequent folder names \
+                             Strata cannot identify yet. Sizes, names and paths only, never file contents. A folder's report is in its right-click menu.",
+                        )
+                        .font(font(11.5))
+                        .color(pal.text3),
+                    )
+                    .wrap(),
+                );
+                widgets::check_row(ui, &pal, &mut s.anonymize_reports, "Replace user names in report paths", 13.0);
                 section(ui, &pal, "About");
                 ui.label(egui::RichText::new(format!("Strata {} · fonts: {} / {}", env!("CARGO_PKG_VERSION"), self.fonts.ui, self.fonts.mono)).font(font(12.0)).color(pal.text3));
                 ui.label(egui::RichText::new(format!("Data: {}", data_dir.display())).font(font(12.0)).color(pal.text3));
@@ -1000,6 +1034,9 @@ impl StrataApp {
         }
         if export_diag {
             self.export_diagnostics();
+        }
+        if let Some(r) = report {
+            self.start_report(r);
         }
         if open_data {
             // there before anything was saved too; real in demo mode as well

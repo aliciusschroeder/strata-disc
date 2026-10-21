@@ -15,6 +15,7 @@ Ships as one portable `strata.exe` with the WSL helper embedded. No installer.
 - Duplicates: size groups, then a hash of three 64 KiB samples, then a full BLAKE3 hash within a read budget. Matching works across the WSL boundary.
 - History: scan snapshots in `%LOCALAPPDATA%\Strata\history` (40 by default), compared to show growth on the whole drive or the folder Insights cover.
 - Cleanup: a confirmed plan moves items to the Recycle Bin or deletes them, deletes inside WSL through the helper, runs the cleaning commands some locations require, and optionally compacts affected WSL disks with `diskpart`. Runs can be stopped part-way and are logged to `%LOCALAPPDATA%\Strata\cleanups.jsonl` (last 300). Settings › Diagnostics exports a diagnostics file for bug reports (also before any cleanup) and opens the cleanup history and the data folder.
+- Reports: the right-click menu of a folder, a drive tab's menu and Settings › Diagnostics save a JSON inventory of a folder, a drive or every scanned drive to `%LOCALAPPDATA%\Strata`, made for extending Strata's rules: file types per extension, flags, the rules and insights that matched, and the largest folders and frequent folder names nothing identifies yet, plus volumes, WSL, Docker and relocated tool caches. Sizes, names and paths only; user names and account SIDs are replaced by default.
 
 ## Search
 
@@ -54,7 +55,7 @@ Space-separated terms; all must match.
 | Click (treemap) | select; click again to go one level deeper |
 | Double-click (treemap) | select the item under the pointer |
 | Wheel (treemap) | zoom in / out |
-| Right-click | Explorer, terminal, WSL shell, copy, delete |
+| Right-click | Explorer, terminal, WSL shell, copy, report, delete |
 | Drop a folder | scan only that folder |
 | F1 | show this list |
 
@@ -71,7 +72,7 @@ strata [PATH...] [--demo] [--no-scan] [--no-elevate] [--bench [DRIVE]] [--bench-
 | `--no-scan` | start without scanning |
 | `--no-elevate` | skip the administrator prompt |
 | `--bench [DRIVE]` | scan fixed drives (or `DRIVE`, e.g. `C:`) and print timings to the console |
-| `--bench-demo` | build the demo tree and time the insights analysis |
+| `--bench-demo` | build the demo tree and time the insights analysis and a drive report |
 
 On start, Strata asks to relaunch as administrator for the MFT scan. Declining is remembered; the status bar offers elevation again. Settings live in `%LOCALAPPDATA%\Strata\settings.json`.
 

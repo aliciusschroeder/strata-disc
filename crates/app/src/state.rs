@@ -45,6 +45,8 @@ pub struct Settings {
     pub maximized: bool,
     /// WSL items in insights: cards of their own per distro, or together with Windows items.
     pub wsl_cards: WslCards,
+    /// Reports replace user names in the paths they list.
+    pub anonymize_reports: bool,
 }
 
 impl Default for Settings {
@@ -68,6 +70,7 @@ impl Default for Settings {
             window: None,
             maximized: false,
             wsl_cards: WslCards::Separate,
+            anonymize_reports: true,
         }
     }
 }
@@ -485,6 +488,8 @@ pub struct Toast {
     pub text: String,
     pub until: f64,
     pub good: bool,
+    /// Work in progress: a spinner, up until the work removes it.
+    pub spin: bool,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Default)]

@@ -676,6 +676,18 @@ impl StrataApp {
                 self.acts.push(Act::Exclude(path.clone()));
                 ui.close();
             }
+            if nd.is_dir() || nd.flags & flags::CONTAINER != 0 {
+                use crate::report::{self, ReportScope};
+                // the root stands for the whole tab: a drive, or the folder it scanned
+                let root = n == t.root;
+                let drive = root && self.vols[vi].kind != VolKind::Folder;
+                let scope = if root { ReportScope::Drive(vi) } else { ReportScope::Folder(vi, n) };
+                let label = if drive { "Export drive report" } else { "Export folder report" };
+                if ui.add_enabled(!self.report_busy, egui::Button::new(label)).on_hover_text(report::tip(drive)).on_disabled_hover_text("A report is being written").clicked() {
+                    self.acts.push(Act::Report(scope));
+                    ui.close();
+                }
+            }
             if n != t.root && nd.flags & (flags::FS_ROOT | flags::CONTAINER) == 0 {
                 ui.separator();
                 let linux = t.graft_of(n).is_some();

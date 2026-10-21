@@ -41,6 +41,8 @@ pub enum Msg {
     TypeStats((usize, u64, u32), Vec<(strata_core::kind::Kind, u64, u64)>, Vec<(String, u64, u64)>),
     /// Freed-if-deleted and age buckets for the Details tab.
     DetailStats((usize, u64, u32), Option<u64>, [u64; 6]),
+    /// A report was written: (its title, the file or why not).
+    Report(&'static str, Result<std::path::PathBuf, String>),
 }
 
 /// Deferred UI actions, applied after drawing.
@@ -80,6 +82,8 @@ pub enum Act {
     ExpandWithin(usize, u32),
     /// Collapse a folder and everything below it; on the root, collapse all.
     CollapseWithin(usize, u32),
+    /// Write an inventory report of a folder, a volume or the system.
+    Report(crate::report::ReportScope),
 }
 
 pub struct Opts {
@@ -146,6 +150,8 @@ pub struct StrataApp {
     pub(crate) cleanlog: crate::cleanlog::History,
     /// Clean mode picked per insight item (see `insights::Item::mode`), keyed like `item_sel`; absent means 0, the item's own.
     pub(crate) item_mode: FxHashMap<(usize, u64, u32, u64), usize>,
+    /// A report is being written (one at a time).
+    pub(crate) report_busy: bool,
 }
 
 /// Limits of "Expand all within", so a click on a drive root stays quick.
@@ -243,6 +249,7 @@ impl StrataApp {
             scope_cache: None,
             cleanlog: crate::cleanlog::History::new(opts.demo),
             item_mode: FxHashMap::default(),
+            report_busy: false,
         };
         if let Some(h) = app.hwnd {
             platform::set_dark_titlebar(h, dark);
@@ -569,6 +576,21 @@ impl StrataApp {
             self.vols[i].analysis_dirty = true;
             return;
         }
+        let env = self.analysis_env(i);
+        self.vols[i].analyzing = true;
+        let gen = self.vols[i].gen;
+        let tx = self.tx.clone();
+        let ctx = self.ctx.clone();
+        rayon::spawn(move || {
+            let a = insights::analyze(&tree, &env);
+            let _ = tx.send(Msg::Analyzed(i, gen, a));
+            ctx.request_repaint();
+        });
+    }
+
+    /// What the insights of volume `i` are computed with: this machine (or the
+    /// demo's) and the user's settings.
+    pub(crate) fn analysis_env(&self, i: usize) -> Env {
         let mut env = if self.vols[i].kind == VolKind::Demo { self.vols[i].env.clone() } else { Env::default() };
         if self.vols[i].kind != VolKind::Demo {
             env.now = now_min();
@@ -583,15 +605,7 @@ impl StrataApp {
         env.min_bytes = self.settings.min_insight_mb << 20;
         env.wsl_cards = self.settings.wsl_cards;
         env.excluded = self.settings.excluded.iter().map(|s| s.to_ascii_lowercase()).collect();
-        self.vols[i].analyzing = true;
-        let gen = self.vols[i].gen;
-        let tx = self.tx.clone();
-        let ctx = self.ctx.clone();
-        rayon::spawn(move || {
-            let a = insights::analyze(&tree, &env);
-            let _ = tx.send(Msg::Analyzed(i, gen, a));
-            ctx.request_repaint();
-        });
+        env
     }
 
     fn start_dupes(&mut self, i: usize) {
@@ -1139,6 +1153,7 @@ impl StrataApp {
                         }
                     }
                 }
+                Msg::Report(title, r) => self.report_done(title, r),
             }
         }
     }
@@ -1188,7 +1203,13 @@ impl StrataApp {
     pub(crate) fn toast(&mut self, text: String, good: bool) {
         let t = self.ctx.input(|i| i.time);
         // problems stay up longer than confirmations
-        self.toasts.push(Toast { text, until: t + if good { 4.5 } else { 9.0 }, good });
+        self.toasts.push(Toast { text, until: t + if good { 4.5 } else { 9.0 }, good, spin: false });
+    }
+
+    /// A toast with a spinner that stays until the work removes it
+    /// (`toasts.retain(|t| !t.spin)`).
+    pub(crate) fn toast_busy(&mut self, text: String) {
+        self.toasts.push(Toast { text, until: f64::INFINITY, good: true, spin: true });
     }
 
     // ------------------------------------------------------------------
@@ -1460,6 +1481,7 @@ impl StrataApp {
                     self.search.active = false;
                     self.request_search();
                 }
+                Act::Report(s) => self.start_report(s),
             }
         }
         // a selection or location change made outside the sidebar moves its scope
@@ -1966,6 +1988,17 @@ impl StrataApp {
                     self.acts.push(Act::Cancel(i));
                     ui.close();
                 }
+                let label = if self.vols[i].kind == VolKind::Folder { "Export folder report" } else { "Export drive report" };
+                let why = if self.report_busy { "A report is being written" } else { "Scan it first" };
+                if ui
+                    .add_enabled(self.vols[i].tree.is_some() && !self.report_busy, egui::Button::new(label))
+                    .on_hover_text(crate::report::tip(self.vols[i].kind != VolKind::Folder))
+                    .on_disabled_hover_text(why)
+                    .clicked()
+                {
+                    self.acts.push(Act::Report(crate::report::ReportScope::Drive(i)));
+                    ui.close();
+                }
                 if self.vols[i].kind == VolKind::Folder && ui.button("Close").clicked() {
                     self.acts.push(Act::CloseVolume(i));
                     ui.close();
@@ -2340,12 +2373,12 @@ impl StrataApp {
             let alpha = ((t.until - now) / 0.4).clamp(0.0, 1.0) as f32;
             let r = Rect::from_min_size(pos2(screen.center().x - w / 2.0, y - 38.0), vec2(w, 38.0));
             p.rect(r, CornerRadius::same(10), with_alpha(pal.raised, alpha), Stroke::new(1.0, with_alpha(pal.border, alpha)), StrokeKind::Inside);
-            icons::paint(
-                &p,
-                Rect::from_min_size(pos2(r.min.x + 12.0, r.center().y - 8.0), vec2(16.0, 16.0)),
-                if t.good { Icon::Check } else { Icon::Warning },
-                with_alpha(if t.good { pal.safe } else { pal.review }, alpha),
-            );
+            let icon = Rect::from_min_size(pos2(r.min.x + 12.0, r.center().y - 8.0), vec2(16.0, 16.0));
+            if t.spin {
+                icons::spinner(&p, icon, pal.accent, now);
+            } else {
+                icons::paint(&p, icon, if t.good { Icon::Check } else { Icon::Warning }, with_alpha(if t.good { pal.safe } else { pal.review }, alpha));
+            }
             p.galley(pos2(r.min.x + 36.0, r.center().y - g.size().y / 2.0), g, with_alpha(pal.text, alpha));
             y -= 46.0;
         }
