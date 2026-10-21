@@ -1,6 +1,6 @@
 //! Right sidebar: insights, details, file types.
 
-use crate::app::{Act, StrataApp};
+use crate::app::{is_internal_distro, Act, StrataApp};
 use crate::icons::{self, Icon};
 use crate::state::*;
 use crate::theme::{font, font_mono, font_semi, kind_color, with_alpha, Pal};
@@ -10,6 +10,7 @@ use egui::{pos2, vec2, Align2, Color32, CornerRadius, Margin, Rect, Sense, Strok
 use rustc_hash::FxHashMap;
 use std::sync::Arc;
 use strata_core::fmt;
+use strata_core::history;
 use strata_core::insights::{self, Category, Clean, Insight, Safety};
 use strata_core::kind::Kind;
 use strata_core::tree::{flags, Tree};
@@ -415,7 +416,7 @@ impl StrataApp {
         // (the scope's own change comes from the snapshot compared with: the rows are only the largest ones)
         let mut exact = None;
         let growth = self.vols[vi].growth.clone().and_then(|mut g| {
-            let mut delta = g.used_after as i64 - g.used_before as i64;
+            let mut delta = g.net.unwrap_or(0);
             if scoped {
                 let path = tree.path(scope);
                 g.changes = changes_in(&g.changes, &path);
@@ -423,7 +424,7 @@ impl StrataApp {
                 delta = exact.unwrap_or(0);
             }
             // nothing worth a card when it barely changed
-            (!g.changes.is_empty() || delta.unsigned_abs() >= 64 << 20).then_some(g)
+            (!g.changes.is_empty() || delta.unsigned_abs() >= history::NET_MIN).then_some(g)
         });
         if let Some(g) = growth {
             ui.add_space(10.0);
@@ -559,9 +560,10 @@ impl StrataApp {
     /// name and own change (when the snapshot has it) and the rows of `g` inside it.
     fn growth_card(&mut self, ui: &mut Ui, g: &strata_core::history::Growth, vi: usize, scope: Option<(String, Option<i64>)>) {
         let pal = self.pal;
-        let delta = match &scope {
-            Some((_, d)) => d.unwrap_or(0),
-            None => g.used_after as i64 - g.used_before as i64,
+        // without the scope's own figure the rows' sum would understate it: name no total
+        let net = match &scope {
+            Some((_, d)) => *d,
+            None => g.net,
         };
         let age = (strata_core::fmt::now_secs() - g.since).max(0);
         // how far back the comparison goes, as it is
@@ -578,15 +580,12 @@ impl StrataApp {
             ui.horizontal(|ui| {
                 let (r, _) = ui.allocate_exact_size(vec2(18.0, 18.0), Sense::hover());
                 icons::paint(ui.painter(), r, Icon::History, pal.accent);
-                // without the scope's own figure the rows' sum would understate it: name no total
-                let head = match &scope {
-                    Some((n, Some(_))) => format!("{} in {n} {since}", fmt::delta(delta)),
-                    Some((n, None)) => format!("Largest changes in {n} {since}"),
-                    None => format!("{} {since}", fmt::delta(delta)),
-                };
+                let head = history::headline(net, scope.as_ref().map(|s| s.0.as_str()), &since);
+                // only a shrink the headline names is good news
+                let col = if net.is_some_and(|d| d < 0 && d.unsigned_abs() >= history::NET_MIN) { pal.safe } else { pal.text };
                 let w = ui.available_width();
                 let (r, _) = ui.allocate_exact_size(vec2(w, 18.0), Sense::hover());
-                widgets::text_trunc(ui, r.left_center(), Align2::LEFT_CENTER, &head, font_semi(13.5), if delta >= 0 { pal.text } else { pal.safe }, w);
+                widgets::text_trunc(ui, r.left_center(), Align2::LEFT_CENTER, &head, font_semi(13.5), col, w);
             });
             // the line is the whole drive's
             if scope.is_none() && g.series.len() >= 3 {
@@ -629,6 +628,44 @@ impl StrataApp {
                         self.select_keep_scope(vi, n);
                     }
                 }
+            }
+            // what the comparison left out has no rows above: say so, and offer to look inside a
+            // distro the drive shown now has not (a stopped one is started, as the WSL chip says)
+            let unread = (scope.is_none() && !g.unreadable.is_empty()).then(|| {
+                let names: Vec<String> = g.unreadable.iter().take(3).map(|p| self.short_path(vi, p)).collect();
+                let more = g.unreadable.len().saturating_sub(names.len());
+                let it = if g.unreadable.len() == 1 { "it" } else { "them" };
+                let names = if more > 0 { format!("{} and {more} more", names.join(", ")) } else { names.join(", ") };
+                format!("{names} not compared: one of the two scans could not open {it}")
+            });
+            if scope.is_none() && (!g.not_compared.is_empty() || unread.is_some()) {
+                ui.add_space(2.0);
+                egui::Frame::new().inner_margin(Margin { left: 4, right: 4, top: 0, bottom: 0 }).show(ui, |ui| {
+                    let note = |ui: &mut Ui, s: String| ui.add(egui::Label::new(egui::RichText::new(s).font(font(11.0)).color(pal.text3)).wrap());
+                    if !g.not_compared.is_empty() {
+                        note(ui, format!("{} (WSL) not compared: looked inside in one scan only", g.not_compared.join(", ")));
+                    }
+                    // registered distros on this drive only, by their registered name
+                    let offer: Vec<(String, bool)> = self.vols[vi]
+                        .wsl
+                        .iter()
+                        .filter(|s| !is_internal_distro(&s.distro.name) && !s.state.busy())
+                        .filter(|s| g.not_compared.iter().any(|d| d.eq_ignore_ascii_case(&s.distro.name)))
+                        .filter(|s| !t.grafts.iter().any(|x| x.distro.eq_ignore_ascii_case(&s.distro.name)))
+                        .map(|s| (s.distro.name.clone(), s.distro.running))
+                        .collect();
+                    for (d, running) in offer.into_iter().filter(|_| !self.demo) {
+                        let label = if running { format!("Look inside {d}") } else { format!("Start {d} and look inside") };
+                        let r = widgets::link(ui, &pal, None, &label, 11.0);
+                        let r = if running { r } else { r.on_hover_text(format!("{d} is not running. Looking inside starts it (a few seconds) and leaves it running.")) };
+                        if r.clicked() {
+                            self.acts.push(Act::ScanWsl(d));
+                        }
+                    }
+                    if let Some(s) = unread {
+                        note(ui, s);
+                    }
+                });
             }
         });
     }
