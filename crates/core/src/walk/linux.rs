@@ -1,7 +1,7 @@
 //! getdents64 + fstatat backend (used by the WSL helper and Linux builds).
 
-use super::{Backend, Entry};
-use crate::tree::{flags, unix_to_minutes};
+use super::{restat_inside, single, walk, Backend, Entry, Progress};
+use crate::tree::{flags, unix_to_minutes, TreeBuilder, NONE};
 use std::cell::RefCell;
 
 pub struct LinuxFs {
@@ -28,6 +28,86 @@ pub fn dir_path(path: &str) -> DirPath {
     let mut v = path.as_bytes().to_vec();
     v.push(0);
     v
+}
+
+/// Kind, sizes and link identity of one entry from its `lstat`; `mount` when it
+/// is a folder on another filesystem (not descended).
+#[allow(clippy::unnecessary_cast)] // `st_ino` is not 64-bit on every target
+fn entry_of(st: &libc::stat, mount: bool) -> Entry {
+    let mut e = Entry::default();
+    let fmt = st.st_mode & libc::S_IFMT;
+    e.mtime = unix_to_minutes(st.st_mtime);
+    if fmt == libc::S_IFDIR {
+        e.flags |= flags::DIR;
+        if mount {
+            e.flags |= flags::MOUNT;
+        } else {
+            e.descend = true;
+            e.alloc = st.st_blocks as u64 * 512;
+        }
+    } else {
+        if fmt == libc::S_IFLNK {
+            e.flags |= flags::SYMLINK;
+        }
+        e.size = st.st_size as u64;
+        e.alloc = st.st_blocks as u64 * 512;
+        if st.st_nlink > 1 && fmt == libc::S_IFREG {
+            e.key = (st.st_ino as u64) | (1u64 << 63);
+        }
+    }
+    e
+}
+
+/// `path` itself as a listing of its folder reports it (a file scanned again
+/// on its own). None when it cannot be read.
+pub fn stat_entry(path: &str) -> Option<Entry> {
+    let c = std::ffi::CString::new(path).ok()?;
+    let mut st: libc::stat = unsafe { std::mem::zeroed() };
+    if unsafe { libc::lstat(c.as_ptr(), &mut st) } != 0 {
+        return None;
+    }
+    let mut e = entry_of(&st, false);
+    if path.rsplit('/').next().is_some_and(|n| n.starts_with('.')) {
+        e.flags |= flags::HIDDEN;
+    }
+    Some(e)
+}
+
+/// `paths` scanned again, in the shape `Tree::splice` takes: a root named ""
+/// with one child per path, named by it (a folder walked, anything else read
+/// on its own). A path that cannot be read is a child with ERROR, one that is
+/// gone is left out. The files among `disks` inside a folder walked are read
+/// on their own too (see `restat_inside`).
+pub fn rescan(paths: &[String], disks: &[String], prog: &Progress, threads: usize) -> TreeBuilder {
+    let mut b = TreeBuilder::new(false);
+    let root = b.push(NONE, "", flags::DIR, 0, 0, 0);
+    b.root = root;
+    for p in paths {
+        if prog.cancelled() {
+            break;
+        }
+        match stat_entry(p) {
+            Some(e) if e.descend => match LinuxFs::for_path(p) {
+                Ok(be) => {
+                    let mut sub = walk(&be, dir_path(p), p, false, prog, threads);
+                    restat_inside(&mut sub, p, disks, stat_entry);
+                    b.adopt(root, sub, p);
+                }
+                Err(_) => {
+                    b.push(root, p, flags::DIR | flags::ERROR, 0, 0, 0);
+                }
+            },
+            Some(e) => {
+                prog.files.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                b.adopt(root, single(e, p, false), p);
+            }
+            None if std::fs::symlink_metadata(p).is_err_and(|e| e.kind() == std::io::ErrorKind::NotFound) => {}
+            None => {
+                b.push(root, p, flags::ERROR, 0, 0, 0);
+            }
+        }
+    }
+    b
 }
 
 thread_local! {
@@ -67,7 +147,15 @@ impl Backend for LinuxFs {
                     let l = name.len().min(255);
                     cname[..l].copy_from_slice(&name[..l]);
                     let rc = unsafe { libc::fstatat(fd, cname.as_ptr() as *const libc::c_char, &mut st, libc::AT_SYMLINK_NOFOLLOW) };
-                    let mut e = Entry::default();
+                    let mut e = if rc != 0 {
+                        let mut e = Entry::default();
+                        if dtype == libc::DT_DIR {
+                            e.flags |= flags::DIR | flags::ERROR;
+                        }
+                        e
+                    } else {
+                        entry_of(&st, self.one_fs && st.st_dev as u64 != self.root_dev)
+                    };
                     let name_off = names.len();
                     match std::str::from_utf8(name) {
                         Ok(s) => names.extend_from_slice(s.as_bytes()),
@@ -77,33 +165,6 @@ impl Backend for LinuxFs {
                     e.name_len = (names.len() - name_off).min(u16::MAX as usize) as u16;
                     if name.first() == Some(&b'.') {
                         e.flags |= flags::HIDDEN;
-                    }
-                    if rc != 0 {
-                        if dtype == libc::DT_DIR {
-                            e.flags |= flags::DIR | flags::ERROR;
-                        }
-                        entries.push(e);
-                        continue;
-                    }
-                    let fmt = st.st_mode & libc::S_IFMT;
-                    e.mtime = unix_to_minutes(st.st_mtime);
-                    if fmt == libc::S_IFDIR {
-                        e.flags |= flags::DIR;
-                        if self.one_fs && st.st_dev as u64 != self.root_dev {
-                            e.flags |= flags::MOUNT;
-                        } else {
-                            e.descend = true;
-                            e.alloc = st.st_blocks as u64 * 512;
-                        }
-                    } else {
-                        if fmt == libc::S_IFLNK {
-                            e.flags |= flags::SYMLINK;
-                        }
-                        e.size = st.st_size as u64;
-                        e.alloc = st.st_blocks as u64 * 512;
-                        if st.st_nlink > 1 && fmt == libc::S_IFREG {
-                            e.key = (st.st_ino as u64) | (1u64 << 63);
-                        }
                     }
                     entries.push(e);
                 }

@@ -9,8 +9,9 @@ use std::cell::RefCell;
 use std::sync::atomic::{AtomicBool, Ordering};
 use windows_sys::Win32::Foundation::{CloseHandle, GetLastError, ERROR_NO_MORE_FILES, INVALID_HANDLE_VALUE};
 use windows_sys::Win32::Storage::FileSystem::{
-    CreateFileW, FileIdBothDirectoryInfo, FileIdExtdDirectoryInfo, GetFileInformationByHandleEx, FILE_FLAG_BACKUP_SEMANTICS, FILE_ID_BOTH_DIR_INFO, FILE_ID_EXTD_DIR_INFO,
-    FILE_LIST_DIRECTORY, FILE_SHARE_DELETE, FILE_SHARE_READ, FILE_SHARE_WRITE, OPEN_EXISTING,
+    CreateFileW, FileAttributeTagInfo, FileBasicInfo, FileIdBothDirectoryInfo, FileIdExtdDirectoryInfo, FileIdInfo, FileStandardInfo, GetFileInformationByHandleEx,
+    FILE_ATTRIBUTE_TAG_INFO, FILE_BASIC_INFO, FILE_FLAG_BACKUP_SEMANTICS, FILE_FLAG_OPEN_REPARSE_POINT, FILE_ID_BOTH_DIR_INFO, FILE_ID_EXTD_DIR_INFO, FILE_ID_INFO,
+    FILE_INFO_BY_HANDLE_CLASS, FILE_LIST_DIRECTORY, FILE_READ_ATTRIBUTES, FILE_SHARE_DELETE, FILE_SHARE_READ, FILE_SHARE_WRITE, FILE_STANDARD_INFO, OPEN_EXISTING,
 };
 
 pub const ATTR_READONLY: u32 = 0x1;
@@ -238,6 +239,51 @@ impl Backend for WinFs {
         v.push(0);
         v
     }
+}
+
+/// `path` itself, read from the file and not from its folder's listing (NTFS
+/// updates directory entries lazily, and a disk file may be open again by
+/// now), as a listing reports it. None when it cannot be opened.
+pub fn stat_entry(path: &WidePath, dedupe_links: bool) -> Option<Entry> {
+    let h = unsafe {
+        CreateFileW(
+            path.as_ptr(),
+            FILE_READ_ATTRIBUTES,
+            FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE,
+            std::ptr::null(),
+            OPEN_EXISTING,
+            FILE_FLAG_BACKUP_SEMANTICS | FILE_FLAG_OPEN_REPARSE_POINT,
+            std::ptr::null_mut(),
+        )
+    };
+    if h == INVALID_HANDLE_VALUE {
+        return None;
+    }
+    fn info<T: Default>(h: windows_sys::Win32::Foundation::HANDLE, class: FILE_INFO_BY_HANDLE_CLASS) -> Option<T> {
+        let mut v = T::default();
+        let ok = unsafe { GetFileInformationByHandleEx(h, class, &mut v as *mut T as *mut _, std::mem::size_of::<T>() as u32) };
+        (ok != 0).then_some(v)
+    }
+    let basic = info::<FILE_BASIC_INFO>(h, FileBasicInfo);
+    let std_info = info::<FILE_STANDARD_INFO>(h, FileStandardInfo);
+    let tag = info::<FILE_ATTRIBUTE_TAG_INFO>(h, FileAttributeTagInfo).map(|t| t.ReparseTag).unwrap_or(0);
+    let id = info::<FILE_ID_INFO>(h, FileIdInfo).map(|i| {
+        let b = i.FileId.Identifier;
+        (u64::from_le_bytes(b[0..8].try_into().unwrap()), u64::from_le_bytes(b[8..16].try_into().unwrap()))
+    });
+    unsafe { CloseHandle(h) };
+    let (basic, std_info) = (basic?, std_info?);
+    let mut e = Entry { flags: attr_flags(basic.FileAttributes, tag), mtime: filetime_to_minutes(basic.LastWriteTime.max(0) as u64), ..Default::default() };
+    if e.flags & flags::DIR != 0 {
+        e.descend = basic.FileAttributes & ATTR_REPARSE == 0 || crate::ntfs::reparse_descends(tag);
+    } else {
+        e.size = std_info.EndOfFile.max(0) as u64;
+        e.alloc = std_info.AllocationSize.max(0) as u64;
+        if let Some((lo, hi)) = id.filter(|&(lo, hi)| dedupe_links && e.size >= 4096 && (lo | hi) != 0) {
+            e.key = if hi == 0 { lo } else { link_key_128(lo, hi) };
+        }
+    }
+    Some(e)
 }
 
 /// Appends UTF-16 as UTF-8 with an ASCII fast path.
