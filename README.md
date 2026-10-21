@@ -6,14 +6,14 @@ Ships as one portable `strata.exe` with the WSL helper embedded. No installer.
 
 ## Features
 
-- Scanning: elevated, NTFS volumes are read raw from the MFT with concurrent readers and a parser pool. Unelevated, and on ReFS, exFAT and network shares, a parallel directory walker (`GetFileInformationByHandleEx`) is used.
+- Scanning: elevated, NTFS volumes are read raw from the MFT with concurrent readers and a parser pool. Unelevated, and on ReFS, exFAT and network shares, a parallel directory walker (`GetFileInformationByHandleEx`) is used. It follows no links and lists cloud-synced folders (OneDrive and others), but not one whose listing the provider has not fetched yet, which opening would download.
 - WSL: each WSL 2 distro is scanned from inside by a static Linux helper streamed in through `wsl.exe`. The result is grafted into the Windows tree under the distro's `ext4.vhdx`, together with the virtual disk's trapped free space.
 - Treemap: squarified cushion treemap rendered on worker threads, colored by file type, age or cleanup safety. Grafted WSL file systems are framed and tagged with their distro.
 - Tree table: sortable by size, name, file count and modification time. "Collapse all" keeps the path to the selection open; a folder's context menu expands or collapses everything within it.
 - Rescans keep location, selection, expanded folders, scroll position, sidebar scope and insight choices, matched by path, including inside WSL. Previous insights stay visible, dimmed, until the new ones are ready.
 - Insights: ranked, hard-link-aware suggestions in 13 categories: dev artifacts, package caches, AI models, app caches, system, WSL, downloads, duplicates, cold data, growth, large files, virtual machines, games. Each item states what the location is and how to clean it. Insights cover the selected folder or the whole drive. Where a tool offers several methods (prune the pnpm store or uv cache, or delete it), the item picks one and sizes and the cleanup plan follow. A setting shows WSL items per distro or merged with Windows items.
 - Duplicates: size groups, then a hash of three 64 KiB samples, then a full BLAKE3 hash within a read budget. Matching works across the WSL boundary.
-- History: scan snapshots in `%LOCALAPPDATA%\Strata\history` (40 by default), compared to show growth on the whole drive or the folder Insights cover.
+- History: scan snapshots in `%LOCALAPPDATA%\Strata\history` (40 by default), compared to show growth on the whole drive or the folder Insights cover. A drive's change is its used space as Windows reports it; folders only one of the two scans could open, and WSL contents unless both scans looked inside the distro, are not compared.
 - Cleanup: a confirmed plan moves items to the Recycle Bin or deletes them (every folder of an item in parallel; the next item begins as the one before nears its end, small items together), deletes inside WSL through the helper, runs the cleaning commands some locations require, and optionally compacts affected WSL disks with `diskpart`. Runs can be stopped part-way (the items under way keep what is left of them, items not begun stay whole) and are logged to `%LOCALAPPDATA%\Strata\cleanups.jsonl` (last 300), exportable as a diagnostics file.
 
 ## Search

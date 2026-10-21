@@ -506,12 +506,14 @@ fn win_tree(seed: u64) -> (Tree, u32, u32) {
     s.many(pexp, 1200, &["jpg", "heic", "dng"], 2 * MB, 40 * MB, (500, 520));
     let docs = s.dir(home, "Documents");
     s.many(docs, 400, &["pdf", "docx", "xlsx", "md"], 10_000, 20 * MB, (5, 1500));
+    // marked offline (attrib +O) but its data is still here
+    s.fl(docs, "Tax return 2019.zip", 48 * MB, 1900, flags::OFFLINE);
     // OneDrive with cloud placeholders
     let od = s.dir(home, "OneDrive");
     let odd = s.dir(od, "Archive");
     for i in 0..300 {
         let sz = s.r.range(MB, 200 * MB);
-        s.fl(odd, &format!("scan_{i:04}.pdf"), sz, 800, flags::CLOUD);
+        s.fl(odd, &format!("scan_{i:04}.pdf"), sz, 800, flags::CLOUD | flags::OFFLINE);
     }
     let odl = s.dir(od, "Work");
     s.many(odl, 150, &["pptx", "xlsx", "pdf"], MB, 80 * MB, (30, 600));
@@ -522,6 +524,18 @@ fn win_tree(seed: u64) -> (Tree, u32, u32) {
     s.pkgtree(ti, 1500 * MB, 40, &["py", "so", "cubin", "json"], (5, 80), 2);
     let gr = s.dir(temp, "gradio");
     s.many(gr, 200, &["png", "wav", "mp4"], 100_000, 20 * MB, (10, 200));
+    // WSL's crash dumps of Linux programs (older than a week: Temp's age sweep holds them too)
+    let wc = s.dir(temp, "wsl-crashes");
+    for (name, mb, age) in [
+        ("wsl-crash-1759322400-4127-_usr_share_code_code-11.dmp", 2300u64, 9u32),
+        ("wsl-crash-1758112800-2981-_usr_bin_rg-6.dmp", 1650, 23),
+        ("wsl-crash-1756557600-198-_usr_bin_weston-11.dmp", 640, 41),
+    ] {
+        s.fl(wc, name, mb * MB, age, 0);
+    }
+    let uwer = s.path(local, "Microsoft\\Windows\\WER\\ReportArchive\\AppCrash_blender.exe_6f2c41d8e0a7b3c5");
+    s.fl(uwer, "memory.hdmp", 310 * MB, 64, 0);
+    s.fl(uwer, "Report.wer", 24 * 1024, 64, 0);
     let pip = s.path(local, "pip\\cache\\http-v2");
     s.pkgtree(pip, 3 * GB, 50, &["", "body"], (5, 500), 2);
     let docker_disk = s.path(local, "Docker\\wsl\\disk");

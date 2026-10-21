@@ -18,6 +18,7 @@ pub mod flags {
     pub const COMPRESSED: u32 = 1 << 3;
     pub const SPARSE: u32 = 1 << 4;
     pub const REPARSE: u32 = 1 << 5;
+    /// Online-only file (cloud sync or HSM): its data is not, or not all, on this disk.
     pub const CLOUD: u32 = 1 << 6;
     pub const HARDLINK: u32 = 1 << 7;
     /// Secondary hard link: displayed, but its bytes are counted at the primary link.
@@ -39,6 +40,7 @@ pub mod flags {
     /// Mount point of another filesystem; not descended.
     pub const MOUNT: u32 = 1 << 17;
     pub const ENCRYPTED: u32 = 1 << 18;
+    /// FILE_ATTRIBUTE_OFFLINE; any app can set it, so on its own it is not CLOUD.
     pub const OFFLINE: u32 = 1 << 19;
     pub const IN_USE: u32 = 1 << 20;
     pub const ORPHANS: u32 = 1 << 21;
@@ -54,6 +56,9 @@ pub mod flags {
     /// Directory whose subtree contains hard-linked files (freed-if-deleted
     /// needs a walk); without it the directory's own total is exact.
     pub const LINKS_BELOW: u32 = 1 << 28;
+    /// Synced by a cloud provider (its reparse tag says so), whether its data is here or not:
+    /// deleting it deletes it in the cloud too.
+    pub const SYNCED: u32 = 1 << 29;
 
     /// Nodes that do not contribute bytes to their parent.
     pub const NO_TOTALS: u32 = LINK_DUP | FREE | DELETED;
