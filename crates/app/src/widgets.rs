@@ -48,6 +48,35 @@ pub fn middle_ellipsis(ui: &Ui, text: &str, font: &FontId, max_w: f32) -> String
     best
 }
 
+/// `head`, then " · " and as many whole `parts` as fit in `max_w` (joined by
+/// ", ", at most 6 measured) and " +N" for the rest, `total` counting every
+/// part (also those not passed). A part is never cut: just `head` when none fits.
+pub fn fit_parts(ui: &Ui, head: &str, parts: &[&str], total: usize, font: &FontId, max_w: f32) -> String {
+    fit_parts_by(head, parts, total, max_w, |s| ui.fonts_mut(|f| f.layout_no_wrap(s.to_string(), font.clone(), Color32::WHITE).size().x))
+}
+
+/// `fit_parts` measuring with `w`.
+fn fit_parts_by(head: &str, parts: &[&str], total: usize, max_w: f32, w: impl Fn(&str) -> f32) -> String {
+    let total = total.max(parts.len());
+    let mut best = head.to_string();
+    let mut s = format!("{head} · ");
+    // the "+N" shrinks as parts join, so a longer line can fit where a shorter one did not
+    for (k, p) in parts.iter().take(6).enumerate() {
+        if k > 0 {
+            s.push_str(", ");
+        }
+        s.push_str(p);
+        let line = match total - k - 1 {
+            0 => s.clone(),
+            rest => format!("{s} +{rest}"),
+        };
+        if w(&line) <= max_w {
+            best = line;
+        }
+    }
+    best
+}
+
 pub fn icon_button(ui: &mut Ui, pal: &Pal, icon: Icon, tip: &str, size: f32) -> Response {
     let (rect, resp) = ui.allocate_exact_size(vec2(size, size), Sense::click());
     let bg = if resp.is_pointer_button_down_on() {
@@ -265,4 +294,28 @@ pub fn logo(p: &egui::Painter, rect: Rect) {
     r(1.5, 14.5, 9.5, 22.5, Color32::from_rgb(0xFF, 0x9F, 0x1C));
     r(10.5, 14.5, 17.5, 22.5, Color32::from_rgb(0xF1, 0x5B, 0xB5));
     r(18.5, 14.5, 22.5, 22.5, Color32::from_rgb(0x2E, 0xC4, 0xB6));
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn fit_parts_keeps_whole_parts_and_counts_the_rest() {
+        // one unit per char
+        let w = |s: &str| s.chars().count() as f32;
+        let parts = ["ISOs", "Downloads", "Ubuntu-24.04 isos"];
+        let fit = |max: f32, total: usize| fit_parts_by("3 copies", &parts, total, max, w);
+        assert_eq!(fit(100.0, 3), "3 copies · ISOs, Downloads, Ubuntu-24.04 isos");
+        // never a cut part: the ones left out are counted
+        assert_eq!(fit(40.0, 3), "3 copies · ISOs, Downloads +1");
+        assert_eq!(fit(20.0, 3), "3 copies · ISOs +2");
+        assert_eq!(fit(12.0, 3), "3 copies");
+        // the count covers parts not passed to measure
+        assert_eq!(fit(100.0, 9), "3 copies · ISOs, Downloads, Ubuntu-24.04 isos +6");
+        assert_eq!(fit_parts_by("2 of 9 here", &[], 0, 100.0, w), "2 of 9 here");
+        // at most 6 measured
+        let many = ["a"; 8];
+        assert_eq!(fit_parts_by("h", &many, 8, 100.0, w), "h · a, a, a, a, a, a +2");
+    }
 }

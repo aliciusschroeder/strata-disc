@@ -4,12 +4,28 @@
 
 ### Added
 
+- Insight cards: Ctrl+click and Shift+click select several items, and the right-click menu excludes all selected ones from insights at once (also for a multi-selection in the tree), or all the rows you ticked (not the analysis' default ticks); Esc clears the selection. The exclusion list in Settings scrolls and keeps Remove in reach for long paths.
+- Duplicate folders card: folders whose whole contents are identical, confirmed by the hashes of every file, with model repos stored on both Windows and WSL. Their files are not listed again under Duplicate files.
+- Duplicates show every copy: in the row hover, in the treemap hover (also for a file inside a duplicate folder), in the Details tab and in the clean dialog with its path (whole in the hover), size, date and drive or distro. The clean dialog ticks copies one by one, so 1 or 2 of 3 can go; the copy kept by default is marked, copies inside a duplicate folder or not deletable from there are listed without a tick, and a plan that would leave no copy of a set (every copy ticked or inside a ticked folder) does not run.
 - `--bench-delete DIR [FILES]` (with `--threads N` and `--like SRC`) times deleting a node_modules-like folder with std, the 1.1 way and the current way.
 - Cleanup progress names how many more items are being deleted along with the one shown.
+- Demo machine: the thesis recording also has a copy synced by OneDrive, the one cleaning keeps, marked synced in the row hover and the clean dialog.
 - Crash dumps & error reports covers WSL's crash dumps (`%TEMP%\wsl-crashes`), crash dumps of Windows services and per-user error reports (previously under Temporary files).
+
+### Changed
+
+- One duplicate item per file or folder, naming the places of its copies ("3 copies · ISOs, Ubuntu-24.04 isos, Downloads") instead of one item per extra copy. The insight size threshold weighs each by what cleaning it frees, small ones together as on every card.
+- Card summaries in a folder scope list only the item names that fit whole, with a count of the rest. Duplicate cards there count the copies in the folder ("3 copies here, 1 kept"), size each item by the copies deleted there (a copy kept there still shows: "1 copy here, kept"), and Clean selected ticks only those; a file whose copies there are all inside duplicate folders is left to the Duplicate folders card.
+- Copies of a duplicate hard linked elsewhere, which free nothing, are never ticked by default.
+- Ctrl+click on a selected row clears its highlight, as in Explorer, and Del leaves that row out.
+- The duplicate hash cache is written only when it changed; when full it keeps the hashes in use instead of starting over.
 
 ### Fixed
 
+- Excluding an item from insights hides it in every card: Largest files, cold data, Downloads, model caches, toolchains, system and WSL cards refill or drop it. A duplicate leaves when one of its copies is excluded; a copy inside an excluded folder is kept and the other copies are still offered.
+- Duplicate folders as big as the folder around them (an archive extracted twice with one folder inside, plus a third copy of that folder) are counted once, and cleaning no longer empties the copy it keeps.
+- A model repo that one hub holds only part of is one duplicate item, not two with the same name; a copy two sets share no longer blocks a cleanup.
+- Duplicates were not shown when a cleanup ran during the first search after a scan.
 - An error inside a deleted folder names the file or folder that stayed, and how many more did.
 - A permanently deleted item that is still there afterwards, although the file system accepted the delete (seen under Wine), is reported as not removed instead of cleaned. A new folder or file an app makes at the same path right away does not count.
 - Copy path, Copy Linux path (now also in the Details panel), Copy command and Ctrl+C reach the Windows clipboard; text copied in other programs pastes into the search box.

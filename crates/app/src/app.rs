@@ -35,7 +35,7 @@ pub enum Msg {
     Games(Vec<insights::Game>),
     /// (volume, growth, its baseline snapshot, request number: only the latest counts)
     Growth(usize, Option<Growth>, Option<Arc<history::Snapshot>>, u64),
-    Dupes(usize, u64, Vec<strata_core::dupes::DupGroup>),
+    Dupes(usize, u64, strata_core::dupes::DupIndex),
     Picked(String),
     /// File-type totals for the Types tab: (vol, gen, location), per kind, per extension.
     TypeStats((usize, u64, u32), Vec<(strata_core::kind::Kind, u64, u64)>, Vec<(String, u64, u64)>),
@@ -50,6 +50,8 @@ pub enum Act {
     MultiToggle(usize, u32),
     /// Shift-click: select the rows between the anchor and this node.
     MultiRange(usize, u32),
+    /// Ctrl/Shift-click on insight rows, after its Select: the marked nodes and the Shift anchor.
+    Mark(usize, Vec<u32>, u32),
     Zoom(usize, u32, Option<Rect>),
     ZoomOut,
     Back,
@@ -68,7 +70,8 @@ pub enum Act {
     Terminal(String),
     WslShell(String, String),
     Properties(String),
-    Exclude(String),
+    /// Paths to leave out of insights: one item, or every marked one.
+    Exclude(Vec<String>),
     Delete(usize, Vec<u32>, bool),
     ScanFolder,
     ScanPath(String),
@@ -589,13 +592,24 @@ impl StrataApp {
         env.excluded = self.settings.excluded.iter().map(|s| s.to_ascii_lowercase()).collect();
         self.vols[i].analyzing = true;
         let gen = self.vols[i].gen;
+        let dupes = self.vols[i].dupes.clone();
         let tx = self.tx.clone();
         let ctx = self.ctx.clone();
         rayon::spawn(move || {
-            let a = insights::analyze(&tree, &env);
+            let mut a = insights::analyze(&tree, &env);
+            // duplicates are found after the first analysis; their cards join the next ones
+            if let Some(d) = &dupes {
+                strata_core::dupes::add_cards(&tree, d, &env, &mut a);
+            }
             let _ = tx.send(Msg::Analyzed(i, gen, a));
             ctx.request_repaint();
         });
+    }
+
+    /// Whether volume `i` is idle with a tree whose duplicates were not looked for yet.
+    fn dupes_due(&self, i: usize) -> bool {
+        let v = &self.vols[i];
+        v.dupes_gen != v.gen && !v.dupes_running && !v.wsl.iter().any(|s| s.state.busy()) && !v.scan.busy() && !v.mutating && v.queue.is_empty() && !v.analysis_dirty
     }
 
     fn start_dupes(&mut self, i: usize) {
@@ -613,9 +627,15 @@ impl StrataApp {
         std::thread::Builder::new()
             .name("dupes".into())
             .spawn(move || {
-                let groups = strata_core::dupes::size_groups(&tree, 32 << 20, 6000);
-                let out = if demo { strata_core::dupes::by_name_and_size(&tree, &groups) } else { crate::cleanup::find_duplicates(&tree, &groups, &cancel) };
-                let _ = tx.send(Msg::Dupes(i, gen, out));
+                use strata_core::dupes;
+                let groups = dupes::size_groups(&tree, 32 << 20, 6000);
+                let folders = dupes::folder_groups(&tree, 32 << 20, 100_000);
+                let (files, dirs) = if demo {
+                    (dupes::by_name_and_size(&tree, &groups), dupes::folders_by_name(&tree, &folders))
+                } else {
+                    crate::cleanup::find_duplicates(&tree, &groups, &folders, &cancel)
+                };
+                let _ = tx.send(Msg::Dupes(i, gen, dupes::index(&tree, &files, &dirs)));
                 ctx.request_repaint();
             })
             .ok();
@@ -966,24 +986,8 @@ impl StrataApp {
                     self.pump(i);
                     self.settle(i);
                 }
-                Msg::Analyzed(i, gen, mut a) => {
-                    // duplicates are found after the analysis, with the same size threshold
-                    if let (Some(d), Some(t)) = (&self.vols[i].dupes, &self.vols[i].tree) {
-                        if let Some(ins) = strata_core::dupes::insight(t, d, self.now_m(), self.settings.min_insight_mb << 20) {
-                            a.insights.push(ins);
-                        }
-                    }
-                    let start_dupes = {
-                        let v = &self.vols[i];
-                        v.gen == gen
-                            && v.dupes_gen != gen
-                            && !v.dupes_running
-                            && !v.wsl.iter().any(|s| s.state.busy())
-                            && !v.scan.busy()
-                            && !v.mutating
-                            && v.queue.is_empty()
-                            && !v.analysis_dirty
-                    };
+                Msg::Analyzed(i, gen, a) => {
+                    let start_dupes = self.vols[i].gen == gen && self.dupes_due(i);
                     let rerun = std::mem::take(&mut self.vols[i].analysis_dirty);
                     let v = &mut self.vols[i];
                     v.analyzing = false;
@@ -994,8 +998,15 @@ impl StrataApp {
                                 continue;
                             }
                             for it in &ins.items {
-                                if it.clean != Clean::None {
+                                if it.clean == Clean::None {
+                                    continue;
+                                }
+                                // a duplicate marks every copy cleaning removes by default
+                                if it.copies.is_empty() {
                                     map.entry(it.node).or_insert(ins.safety);
+                                }
+                                for c in it.copies.iter().filter(|c| !c.keep) {
+                                    map.entry(c.node).or_insert(ins.safety);
                                 }
                             }
                         }
@@ -1032,13 +1043,17 @@ impl StrataApp {
                         self.details_cache = Some((key, excl, ages));
                     }
                 }
-                Msg::Dupes(i, gen, groups) => {
+                Msg::Dupes(i, gen, idx) => {
                     let v = &mut self.vols[i];
                     v.dupes_running = false;
                     if v.gen == gen {
-                        v.dupes = Some(groups);
+                        v.dupes = Some(Arc::new(idx));
                         v.dupes_gen = gen;
                         self.run_analysis(i);
+                    } else if !v.analyzing && self.dupes_due(i) {
+                        // the tree changed while this ran (a cleanup right after the scan) and its
+                        // analysis is done already: nothing else would look again
+                        self.start_dupes(i);
                     }
                 }
                 Msg::Treemap(key, r) => {
@@ -1230,7 +1245,7 @@ impl StrataApp {
         }
     }
 
-    fn apply_acts(&mut self) {
+    pub(crate) fn apply_acts(&mut self) {
         let acts = std::mem::take(&mut self.acts);
         for a in acts {
             match a {
@@ -1263,6 +1278,12 @@ impl StrataApp {
                     }
                     let v = &mut self.vols[vi].view;
                     v.selected = Some(n);
+                }
+                Act::Mark(vi, nodes, anchor) => {
+                    let Some(t) = self.vols[vi].tree.clone() else { continue };
+                    let v = &mut self.vols[vi].view;
+                    v.multi = nodes.into_iter().filter(|&x| (x as usize) < t.nodes.len() && t.node(x).flags & flags::VIRTUAL == 0).collect();
+                    v.anchor = Some(anchor);
                 }
                 Act::Select(vi, n, reveal) => {
                     // an id from another tree (another volume, a stale menu) must not index this one
@@ -1433,9 +1454,17 @@ impl StrataApp {
                     #[cfg(not(windows))]
                     let _ = p;
                 }
-                Act::Exclude(p) => {
-                    if !self.settings.excluded.iter().any(|e| e.eq_ignore_ascii_case(&p)) {
-                        self.settings.excluded.push(p.clone());
+                Act::Exclude(paths) => {
+                    if paths.is_empty() {
+                        continue;
+                    }
+                    let before = self.settings.excluded.len();
+                    for p in &paths {
+                        if !self.settings.excluded.iter().any(|e| e.eq_ignore_ascii_case(p)) {
+                            self.settings.excluded.push(p.clone());
+                        }
+                    }
+                    if self.settings.excluded.len() > before {
                         self.settings.save();
                     }
                     for i in 0..self.vols.len() {
@@ -1443,7 +1472,11 @@ impl StrataApp {
                             self.run_analysis(i);
                         }
                     }
-                    self.toast(format!("Excluded from insights: {p}"), true);
+                    let msg = match paths.as_slice() {
+                        [p] => format!("Excluded from insights: {p}"),
+                        _ => format!("Excluded {} from insights; Settings lists them", fmt::count_of(paths.len() as u64, "item", "items")),
+                    };
+                    self.toast(msg, true);
                 }
                 Act::Delete(vi, nodes, permanent) => match self.plan_for_nodes(vi, &nodes, permanent) {
                     Ok(plan) => self.open_plan(plan),
@@ -1720,7 +1753,7 @@ impl StrataApp {
     pub(crate) fn entry_for(&self, vi: usize, t: &Tree, n: u32, bytes: u64, label: String, mode: Clean, cmd: Option<Cmd>, admin: bool) -> CleanEntry {
         let (linux, path) =
             if (n as usize) < t.nodes.len() { (t.graft_of(n).map(|g| (g.distro.clone(), t.linux_path(n).unwrap_or_default())), t.path(n)) } else { (None, String::new()) };
-        CleanEntry { vol: vi, node: n, path, linux, bytes, label, mode, cmd, admin, group: String::new(), on: true, danger: None, keep: Vec::new() }
+        CleanEntry { vol: vi, node: n, path, linux, bytes, label, mode, cmd, admin, group: String::new(), on: true, danger: None, keep: Vec::new(), dup: None }
     }
 
     /// The account whose Recycle Bin is "yours" on volume `vi` (the demo has its own).
@@ -1751,15 +1784,22 @@ impl StrataApp {
                 if let Some(a) = &self.vols[vi].analysis {
                     // the items whose sizes were taken out of the folders around them
                     // (duplicates and large files are listed on top of everything else)
-                    let nodes: FxHashSet<u32> = a
+                    let mut nodes: FxHashSet<u32> = a
                         .insights
                         .iter()
                         .filter(|i| !matches!(i.category, insights::Category::LargeFiles | insights::Category::Duplicates))
                         .flat_map(|i| i.items.iter().map(|it| it.node))
                         .collect();
+                    // a duplicate folder copy goes whole: the other copies hold what is inside it
+                    let t = &plan.snap[&vi].1;
+                    let copies: FxHashSet<u32> =
+                        plan.entries.iter().filter(|e| e.vol == vi && e.dup.is_some() && e.mode != Clean::Command && t.is_dir(e.node)).map(|e| e.node).collect();
+                    if !copies.is_empty() {
+                        nodes.retain(|&n| !t.ancestors(n).any(|x| copies.contains(&x)));
+                    }
                     plan.keep.insert(vi, Arc::new(nodes));
                     // what an item always leaves in place goes with its entry
-                    for e in plan.entries.iter_mut().filter(|e| e.vol == vi && e.mode != Clean::Command) {
+                    for e in plan.entries.iter_mut().filter(|e| e.vol == vi && e.mode != Clean::Command && e.dup.is_none()) {
                         if let Some(it) = a.insights.iter().flat_map(|i| i.items.iter()).find(|it| it.node == e.node && !it.keep.is_empty()) {
                             e.keep = it.keep.clone();
                         }
@@ -1782,7 +1822,8 @@ impl StrataApp {
         let Some(plan) = self.plan.as_mut() else {
             return;
         };
-        if plan.running {
+        // one copy of a duplicate is always left (the dialog says so and disables the button)
+        if plan.running || !every_copy_goes(&plan.entries).is_empty() {
             return;
         }
         plan.running = true;
@@ -2626,5 +2667,32 @@ impl eframe::App for StrataApp {
         }
         // runs still being written get two seconds of their own
         self.cleanlog.flush(Instant::now() + std::time::Duration::from_secs(2));
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn duplicates_found_for_an_older_tree_are_looked_for_again() {
+        let cc = eframe::CreationContext::_new_kittest(egui::Context::default());
+        let mut app = StrataApp::new(&cc, Opts { demo: true, scan_paths: Vec::new(), no_autoscan: true });
+        // the first analysis arrives (and is left unhandled: no run of duplicates starts here)
+        while !matches!(app.rx.recv_timeout(std::time::Duration::from_secs(120)), Ok(Msg::Analyzed(..)) | Err(_)) {}
+        let stale = |app: &mut StrataApp, analyzing: bool| {
+            // a cleanup changed the tree while duplicates were looked for
+            let v = &mut app.vols[0];
+            v.gen += 1;
+            (v.analyzing, v.dupes_running) = (analyzing, true);
+            let old = v.gen - 1;
+            app.tx.send(Msg::Dupes(0, old, Default::default())).unwrap();
+            app.process_msgs();
+            (app.vols[0].dupes.is_none(), app.vols[0].dupes_running)
+        };
+        // its analysis still runs: that one starts the next run when it is done
+        assert_eq!(stale(&mut app, true), (true, false));
+        // analyzed already: nothing else would, so the result that came too late starts it
+        assert_eq!(stale(&mut app, false), (true, true));
     }
 }
