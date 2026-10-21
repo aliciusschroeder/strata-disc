@@ -575,6 +575,15 @@ fn win_tree(seed: u64) -> (Tree, u32, u32) {
             s.many(vsix, 40, &[""], 2 * MB, 60 * MB, (2, 200));
         }
     }
+    // duplicates (fixed sizes and dates, no random draws, so nothing above moves): a
+    // second ISO (a third is in WSL), a thesis backed up whole and one recording of it
+    let isos = s.path(home, "Documents\\ISOs");
+    s.fl(isos, "ubuntu-24.04.2-desktop-amd64.iso", (6.1 * GB as f64) as u64, 420, 0);
+    let th = s.path(home, "Documents\\Thesis 2023");
+    thesis(&mut s, th);
+    let th = s.path(home, "Documents\\Backup\\Thesis 2023");
+    thesis(&mut s, th);
+    s.fl(dl, "interview-01.wav", 182 * MB, 650, 0);
     let t = s.b.finalize(TreeInfo {
         label: "C:".into(),
         root_path: "C:\\".into(),
@@ -589,6 +598,21 @@ fn win_tree(seed: u64) -> (Tree, u32, u32) {
     let _ = ubuntu_vhdx;
     let vhdx = t.resolve("Users\\sam\\AppData\\Local\\Packages\\CanonicalGroupLimited.Ubuntu24.04LTS_79rhkp1fndgsc\\LocalState\\ext4.vhdx").expect("demo vhdx");
     (t, vhdx, 0)
+}
+
+/// A thesis folder with fixed contents (two copies make a duplicate folder).
+fn thesis(s: &mut B, d: u32) {
+    let iv = s.dir(d, "interviews");
+    for (i, mb) in [182u64, 164, 201].into_iter().enumerate() {
+        s.fl(iv, &format!("interview-0{}.wav", i + 1), mb * MB, 650, 0);
+    }
+    s.fl(d, "survey-data.parquet", 48 * MB, 650, 0);
+    s.fl(d, "thesis.docx", 4 * MB, 650, 0);
+    s.fl(d, "thesis.pdf", 7 * MB, 650, 0);
+    let fig = s.dir(d, "figures");
+    for i in 0..24u64 {
+        s.fl(fig, &format!("fig{i:02}.png"), 150_000 + i * 9_000, 650, 0);
+    }
 }
 
 fn linux_tree(seed: u64) -> (TreeBuilder, HelperInfo) {
@@ -707,6 +731,9 @@ fn linux_tree(seed: u64) -> (TreeBuilder, HelperInfo) {
     s.many(tr, 30, &["zip", "tar", "log"], MB, 300 * MB, (10, 200));
     let rt = s.dir(root, "root");
     s.many(rt, 10, &["log", "sh"], 100, 50_000, (10, 300));
+    // the third copy of the ISO in Windows' Downloads and Documents
+    let isos = s.path(home, "isos");
+    s.fl(isos, "ubuntu-24.04.2-desktop-amd64.iso", (6.1 * GB as f64) as u64, 30, 0);
     let files_alloc: u64 = s.b.nodes.iter().map(|n| n.alloc).sum();
     let used = files_alloc + 1900 * MB;
     let total = 1024 * GB;

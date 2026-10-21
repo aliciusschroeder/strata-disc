@@ -5,14 +5,18 @@
 ### Added
 
 - Insight cards: Ctrl+click and Shift+click select several items, and the right-click menu excludes all selected ones from insights at once (also for a multi-selection in the tree); Esc clears the selection. The exclusion list in Settings scrolls and keeps Remove in reach for long paths.
+- Duplicate folders card: folders whose whole contents are identical, confirmed by the hashes of every file, with model repos stored on both Windows and WSL. Their files are not listed again under Duplicate files.
 
 ### Changed
 
+- One duplicate item per file or folder, naming the places of its copies ("3 copies · ISOs, Ubuntu-24.04 isos, Downloads") instead of one item per extra copy. Duplicate cards follow the insight size threshold per item.
+- Copies of a duplicate hard linked elsewhere, which free nothing, are never ticked by default.
 - Ctrl+click on a selected row clears its highlight, as in Explorer, and Del leaves that row out.
+- The duplicate hash cache is written only when it changed; when full it keeps the hashes in use instead of starting over.
 
 ### Fixed
 
-- Excluding an item from insights hides it in every card: Largest files, cold data, Downloads, model caches, toolchains, system and WSL cards refill or drop it.
+- Excluding an item from insights hides it in every card: Largest files, cold data, Downloads, model caches, toolchains, system and WSL cards refill or drop it. A duplicate leaves when one of its copies is excluded; a copy inside an excluded folder is kept and the other copies are still offered.
 
 ## [1.1.0] - 2026-10-21
 

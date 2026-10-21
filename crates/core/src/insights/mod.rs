@@ -114,6 +114,30 @@ pub struct Item {
     /// Visual Studio Installer's instance records in its cache folder).
     #[serde(default)]
     pub keep: Vec<u32>,
+    /// Duplicates: every copy, in order: the one kept by default (none when
+    /// copies inside duplicate folders stand for it), those deleted by default
+    /// (`node` is the first), then the copies inside duplicate folders, which
+    /// stay. The note reads `<n> copies · <places>`.
+    #[serde(default)]
+    pub copies: Vec<DupCopy>,
+}
+
+/// One copy of a duplicate item (see `Item::copies`).
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct DupCopy {
+    pub node: u32,
+    /// The shortest end of its folder's path that tells it from the other
+    /// copies ("Downloads", "Documents\\ISOs", "Ubuntu-24.04 isos").
+    pub place: String,
+    /// Cleaning leaves it by default: the copy kept, one inside a duplicate
+    /// folder, one that frees nothing (hard linked elsewhere), or one in or
+    /// around a path excluded from insights.
+    pub keep: bool,
+    /// Inside a copy of a duplicate folder: that folder's card handles it,
+    /// so it is listed here but never deleted from here.
+    pub inside: bool,
+    /// Bytes deleting this copy frees (hard-link aware).
+    pub bytes: u64,
 }
 
 /// Another way to clean an item, which the user can pick instead of the
@@ -577,6 +601,7 @@ impl<'a> Ctx<'a> {
             mode_label: String::new(),
             alts: Vec::new(),
             keep: Vec::new(),
+            copies: Vec::new(),
         }
     }
 

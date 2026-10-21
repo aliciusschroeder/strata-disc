@@ -181,7 +181,9 @@ pub struct Volume {
     pub view: View,
     pub wsl: Vec<WslSlot>,
     pub last_scan_ms: u64,
-    pub dupes: Option<Vec<strata_core::dupes::DupGroup>>,
+    /// Duplicate sets of the tree they were found in (ids stay valid while a
+    /// cleanup keeps them; copies changed since drop out where they are used).
+    pub dupes: Option<Arc<strata_core::dupes::DupIndex>>,
     pub dupes_gen: u64,
     pub dupes_running: bool,
     pub dupes_cancel: Arc<std::sync::atomic::AtomicBool>,

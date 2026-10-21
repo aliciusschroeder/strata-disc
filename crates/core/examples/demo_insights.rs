@@ -49,11 +49,23 @@ fn main() {
     let t2 = std::time::Instant::now();
     let g = strata_core::dupes::size_groups(&tree, 32 << 20, 6000);
     let d = strata_core::dupes::by_name_and_size(&tree, &g);
-    println!("dupes: {} size groups, {} name groups in {:?}", g.len(), d.len(), t2.elapsed());
-    if let Some(i) = strata_core::dupes::insight(&tree, &d, fmt::now_minutes()) {
+    let t3 = std::time::Instant::now();
+    let fg = strata_core::dupes::folder_groups(&tree, 32 << 20, 100_000);
+    let t4 = std::time::Instant::now();
+    let dirs = strata_core::dupes::folders_by_name(&tree, &fg);
+    let idx = strata_core::dupes::index(&tree, &d, &dirs);
+    let cards = strata_core::dupes::cards(&tree, &idx, &env);
+    println!("\ndupes: {} size groups, {} name groups in {:?}; folder_groups {} in {:?}; confirm+index+cards {:?}", g.len(), d.len(), t3 - t2, fg.len(), t4 - t3, t4.elapsed());
+    for g in &fg {
+        println!("   folder group: {}", g.iter().map(|&n| tree.path(n)).collect::<Vec<_>>().join(" = "));
+    }
+    for i in &cards {
         println!("{} — {} ({} items) {}", i.title, fmt::size(i.bytes), i.items.len(), i.summary);
         for it in i.items.iter().take(6) {
             println!("   {} {} | {}", it.label, fmt::size(it.bytes), it.note);
+            for c in &it.copies {
+                println!("      {} {} {}", if c.keep { "keep" } else { "    " }, if c.inside { "(inside)" } else { "        " }, tree.path(c.node));
+            }
         }
     }
 }

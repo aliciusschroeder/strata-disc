@@ -971,10 +971,47 @@ fn with_cache<R>(f: impl FnOnce(&mut FxHashMap<HashKey, String>) -> R) -> R {
     f(m)
 }
 
-fn save_hash_cache() {
+/// What the session keeps beside `HASHES`. Sample hashes of files under
+/// `SMALL_FILE`, which folder checks read by the thousand: cheap to read
+/// again, so kept for the session only and the cache on disk stays small
+/// (same key as `HASHES`).
+#[derive(Default)]
+struct Session {
+    small: FxHashMap<HashKey, String>,
+    /// `HASHES` keys used or added this session (by their hash): what an overfull cache keeps.
+    touched: FxHashSet<u64>,
+    /// `HASHES` changed since it was read or saved.
+    dirty: bool,
+}
+static SESSION: parking_lot::Mutex<Option<Session>> = parking_lot::Mutex::new(None);
+const SMALL_FILE: u64 = 1 << 20;
+
+fn key_id(k: &HashKey) -> u64 {
+    use std::hash::{Hash, Hasher};
+    let mut h = rustc_hash::FxHasher::default();
+    k.hash(&mut h);
+    h.finish()
+}
+
+/// Both caches: (persisted, this session's).
+fn with_caches<R>(f: impl FnOnce(&mut FxHashMap<HashKey, String>, &mut Session) -> R) -> R {
     with_cache(|m| {
+        let mut s = SESSION.lock();
+        f(m, s.get_or_insert_with(Session::default))
+    })
+}
+
+/// Writes `HASHES` when it changed. Keys of files changed or gone pile up: an
+/// overfull cache keeps what this session used, not nothing.
+fn save_hash_cache() {
+    with_caches(|m, s| {
+        // tests never write the user's cache
+        if !s.dirty || cfg!(test) {
+            return;
+        }
+        s.dirty = false;
         if m.len() > 200_000 {
-            m.clear();
+            m.retain(|k, _| s.touched.contains(&key_id(k)));
         }
         let v: Vec<(&HashKey, &String)> = m.iter().collect();
         if let Ok(js) = serde_json::to_vec(&v) {
@@ -987,18 +1024,39 @@ fn save_hash_cache() {
     });
 }
 
-pub fn find_duplicates(t: &Tree, groups: &[Vec<u32>], cancel: &std::sync::atomic::AtomicBool) -> Vec<strata_core::dupes::DupGroup> {
-    use strata_core::dupes::DupGroup;
+/// Content id of a hash's hex digits (the first 128 bits; a sample hash has just those).
+fn hash_id(hex: &str) -> Option<u128> {
+    u128::from_str_radix(hex.get(..32)?, 16).ok()
+}
+
+/// Duplicate files among the size groups and duplicate folders among the
+/// folder candidates (`dupes::folder_groups`): (files, folders). Every file
+/// involved gets a sampled hash; the most wasteful matches get full hashes
+/// within a read budget, files first, folders from what is left.
+pub fn find_duplicates(t: &Tree, groups: &[Vec<u32>], folders: &[Vec<u32>], cancel: &AtomicBool) -> (Vec<strata_core::dupes::DupGroup>, Vec<strata_core::dupes::DupGroup>) {
+    use strata_core::dupes::{confirm_folders, DupGroup};
+    let stop = || cancel.load(Ordering::Relaxed);
     let hash_nodes = |nodes: &[u32], full: bool| -> FxHashMap<u32, String> {
         let mut out = FxHashMap::default();
         let mut local: Vec<(u32, String)> = Vec::new();
         let mut linux: FxHashMap<String, Vec<(u32, String)>> = FxHashMap::default();
         let key = |n: u32, p: &str| -> HashKey { (p.to_string(), t.node(n).size, t.node(n).mtime, full) };
-        with_cache(|m| {
+        let small = |n: u32| !full && t.node(n).size < SMALL_FILE;
+        with_caches(|m, s| {
             for &n in nodes {
                 let p = t.path(n);
-                if let Some(h) = m.get(&key(n, &p)) {
-                    out.insert(n, h.clone());
+                let k = key(n, &p);
+                let hit = if small(n) {
+                    s.small.get(&k).cloned()
+                } else {
+                    let h = m.get(&k).cloned();
+                    if h.is_some() {
+                        s.touched.insert(key_id(&k));
+                    }
+                    h
+                };
+                if let Some(h) = hit {
+                    out.insert(n, h);
                     continue;
                 }
                 match t.graft_of(n) {
@@ -1015,7 +1073,7 @@ pub fn find_duplicates(t: &Tree, groups: &[Vec<u32>], cancel: &std::sync::atomic
             }
         }
         for (distro, list) in linux {
-            if cancel.load(std::sync::atomic::Ordering::Relaxed) {
+            if stop() {
                 break;
             }
             let paths: Vec<String> = list.iter().map(|x| x.1.clone()).collect();
@@ -1025,15 +1083,47 @@ pub fn find_duplicates(t: &Tree, groups: &[Vec<u32>], cancel: &std::sync::atomic
                 }
             }
         }
-        with_cache(|m| {
+        with_caches(|m, s| {
+            if s.small.len() > 300_000 {
+                s.small.clear();
+            }
             for (n, h) in fresh {
-                m.insert(key(n, &t.path(n)), h.clone());
+                let k = key(n, &t.path(n));
+                if small(n) {
+                    s.small.insert(k, h.clone());
+                } else {
+                    s.touched.insert(key_id(&k));
+                    s.dirty = true;
+                    m.insert(k, h.clone());
+                }
                 out.insert(n, h);
             }
         });
         out
     };
-    let all: Vec<u32> = groups.iter().flatten().copied().collect();
+    // every file below the folder candidates, for their content check
+    let in_groups: FxHashSet<u32> = groups.iter().flatten().copied().collect();
+    let mut all: Vec<u32> = groups.iter().flatten().copied().collect();
+    let mut walked: FxHashSet<u32> = FxHashSet::default();
+    for &m in folders.iter().flatten() {
+        let mut stack = vec![m];
+        while let Some(d) = stack.pop() {
+            if !walked.insert(d) {
+                continue;
+            }
+            for &c in t.children(d) {
+                let nd = t.node(c);
+                if nd.flags & flags::DELETED != 0 {
+                    continue;
+                }
+                if nd.is_dir() || nd.child_count > 0 {
+                    stack.push(c);
+                } else if !in_groups.contains(&c) {
+                    all.push(c);
+                }
+            }
+        }
+    }
     let partial = hash_nodes(&all, false);
     let mut cands: Vec<Vec<u32>> = Vec::new();
     for g in groups {
@@ -1046,25 +1136,25 @@ pub fn find_duplicates(t: &Tree, groups: &[Vec<u32>], cancel: &std::sync::atomic
         cands.extend(by.into_values().filter(|v| v.len() >= 2));
     }
     cands.sort_by_key(|g| std::cmp::Reverse(t.node(g[0]).size * (g.len() as u64 - 1)));
-    if cancel.load(std::sync::atomic::Ordering::Relaxed) {
-        return Vec::new();
+    if stop() {
+        return (Vec::new(), Vec::new());
     }
     // full hashes for the most wasteful groups within a read budget, in one batch
     // (one helper start per distro instead of one per group)
     let mut budget: u64 = 24 << 30;
     let mut chosen: Vec<Vec<u32>> = Vec::new();
-    let mut out = Vec::new();
+    let mut files = Vec::new();
     for g in cands {
         let cost = t.node(g[0]).size * g.len() as u64;
         if cost <= budget {
             budget -= cost;
             chosen.push(g);
         } else {
-            out.push(DupGroup { size: t.node(g[0]).size, nodes: g, verified: false });
+            files.push(DupGroup { size: t.node(g[0]).size, nodes: g, verified: false });
         }
     }
     let all: Vec<u32> = chosen.iter().flatten().copied().collect();
-    let full = hash_nodes(&all, true);
+    let mut full = hash_nodes(&all, true);
     for g in chosen {
         let mut by: FxHashMap<&str, Vec<u32>> = FxHashMap::default();
         for n in &g {
@@ -1073,14 +1163,70 @@ pub fn find_duplicates(t: &Tree, groups: &[Vec<u32>], cancel: &std::sync::atomic
             }
         }
         for v in by.into_values().filter(|v| v.len() >= 2) {
-            out.push(DupGroup { size: t.node(v[0]).size, nodes: v, verified: true });
+            files.push(DupGroup { size: t.node(v[0]).size, nodes: v, verified: true });
+        }
+    }
+    if stop() {
+        save_hash_cache();
+        return (Vec::new(), Vec::new());
+    }
+    // folders by sampled content; a sample of a small file is all of it
+    let whole = |n: u32| t.node(n).size <= 3 * strata_core::hash::SAMPLE as u64;
+    let sample = |n: u32| partial.get(&n).and_then(|h| hash_id(h)).map(|id| (id, whole(n)));
+    let mut dirs: Vec<DupGroup> = Vec::new();
+    // likely copies and the files of theirs not read in full yet
+    let mut pending: Vec<(DupGroup, Vec<u32>)> = Vec::new();
+    for g in confirm_folders(t, folders, sample) {
+        if g.verified {
+            dirs.push(g);
+            continue;
+        }
+        let mut missing = Vec::new();
+        for &m in &g.nodes {
+            t.for_each_in(m, |c, nd| {
+                if !nd.is_dir() && nd.child_count == 0 && !whole(c) && !full.contains_key(&c) {
+                    missing.push(c);
+                }
+            });
+        }
+        pending.push((g, missing));
+    }
+    // full reads for the most wasteful within what the files left of the budget; the files
+    // of a group nested in one picked before are read (and paid for) once
+    pending.sort_by_key(|(g, _)| std::cmp::Reverse(t.node(g.nodes[0]).alloc * (g.nodes.len() as u64 - 1)));
+    let mut read: Vec<u32> = Vec::new();
+    let mut queued: FxHashSet<u32> = FxHashSet::default();
+    let picked: Vec<bool> = pending
+        .iter()
+        .map(|(_, missing)| {
+            let new: Vec<u32> = missing.iter().copied().filter(|n| !queued.contains(n)).collect();
+            let cost: u64 = new.iter().map(|&n| t.node(n).size).sum();
+            let fits = cost <= budget;
+            if fits {
+                budget -= cost;
+                queued.extend(&new);
+                read.extend(new);
+            }
+            fits
+        })
+        .collect();
+    if !read.is_empty() && !stop() {
+        full.extend(hash_nodes(&read, true));
+    }
+    let content = |n: u32| if whole(n) { sample(n) } else { full.get(&n).and_then(|h| hash_id(h)).map(|id| (id, true)) };
+    for ((g, missing), picked) in pending.into_iter().zip(picked) {
+        // a file that could not be read leaves the match as it was
+        if picked && missing.iter().all(|n| full.contains_key(n)) {
+            dirs.extend(confirm_folders(t, &[g.nodes], content));
+        } else {
+            dirs.push(g);
         }
     }
     save_hash_cache();
-    if cancel.load(std::sync::atomic::Ordering::Relaxed) {
-        return Vec::new();
+    if stop() {
+        return (Vec::new(), Vec::new());
     }
-    out
+    (files, dirs)
 }
 
 #[cfg(test)]
@@ -1628,6 +1774,77 @@ mod tests {
         assert!(rep.freed < 400_000, "missing file must not count: {}", rep.freed);
         assert_eq!(rep.errors.len(), 1, "{:?}", rep.errors);
         assert!(rep.removed.iter().any(|r| r.node == gone && r.dest == Dest::Gone));
+        let _ = std::fs::remove_dir_all(&base);
+    }
+
+    /// Folders `names` under a new temp folder `tag`, each with a small file and
+    /// `sub` holding a 600 KiB file and a note; `D` differs in one byte of the big
+    /// file that no sample reads. Scanned as a tree.
+    #[cfg(windows)]
+    fn dup_dirs(tag: &str, names: &[&str]) -> (std::path::PathBuf, Tree) {
+        let base = std::env::temp_dir().join(format!("strata-{tag}-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&base);
+        let big: Vec<u8> = (0..600 * 1024u32).map(|i| (i % 251) as u8).collect();
+        for d in names {
+            let sub = base.join(d).join("sub");
+            std::fs::create_dir_all(&sub).unwrap();
+            std::fs::write(base.join(d).join("small.txt"), b"the same small file").unwrap();
+            std::fs::write(sub.join("note.txt"), b"a note").unwrap();
+            let mut b = big.clone();
+            if *d == "D" {
+                // between the first sample (64 KiB) and the middle one
+                b[100_000] ^= 1;
+            }
+            std::fs::write(sub.join("big.bin"), &b).unwrap();
+        }
+        let prog = strata_core::walk::Progress::default();
+        let t = platform::scan_folder(&base.to_string_lossy(), &prog).unwrap();
+        (base, t)
+    }
+
+    /// Folders alike by names, sizes and samples count once a full read of
+    /// their large files agrees; a difference no sample reads splits them, a
+    /// file that cannot be read keeps them out, and one that fails only its
+    /// full read leaves them as likely copies.
+    #[cfg(windows)]
+    #[test]
+    fn duplicate_folders_are_confirmed_by_their_content() {
+        use strata_core::dupes::{folder_groups, DupGroup};
+        let stop = AtomicBool::new(false);
+        let find = |t: &Tree| find_duplicates(t, &[], &folder_groups(t, 1, 100_000), &stop);
+        let sorted = |g: &DupGroup| {
+            let mut v = g.nodes.clone();
+            v.sort_unstable();
+            v
+        };
+        // A and B alike, D only by its samples
+        let (base, t) = dup_dirs("dupdirs", &["A", "B", "D"]);
+        let n = |p: &[&str]| t.resolve_from(t.root, p).unwrap();
+        assert_eq!(folder_groups(&t, 1, 100_000).len(), 2, "the folders and their sub folders");
+        let (files, dirs) = find(&t);
+        assert!(files.is_empty());
+        let mut got: Vec<(Vec<u32>, bool)> = dirs.iter().map(|g| (sorted(g), g.verified)).collect();
+        got.sort();
+        let mut want = vec![(vec![n(&["A"]), n(&["B"])], true), (vec![n(&["A", "sub"]), n(&["B", "sub"])], true)];
+        want.iter_mut().for_each(|w| w.0.sort_unstable());
+        want.sort();
+        assert_eq!(got, want);
+        let _ = std::fs::remove_dir_all(&base);
+        // a file gone after the scan: no sample, no comparison
+        let (base, t) = dup_dirs("dupgone", &["A", "B"]);
+        std::fs::remove_file(base.join("B").join("sub").join("big.bin")).unwrap();
+        assert!(find(&t).1.is_empty());
+        let _ = std::fs::remove_dir_all(&base);
+        // its sample known (cached) but its full read failing: likely copies, not confirmed
+        let (base, t) = dup_dirs("duplikely", &["A", "B"]);
+        let bb = t.resolve_from(t.root, &["B", "sub", "big.bin"]).unwrap();
+        let sample = strata_core::hash::partial(&base.join("B").join("sub").join("big.bin")).unwrap();
+        with_caches(|_, s| s.small.insert((t.path(bb), t.node(bb).size, t.node(bb).mtime, false), format!("{sample:032x}")));
+        std::fs::remove_file(base.join("B").join("sub").join("big.bin")).unwrap();
+        let (a, b) = (t.resolve_from(t.root, &["A"]).unwrap(), t.resolve_from(t.root, &["B"]).unwrap());
+        let dirs = find(&t).1;
+        let top = dirs.iter().find(|g| g.nodes.contains(&a)).expect("a likely match");
+        assert!(top.nodes.contains(&b) && !top.verified, "{dirs:?}");
         let _ = std::fs::remove_dir_all(&base);
     }
 
