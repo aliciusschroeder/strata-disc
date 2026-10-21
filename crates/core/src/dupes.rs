@@ -123,10 +123,10 @@ fn side(t: &Tree, n: u32) -> String {
 /// Windows copy (or the oldest overall). Copies inside a Hugging Face or
 /// LM Studio repo are listed per repo, since deleting single shards only
 /// makes the tool download them again.
-pub fn insight(t: &Tree, groups: &[DupGroup], now: u32) -> Option<Insight> {
+pub fn insight(t: &Tree, groups: &[DupGroup], now: u32, min: u64) -> Option<Insight> {
     let mut items: Vec<Item> = Vec::new();
-    let mut cross = 0usize;
-    let mut waste = 0u64;
+    // item node -> (extra copies in it, its group has copies on both sides of WSL)
+    let mut copies: FxHashMap<u32, (usize, bool)> = FxHashMap::default();
     // unit node -> (item index)
     let mut unit_items: FxHashMap<u32, usize> = FxHashMap::default();
     for g in groups {
@@ -136,18 +136,17 @@ pub fn insight(t: &Tree, groups: &[DupGroup], now: u32) -> Option<Insight> {
         }
         let has_linux = nodes.iter().any(|&n| t.node(n).flags & flags::LINUX != 0);
         let has_win = nodes.iter().any(|&n| t.node(n).flags & flags::LINUX == 0);
-        if has_linux && has_win {
-            cross += 1;
-        }
         nodes.sort_by_key(|&n| (t.node(n).flags & flags::LINUX != 0, t.node(n).mtime, t.path(n).len()));
         let keep = nodes[0];
         let keep_side = side(t, keep);
         let how_sure = if g.verified { "identical content" } else { "same size and sampled content" };
         for &n in &nodes[1..] {
             let nd = t.node(n);
-            waste += nd.alloc;
             let n_side = side(t, n);
-            if let Some(u) = unit_of(t, n) {
+            let unit = unit_of(t, n);
+            let c = copies.entry(unit.as_ref().map_or(n, |u| u.node)).or_default();
+            *c = (c.0 + 1, c.1 || (has_linux && has_win));
+            if let Some(u) = unit {
                 if let Some(&ix) = unit_items.get(&u.node) {
                     let it = &mut items[ix];
                     it.bytes += nd.alloc;
@@ -212,18 +211,22 @@ pub fn insight(t: &Tree, groups: &[DupGroup], now: u32) -> Option<Insight> {
             });
         }
     }
+    // the size threshold as on every card; copies are never split per side
+    crate::insights::hide_small(&mut items, min, |_| ());
     if items.is_empty() {
         return None;
     }
     items.sort_by(|a, b| b.bytes.cmp(&a.bytes));
     let _ = now;
-    let files: usize = groups.iter().map(|g| g.nodes.len().saturating_sub(1)).sum();
-    let repos = unit_items.len();
+    let waste: u64 = items.iter().map(|i| i.bytes).sum();
+    let files: usize = items.iter().filter_map(|i| copies.get(&i.node)).map(|c| c.0).sum();
+    let cross = items.iter().any(|i| copies.get(&i.node).is_some_and(|c| c.1));
+    let repos = items.iter().filter(|i| unit_items.contains_key(&i.node)).count();
     let mut summary = format!("{} wasted by {files} extra cop{}", fmt::size(waste), if files == 1 { "y" } else { "ies" });
     if repos > 0 {
         summary.push_str(&format!(" · {repos} model repo{} stored twice", if repos == 1 { "" } else { "s" }));
     }
-    if cross > 0 {
+    if cross {
         summary.push_str(" · on both Windows and WSL");
     }
     Some(Insight {
@@ -270,7 +273,7 @@ mod tests {
     fn model_copies_are_removed_from_their_own_hub() {
         let (t, e) = crate::demo::build(42);
         let g = size_groups(&t, 32 << 20, 6000);
-        let ins = insight(&t, &by_name_and_size(&t, &g), e.now).expect("duplicates");
+        let ins = insight(&t, &by_name_and_size(&t, &g), e.now, e.min_bytes).expect("duplicates");
         let it = ins.items.iter().find(|i| i.label.starts_with("Qwen/Qwen3-8B")).expect("model copy");
         let c = it.cmd.as_ref().unwrap();
         assert_eq!((c.text.as_str(), c.shell.as_str()), ("HF_HUB_CACHE=/home/sam/.cache/huggingface/hub hf cache rm model/Qwen/Qwen3-8B -y", "wsl:Ubuntu-24.04"));

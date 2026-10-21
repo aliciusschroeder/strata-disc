@@ -955,8 +955,9 @@ impl StrataApp {
                     self.settle(i);
                 }
                 Msg::Analyzed(i, gen, mut a) => {
+                    // duplicates are found after the analysis, with the same size threshold
                     if let (Some(d), Some(t)) = (&self.vols[i].dupes, &self.vols[i].tree) {
-                        if let Some(ins) = strata_core::dupes::insight(t, d, self.now_m()) {
+                        if let Some(ins) = strata_core::dupes::insight(t, d, self.now_m(), self.settings.min_insight_mb << 20) {
                             a.insights.push(ins);
                         }
                     }

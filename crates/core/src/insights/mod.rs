@@ -148,6 +148,47 @@ impl Item {
             None => &self.mode_label,
         }
     }
+
+    /// The size the item counts with against the size threshold: what cleaning
+    /// it frees, or its size on disk where that is unknown (a command without a
+    /// known yield, an item kept in place).
+    pub fn shown_bytes(&self) -> u64 {
+        match self.clean {
+            Clean::Command | Clean::None if self.bytes == 0 => self.size,
+            _ => self.bytes,
+        }
+    }
+
+    /// Whether the item is worth suggesting on its own at threshold `min` (`Env::min_bytes`);
+    /// smaller ones can be together (see `hide_small`).
+    pub fn big_enough(&self, min: u64) -> bool {
+        self.shown_bytes() >= min
+    }
+}
+
+/// Leaves out the items smaller than `min` (`Env::min_bytes`) unless the small ones on their
+/// side (`side`: Windows, each distro) add up to it: one 9 MB build folder left over is no
+/// suggestion, forty node_modules of 50 MB are 2 GB of one. Returns what it left out, as
+/// (node, size counted).
+pub fn hide_small<S: Eq + std::hash::Hash>(items: &mut Vec<Item>, min: u64, side: impl Fn(&Item) -> S) -> Vec<(u32, u64)> {
+    let sides: Vec<S> = items.iter().map(side).collect();
+    let mut small: FxHashMap<&S, u64> = FxHashMap::default();
+    for (it, s) in items.iter().zip(&sides) {
+        if !it.big_enough(min) {
+            *small.entry(s).or_default() += it.shown_bytes();
+        }
+    }
+    let keep: Vec<bool> = items.iter().zip(&sides).map(|(it, s)| it.big_enough(min) || small.get(s).is_some_and(|&b| b >= min)).collect();
+    let mut hidden = Vec::new();
+    let mut k = keep.into_iter();
+    items.retain(|it| {
+        let keep = k.next().unwrap_or(true);
+        if !keep {
+            hidden.push((it.node, it.shown_bytes()));
+        }
+        keep
+    });
+    hidden
 }
 
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
@@ -191,6 +232,12 @@ impl Insight {
         self.items.iter().filter(|i| i.selected).map(|i| i.bytes).sum()
     }
 
+    /// Whether the card is worth suggesting at threshold `min` (`Env::min_bytes`):
+    /// its items add up to `min` (see `Item::shown_bytes`). "Good to know" cards always are.
+    pub fn big_enough(&self, min: u64) -> bool {
+        self.safety == Safety::Info || self.items.iter().map(Item::shown_bytes).sum::<u64>() >= min
+    }
+
     /// The title without the " · WSL <distro>" a per-distro card ends with,
     /// for views that show `distro` as a badge.
     pub fn plain_title(&self) -> &str {
@@ -229,7 +276,9 @@ pub struct Env {
     pub ram_bytes: u64,
     pub wsl: Vec<WslDistro>,
     pub docker: Option<DockerDf>,
-    /// Minimum bytes for a group to be reported.
+    /// Smallest suggestion worth showing: items below it are left out unless
+    /// the small ones on their side of a card add up to it (see `hide_small`),
+    /// and so is a card left without items. "Good to know" cards always show in full.
     pub min_bytes: u64,
     /// Windows user profile folder name of the person running the app.
     pub user: Option<String>,
@@ -294,10 +343,16 @@ struct Ctx<'a> {
     /// Docker Desktop is installed (its distro or data disk exists).
     docker_desktop: bool,
     groups: FxHashMap<&'static str, Vec<Item>>,
-    extra: Vec<Insight>,
+    /// Special analyzers' cards, cut per side by `finish` once nested items
+    /// are counted, each with what fills in its bytes and summary then.
+    extra: Vec<(Insight, Fill<'a>)>,
     /// node -> knowledge reference, for explain()
     pub known: FxHashMap<u32, Known>,
 }
+
+/// Fills in what a special card's figures depend on (bytes, summary) from the
+/// items it is left with.
+type Fill<'a> = Box<dyn Fn(&Ctx<'a>, &mut Insight) + 'a>;
 
 #[derive(Clone, Copy, Debug)]
 pub enum Known {
@@ -311,6 +366,8 @@ pub struct Analysis {
     pub insights: Vec<Insight>,
     pub known: FxHashMap<u32, Known>,
     pub ms: u64,
+    /// Items the size threshold left out (`hide_small`), and what they hold.
+    pub hidden: (usize, u64),
 }
 
 pub fn analyze(t: &Tree, env: &Env) -> Analysis {
@@ -970,7 +1027,7 @@ impl<'a> Ctx<'a> {
                 idx.entry(it.node).or_insert((0, gi, ii));
             }
         }
-        for (ei, ins) in self.extra.iter().enumerate() {
+        for (ei, (ins, _)) in self.extra.iter().enumerate() {
             if ins.category == Category::LargeFiles {
                 continue;
             }
@@ -1016,7 +1073,7 @@ impl<'a> Ctx<'a> {
         for (loc, b, mtime) in deductions {
             let it = match loc.0 {
                 0 => self.groups.get_mut(keys[loc.1]).and_then(|v| v.get_mut(loc.2)),
-                _ => self.extra.get_mut(loc.1).and_then(|i| i.items.get_mut(loc.2)),
+                _ => self.extra.get_mut(loc.1).and_then(|i| i.0.items.get_mut(loc.2)),
             };
             if let Some(it) = it {
                 if sweeps(&it.clean, mtime) {
@@ -1027,7 +1084,7 @@ impl<'a> Ctx<'a> {
                 }
             }
         }
-        for ins in self.extra.iter_mut() {
+        for (ins, _) in self.extra.iter_mut() {
             if ins.category != Category::LargeFiles && ins.items.iter().all(|i| i.clean != Clean::Command) {
                 let sel: u64 = ins.items.iter().filter(|i| i.selected).map(|i| i.bytes).sum();
                 let all: u64 = ins.items.iter().map(|i| i.bytes).sum();
@@ -1042,14 +1099,29 @@ impl<'a> Ctx<'a> {
     fn item_at(&self, keys: &[&'static str], loc: (u8, usize, usize)) -> Option<&Item> {
         match loc.0 {
             0 => self.groups.get(keys[loc.1]).and_then(|v| v.get(loc.2)),
-            _ => self.extra.get(loc.1).and_then(|i| i.items.get(loc.2)),
+            _ => self.extra.get(loc.1).and_then(|i| i.0.items.get(loc.2)),
         }
     }
 
     fn finish(mut self) -> Analysis {
+        // items below the size threshold are left out before nested sizes are
+        // counted, so the folder around a hidden one still counts it
+        let min = self.env.min_bytes;
+        let mut hidden: Vec<(u32, u64)> = Vec::new();
+        let mut groups = std::mem::take(&mut self.groups);
+        for (gid, items) in groups.iter_mut() {
+            if kb::GROUPS.iter().any(|g| g.id == *gid && g.safety != Safety::Info) {
+                hidden.extend(hide_small(items, min, |i| self.side(i.node)));
+            }
+        }
+        self.groups = groups;
+        let mut extra = std::mem::take(&mut self.extra);
+        for (ins, _) in extra.iter_mut().filter(|(i, _)| i.safety != Safety::Info) {
+            hidden.extend(hide_small(&mut ins.items, min, |i| self.side(i.node)));
+        }
+        self.extra = extra;
         self.dedupe_nested();
         let mut out: Vec<Insight> = Vec::new();
-        let min = self.env.min_bytes.max(1);
         let groups = std::mem::take(&mut self.groups);
         for (gid, mut items) in groups {
             let Some(g) = kb::GROUPS.iter().find(|g| g.id == gid) else { continue };
@@ -1059,11 +1131,6 @@ impl<'a> Ctx<'a> {
                 continue;
             }
             items.sort_by(|a, b| b.bytes.cmp(&a.bytes).then(b.size.cmp(&a.size)));
-            // the whole group against the threshold, so both WSL settings offer the same items
-            let size: u64 = items.iter().map(|i| i.size).sum();
-            if size < min && g.safety != Safety::Info {
-                continue;
-            }
             let mut ins = Insight {
                 id: g.id.to_string(),
                 title: g.title.to_string(),
@@ -1094,13 +1161,31 @@ impl<'a> Ctx<'a> {
                     it.note = "only if the engine above is not in use".into();
                 }
             }
+            // again: the items nested in an item can have taken it below the threshold
+            if ins.safety != Safety::Info {
+                hidden.extend(hide_small(&mut ins.items, min, |i| self.side(i.node)));
+                if ins.items.is_empty() {
+                    continue;
+                }
+            }
             for mut p in self.split(ins) {
                 p.bytes = p.items.iter().map(|i| i.bytes).sum();
                 p.summary = group_summary(g, &p.items, self.env.now);
                 out.push(p);
             }
         }
-        out.append(&mut self.extra);
+        for (mut ins, fill) in std::mem::take(&mut self.extra) {
+            if ins.safety != Safety::Info {
+                hidden.extend(hide_small(&mut ins.items, min, |i| self.side(i.node)));
+                if ins.items.is_empty() {
+                    continue;
+                }
+            }
+            for mut p in self.split(ins) {
+                fill(&self, &mut p);
+                out.push(p);
+            }
+        }
         for i in out.iter_mut() {
             let w = match i.safety {
                 Safety::Safe => 1.0,
@@ -1111,7 +1196,13 @@ impl<'a> Ctx<'a> {
             i.score = i.bytes.max(i.items.iter().map(|x| x.size).sum::<u64>() / 4) as f64 * w;
         }
         out.sort_by(|a, b| b.score.partial_cmp(&a.score).unwrap_or(std::cmp::Ordering::Equal));
-        Analysis { insights: out, known: self.known, ms: 0 }
+        // a hidden folder inside another one is in its size already
+        hidden.sort_unstable();
+        hidden.dedup_by_key(|h| h.0);
+        let set: FxHashSet<u32> = hidden.iter().map(|h| h.0).collect();
+        hidden.retain(|h| !self.t.ancestors(h.0).any(|a| set.contains(&a)));
+        let hidden = (hidden.len(), hidden.iter().map(|h| h.1).sum());
+        Analysis { insights: out, known: self.known, ms: 0, hidden }
     }
 
     /// Cuts a card into the cards `Env::wsl_cards` asks for. Separate: the
@@ -1205,16 +1296,14 @@ impl<'a> Ctx<'a> {
         self.push_split(ins, |_, _| {});
     }
 
-    /// Adds a special analyzer's card, cut per side as `split` does; `fill`
-    /// recomputes what depends on the items (bytes, summary) for each card.
-    fn push_split(&mut self, ins: Insight, fill: impl Fn(&Self, &mut Insight)) {
-        if ins.bytes == 0 && ins.safety != Safety::Info && ins.items.is_empty() {
+    /// Adds a special analyzer's card, cut per side as `split` does once
+    /// `finish` has left out the items below the size threshold; `fill`
+    /// computes what depends on the items (bytes, summary) for each card then.
+    fn push_split(&mut self, ins: Insight, fill: impl Fn(&Self, &mut Insight) + 'a) {
+        if ins.items.is_empty() && ins.safety != Safety::Info {
             return;
         }
-        for mut p in self.split(ins) {
-            fill(self, &mut p);
-            self.extra.push(p);
-        }
+        self.extra.push((ins, Box::new(fill)));
     }
 
     fn mk(&self, id: &str, title: String, cat: Category, safety: Safety, what: &str, how: &str) -> Insight {
@@ -1390,9 +1479,8 @@ impl<'a> Ctx<'a> {
                 it.shared = 0;
                 it.cmd = Some(Cmd { text: compact_script("", &path), shell: "powershell".into(), admin: true });
                 ins.items.push(it);
-                ins.bytes = ins.items.iter().map(|i| i.bytes).sum();
                 ins.cmd = ps("docker system df -v");
-                self.push(ins);
+                self.push_split(ins, |_, ins| ins.bytes = ins.items.iter().map(|i| i.bytes).sum());
             } else if fname == "ext4.vhdx" && my_local.is_some_and(|l| t.is_ancestor(l, id)) {
                 // A WSL disk in this user's profile that no registered distro uses
                 let mut ins = self.mk(
@@ -1483,10 +1571,11 @@ impl<'a> Ctx<'a> {
                 }
             }
             if !ins.items.is_empty() {
-                ins.bytes = ins.items.iter().map(|i| i.bytes).sum();
-                ins.summary = format!("{} old driver versions still staged (graphics drivers are ~1 GB each)", ins.items.len());
                 ins.cmd = Some(Cmd { text: "pnputil /enum-drivers /class Display".into(), shell: "powershell".into(), admin: true });
-                self.push(ins);
+                self.push_split(ins, |_, ins| {
+                    ins.bytes = ins.items.iter().map(|i| i.bytes).sum();
+                    ins.summary = format!("{} old driver versions still staged (graphics drivers are ~1 GB each)", ins.items.len());
+                });
             }
         }
         // Recycle bins
@@ -1511,10 +1600,11 @@ impl<'a> Ctx<'a> {
                         ins.items.push(it);
                     }
                 }
-                ins.bytes = ins.items.iter().map(|i| i.bytes).sum();
-                ins.summary = format!("{} of deleted files waiting to be emptied", fmt::size(a));
                 ins.cmd = Some(Cmd { text: "Clear-RecycleBin -Force".into(), shell: "powershell".into(), admin: false });
-                self.push(ins);
+                self.push_split(ins, |_, ins| {
+                    ins.bytes = ins.items.iter().map(|i| i.bytes).sum();
+                    ins.summary = format!("{} of deleted files waiting to be emptied", fmt::size(ins.bytes));
+                });
             }
         }
         // Restore points / shadow copies
@@ -1751,9 +1841,10 @@ impl<'a> Ctx<'a> {
                 self.claim(root);
             }
             ins.items.sort_by(|a, b| b.bytes.cmp(&a.bytes));
-            ins.bytes = ins.items.iter().map(|i| i.bytes).sum();
-            ins.summary = format!("{} downloaded", fmt::count_of(ins.items.len() as u64, "model", "models"));
-            self.push(ins);
+            self.push_split(ins, |_, ins| {
+                ins.bytes = ins.items.iter().map(|i| i.bytes).sum();
+                ins.summary = format!("{} downloaded", fmt::count_of(ins.items.len() as u64, "model", "models"));
+            });
         }
     }
 
@@ -1877,9 +1968,10 @@ impl<'a> Ctx<'a> {
             }
         }
         if !ins.items.is_empty() {
-            ins.bytes = ins.items.iter().map(|i| i.bytes).sum();
-            ins.summary = format!("{} outdated version folders", ins.items.len());
-            self.push(ins);
+            self.push_split(ins, |_, ins| {
+                ins.bytes = ins.items.iter().map(|i| i.bytes).sum();
+                ins.summary = format!("{} outdated version folders", ins.items.len());
+            });
         }
         // Squirrel-updated apps (Discord, Slack, Postman, GitHub Desktop…) keep old app-x.y.z folders
         let locals: Vec<u32> = self.profiles.iter().filter_map(|p| p.local).collect();
@@ -1946,12 +2038,13 @@ impl<'a> Ctx<'a> {
             }
         }
         if !ndks.items.is_empty() {
-            ndks.bytes = ndks.items.iter().map(|i| i.bytes).sum();
-            ndks.summary = match newest.as_slice() {
-                [one] => format!("{} older NDKs next to {one}", ndks.items.len()),
-                _ => format!("{} older NDKs", ndks.items.len()),
-            };
-            self.push(ndks);
+            self.push_split(ndks, move |_, ins| {
+                ins.bytes = ins.items.iter().map(|i| i.bytes).sum();
+                ins.summary = match newest.as_slice() {
+                    [one] => format!("{} older NDKs next to {one}", ins.items.len()),
+                    _ => format!("{} older NDKs", ins.items.len()),
+                };
+            });
         }
     }
 
@@ -2004,10 +2097,11 @@ impl<'a> Ctx<'a> {
         }
         ins.items.sort_by(|a, b| b.bytes.cmp(&a.bytes));
         ins.items.truncate(200);
-        ins.bytes = ins.items.iter().map(|i| i.bytes).sum();
-        let old = ins.items.iter().filter(|i| i.mtime < cutoff).count();
-        ins.summary = format!("{} · {} older than 30 days", fmt::count_of(ins.items.len() as u64, "file", "files"), old);
-        self.push(ins);
+        self.push_split(ins, move |_, ins| {
+            ins.bytes = ins.items.iter().map(|i| i.bytes).sum();
+            let old = ins.items.iter().filter(|i| i.mtime < cutoff).count();
+            ins.summary = format!("{} · {} older than 30 days", fmt::count_of(ins.items.len() as u64, "file", "files"), old);
+        });
     }
 
     fn large_files(&mut self) {
@@ -2216,7 +2310,6 @@ impl<'a> Ctx<'a> {
         }
         items.sort_by_key(|i| std::cmp::Reverse(i.size));
         let half_year = now.saturating_sub(180 * DAY);
-        let idle = items.iter().filter(|i| i.mtime > 0 && i.mtime < half_year).count();
         let mut ins = self.mk(
             "games",
             "Installed games".into(),
@@ -2225,14 +2318,16 @@ impl<'a> Ctx<'a> {
             "Games installed through Steam, Epic, GOG, EA, Ubisoft or Xbox. A single modern game often takes 50-150 GB, more than everything else in a profile.",
             "Uninstall in the launcher, so it knows the game is gone; for Steam games Strata opens Steam's uninstall dialog. Saves usually live in the cloud or in Documents / Saved Games and survive an uninstall; reinstalling only costs download time.",
         );
-        let n = fmt::count_of(items.len() as u64, "game", "games");
-        ins.summary = if idle > 0 { format!("{n} · {idle} not played or updated in 6+ months") } else { n };
-        ins.bytes = items.iter().map(|i| i.bytes).sum();
         for it in &items {
             self.claimed.insert(it.node);
         }
         ins.items = items;
-        self.push(ins);
+        self.push_split(ins, move |_, ins| {
+            let n = fmt::count_of(ins.items.len() as u64, "game", "games");
+            let idle = ins.items.iter().filter(|i| i.mtime > 0 && i.mtime < half_year).count();
+            ins.summary = if idle > 0 { format!("{n} · {idle} not played or updated in 6+ months") } else { n };
+            ins.bytes = ins.items.iter().map(|i| i.bytes).sum();
+        });
     }
 
     fn linux_specials(&mut self) {
@@ -2266,14 +2361,15 @@ impl<'a> Ctx<'a> {
                     }
                 }
                 if !ins.items.is_empty() {
-                    ins.bytes = ins.items.iter().map(|i| i.bytes).sum();
-                    ins.summary = format!("{} superseded snap revisions", ins.items.len());
                     ins.cmd = Some(Cmd {
                         text: "snap list --all | awk '/disabled/{print $1, $3}' | while read n r; do snap remove \"$n\" --revision=\"$r\"; done".into(),
                         shell: format!("wsl:{distro}"),
                         admin: true,
                     });
-                    self.push(ins);
+                    self.push_split(ins, |_, ins| {
+                        ins.bytes = ins.items.iter().map(|i| i.bytes).sum();
+                        ins.summary = format!("{} superseded snap revisions", ins.items.len());
+                    });
                 }
             }
         }
@@ -3240,39 +3336,253 @@ mod tests {
         assert!(merged.insights.len() < sep.insights.len());
         // the same space either way
         assert_eq!(total(&sep), total(&merged));
+        // the size threshold holds for every item, so both settings offer the same items
+        for a in [&sep, &merged] {
+            assert_items_reach(&t, a, e.min_bytes);
+        }
+        assert_eq!(offered(&sep), offered(&merged));
+        // five pnpm-linked node_modules of 9 MB on Windows make no card; the WSL ones do
+        assert!(!sep.insights.iter().any(|i| i.id == "node_modules"));
+        assert!(sep.insights.iter().any(|i| i.id == "node_modules@wsl:Ubuntu-24.04"));
+        assert!(merged.insights.iter().find(|i| i.id == "node_modules").is_some_and(|i| i.items.iter().all(|x| side_of(&t, x.node).is_some())));
         // ids hold no node numbers: a tree built again gives the same cards
         let (t2, e2) = crate::demo::build(42);
         let again: Vec<String> = analyze(&t2, &e2).insights.into_iter().map(|i| i.id).collect();
         assert_eq!(again, sep.insights.iter().map(|i| i.id.clone()).collect::<Vec<_>>());
     }
 
-    #[test]
-    fn the_size_threshold_applies_to_the_whole_group() {
+    /// The items offered, by card (without the distro part of its id), node and label.
+    fn offered(a: &Analysis) -> Vec<(String, u32, String)> {
+        let mut v: Vec<(String, u32, String)> = a
+            .insights
+            .iter()
+            .flat_map(|i| {
+                let id = i.id.split("@wsl:").next().unwrap_or(&i.id).to_string();
+                i.items.iter().map(move |it| (id.clone(), it.node, it.label.clone()))
+            })
+            .collect();
+        v.sort();
+        v
+    }
+
+    /// Every card but "Good to know" ones reaches the threshold, and so does each side of it
+    /// (Windows, each distro): its items one by one, or the smaller ones together.
+    fn assert_items_reach(t: &Tree, a: &Analysis, min: u64) {
+        for ins in &a.insights {
+            assert!(ins.big_enough(min), "{}", ins.id);
+            if ins.safety == Safety::Info {
+                continue;
+            }
+            assert!(!ins.items.is_empty(), "{} has no items", ins.id);
+            let mut small: FxHashMap<Option<String>, u64> = FxHashMap::default();
+            for it in ins.items.iter().filter(|i| !i.big_enough(min)) {
+                *small.entry(side_of(t, it.node)).or_default() += it.shown_bytes();
+            }
+            for (side, b) in small {
+                assert!(b >= min, "{} on {side:?}: its smaller items add up to {b} < {min}", ins.id);
+            }
+        }
+    }
+
+    /// Big Windows groups with small items next to them and small WSL shares, an
+    /// old IDE cache, Downloads and Docker's disk (the reported case: Gradle items of
+    /// 9.5 MB and 7.75 MB of Xet chunks showed with "Hide insights smaller than" at 64 MB).
+    fn small_items_tree() -> Tree {
         let (mut b, r) = win_tree();
-        let npm = mkdirs(&mut b, r, "Users/me/AppData/Local/npm-cache");
+        let me = mkdirs(&mut b, r, "Users/me");
+        let app = mkdirs(&mut b, me, "code/app");
+        file(&mut b, app, "build.gradle", 4000);
+        file(&mut b, app, "settings.gradle", 4000);
+        let bd = dir(&mut b, app, "build");
+        file(&mut b, bd, "app.apk", 900 * MB);
+        let dg = dir(&mut b, app, ".gradle");
+        file(&mut b, dg, "fileHashes.bin", 9_981_952);
+        let dl = dir(&mut b, me, "Downloads");
+        file(&mut b, dl, "node-v22.11.0-x64.msi", 30 * MB);
+        file(&mut b, dl, "vs_installer.exe", 200 * MB);
+        let hub = mkdirs(&mut b, me, ".cache/torch/hub");
+        file(&mut b, hub, "resnet.pth", 300 * MB);
+        let local = mkdirs(&mut b, me, "AppData/Local");
+        let npm = dir(&mut b, local, "npm-cache");
         file(&mut b, npm, "blob", 100 * MB);
+        let jb = dir(&mut b, local, "JetBrains");
+        let old = mkdirs(&mut b, jb, "PyCharm2023.1/caches");
+        file(&mut b, old, "idx", 30 * MB);
+        let new = dir(&mut b, jb, "PyCharm2024.2");
+        file(&mut b, new, "idx", 30 * MB);
+        let dd = mkdirs(&mut b, local, "Docker/wsl/disk");
+        file(&mut b, dd, "docker_data.vhdx", 2048 * MB);
         let w = dir(&mut b, r, "wsl");
         file(&mut b, w, "ext4.vhdx", 4096 * MB);
         let mut t = b.finalize(TreeInfo { root_path: "C:\\".into(), ..Default::default() });
         let vhdx = t.resolve("wsl\\ext4.vhdx").unwrap();
         graft(&mut t, vhdx, "Ubuntu", |lb, lr| {
-            let c = mkdirs(lb, lr, "home/me/.npm/_cacache");
+            let me = mkdirs(lb, lr, "home/me");
+            let app = dir(lb, me, "app");
+            lb.push(app, "build.gradle", 0, 4000, 4096, 20_000_000);
+            let bd = dir(lb, app, "build");
+            lb.push(bd, "classes.jar", 0, 19 * MB / 2, 19 * MB / 2, 20_000_000);
+            let xet = mkdirs(lb, me, ".cache/huggingface/xet");
+            lb.push(xet, "chunk", 0, 31 * MB / 4, 31 * MB / 4, 20_000_000);
+            let c = mkdirs(lb, me, ".npm/_cacache");
             lb.push(c, "blob", 0, 10 * MB, 10 * MB, 20_000_000);
         });
-        let mut e = Env { min_bytes: 64 * MB, ..env() };
-        let sep = analyze(&t, &e);
-        e.wsl_cards = WslCards::Merged;
-        let merged = analyze(&t, &e);
-        // the 10 MB half has a card of its own rather than vanishing
-        assert!(sep.insights.iter().any(|i| i.id == "js-caches@wsl:Ubuntu" && i.bytes == 10 * MB));
-        assert_eq!(merged.insights.iter().find(|i| i.id == "js-caches").map(|i| i.items.len()), Some(2));
-        assert_eq!(total(&sep), total(&merged));
-        // a group below the threshold as a whole is left out either way
-        e.min_bytes = 200 * MB;
-        for m in [WslCards::Separate, WslCards::Merged] {
-            e.wsl_cards = m;
-            assert!(!analyze(&t, &e).insights.iter().any(|i| i.id.starts_with("js-caches")));
+        t
+    }
+
+    #[test]
+    fn the_size_threshold_applies_to_each_item() {
+        let t = small_items_tree();
+        let at = |mb: u64, m: WslCards| analyze(&t, &Env { min_bytes: mb * MB, wsl_cards: m, ..env() });
+        let has = |a: &Analysis, id: &str| a.insights.iter().any(|i| i.id == id);
+        let card = |a: &Analysis, id: &str| a.insights.iter().find(|i| i.id == id).cloned().unwrap_or_else(|| panic!("{id} missing"));
+        let items = |a: &Analysis, id: &str| a.insights.iter().find(|i| i.id == id).map(|i| i.items.len());
+        let groups = ["gradle-build", "ml-downloads", "js-caches"];
+        let (sep, merged) = (at(64, WslCards::Separate), at(64, WslCards::Merged));
+        // the WSL halves and the 30 MB old IDE cache are below 64 MB: no card of their own
+        for id in groups {
+            assert!(has(&sep, id), "{id} missing");
+            assert!(!has(&sep, &format!("{id}@wsl:Ubuntu")), "{id}@wsl:Ubuntu");
         }
+        assert!(!has(&sep, "jetbrains-old"));
+        // nor a place in a card that is shown: the 9.5 MB .gradle next to the 900 MB build
+        let g = card(&sep, "gradle-build");
+        assert_eq!(g.items.iter().map(|i| t.name(i.node)).collect::<Vec<_>>(), ["build"]);
+        assert_eq!(g.bytes, 900 * MB);
+        // a special card's figures are those of the items left
+        let d = card(&sep, "downloads-old");
+        assert_eq!(d.items.iter().map(|i| i.label.as_str()).collect::<Vec<_>>(), ["vs_installer.exe"]);
+        assert_eq!(d.bytes, 200 * MB);
+        assert!(d.summary.starts_with("1 file "), "{}", d.summary);
+        // Docker's disk without `docker system df`: the yield is unknown, so it counts by size
+        assert!(sep.insights.iter().any(|i| i.id.starts_with("docker-disk:")));
+        assert!(has(&sep, "large-files"));
+        // merged: and no place in the Windows card, which then says nothing about WSL
+        for id in groups {
+            let c = merged.insights.iter().find(|i| i.id == id).unwrap_or_else(|| panic!("{id} missing"));
+            assert_eq!(c.items.len(), 1, "{id}");
+            assert!(side_of(&t, c.items[0].node).is_none(), "{id}");
+            assert!(!c.title.contains("· WSL") && !c.how.ends_with(kb::WSL_SPACE_NOTE), "{id}");
+            assert!(c.cmds.iter().chain(c.items.iter().filter_map(|i| i.cmd.as_ref())).all(|x| !x.shell.starts_with("wsl")), "{id}");
+        }
+        for a in [&sep, &merged] {
+            assert_items_reach(&t, a, 64 * MB);
+        }
+        assert_eq!(offered(&sep), offered(&merged));
+        assert_eq!(total(&sep), total(&merged));
+        // at 1 MB they are back, both ways
+        let (sep, merged) = (at(1, WslCards::Separate), at(1, WslCards::Merged));
+        for id in groups {
+            assert!(has(&sep, &format!("{id}@wsl:Ubuntu")), "{id}@wsl:Ubuntu");
+            assert_eq!(items(&merged, id), Some(if id == "gradle-build" { 3 } else { 2 }), "{id}");
+        }
+        assert_eq!(items(&sep, "gradle-build"), Some(2));
+        let d = card(&sep, "downloads-old");
+        assert_eq!((d.items.len(), d.bytes), (2, 230 * MB));
+        assert!(d.summary.starts_with("2 files "), "{}", d.summary);
+        assert!(sep.insights.iter().any(|i| i.id == "gradle-build@wsl:Ubuntu" && i.bytes == 19 * MB / 2));
+        assert!(merged.insights.iter().any(|i| i.id == "gradle-build" && i.how.ends_with(kb::WSL_SPACE_NOTE)));
+        assert!(has(&sep, "jetbrains-old") && has(&merged, "jetbrains-old"));
+        assert_eq!(offered(&sep), offered(&merged));
+        // at 2000 MB only the 2 GB Docker disk and Good to know cards are left
+        for m in [WslCards::Separate, WslCards::Merged] {
+            let a = at(2000, m);
+            assert!(a.insights.iter().all(|i| i.safety == Safety::Info || i.id.starts_with("docker-disk:")), "{:?}", ids(&a));
+            assert!(has(&a, "large-files"));
+            assert_items_reach(&t, &a, 2000 * MB);
+        }
+        // what was left out is counted, a folder inside another hidden one once
+        assert_eq!(at(1, WslCards::Separate).hidden, (0, 0));
+        let h = at(64, WslCards::Separate).hidden;
+        assert!(h.0 >= 5 && h.1 < 5 * 64 * MB, "{h:?}");
+        // many small items that add up are a suggestion: forty node_modules of 50 MB
+        let (mut b, r) = win_tree();
+        let code = mkdirs(&mut b, r, "Users/me/code");
+        for i in 0..40 {
+            let p = dir(&mut b, code, &format!("app{i}"));
+            file(&mut b, p, "package.json", 1000);
+            let nm = dir(&mut b, p, "node_modules");
+            file(&mut b, nm, "x.js", 50 * MB);
+        }
+        let t = b.finalize(TreeInfo { root_path: "C:\\".into(), ..Default::default() });
+        for m in [WslCards::Separate, WslCards::Merged] {
+            let a = analyze(&t, &Env { min_bytes: 64 * MB, wsl_cards: m, ..env() });
+            let c = card(&a, "node_modules");
+            assert_eq!((c.items.len(), c.bytes), (40, 2000 * MB));
+            assert_eq!(a.hidden, (0, 0));
+            assert_items_reach(&t, &a, 64 * MB);
+            // one of them alone is not
+            let a = analyze(&t, &Env { min_bytes: 2001 * MB, wsl_cards: m, ..env() });
+            assert!(!has(&a, "node_modules"), "{:?}", ids(&a));
+            assert_eq!(a.hidden.0, 40);
+        }
+    }
+
+    #[test]
+    fn hidden_items_stay_in_the_folder_around_them() {
+        let (mut b, r) = win_tree();
+        let arch = mkdirs(&mut b, r, "Users/me/Documents/archive");
+        file(&mut b, arch, "scans.zip", 1100 * MB);
+        let web = dir(&mut b, arch, "web");
+        file(&mut b, web, "package.json", 1000);
+        let nm = dir(&mut b, web, "node_modules");
+        file(&mut b, nm, "x.js", 9 * MB);
+        let t = b.finalize(TreeInfo { root_path: "C:\\".into(), ..Default::default() });
+        let arch = t.resolve("Users\\me\\Documents\\archive").unwrap();
+        let cold = |a: &Analysis| a.insights.iter().filter(|i| i.id == "cold").flat_map(|i| i.items.iter()).find(|i| i.node == arch).map(|i| i.bytes);
+        // the 9 MB node_modules is hidden, so deleting the folder around it frees it too
+        let a = analyze(&t, &Env { min_bytes: 64 * MB, ..env() });
+        assert!(!ids(&a).contains(&"node_modules"), "{:?}", ids(&a));
+        assert_eq!(cold(&a), Some(t.exclusive_alloc(arch)));
+        // shown, it is its own item and the folder goes around it
+        let a = analyze(&t, &Env { min_bytes: MB, ..env() });
+        assert!(ids(&a).contains(&"node_modules"), "{:?}", ids(&a));
+        assert_eq!(cold(&a), Some(t.exclusive_alloc(arch) - 9 * MB));
+    }
+
+    #[test]
+    fn an_item_the_items_inside_it_take_below_the_threshold_is_hidden() {
+        // a model repo whose old revision is most of it: the revision has a card of its
+        // own, which leaves the repo 40 MB of its own
+        let (mut b, r) = win_tree();
+        let snaps = mkdirs(&mut b, r, "Users/me/.cache/huggingface/hub/models--org--m/snapshots");
+        let old = b.push(snaps, "bbbbbbbbbb", flags::DIR, 0, 0, 20_000_000);
+        file(&mut b, old, "model.safetensors", 1024 * MB);
+        let new = b.push(snaps, "aaaaaaaaaa", flags::DIR, 0, 0, 25_000_000);
+        file(&mut b, new, "model.safetensors", 40 * MB);
+        let t = b.finalize(TreeInfo { root_path: "C:\\".into(), ..Default::default() });
+        let repo = t.resolve("Users\\me\\.cache\\huggingface\\hub\\models--org--m").unwrap();
+        let rows = |a: &Analysis, id: &str| a.insights.iter().filter(|i| i.id == id).flat_map(|i| i.items.iter()).map(|i| (i.node, i.bytes)).collect::<Vec<_>>();
+        let a = analyze(&t, &Env { min_bytes: MB, ..env() });
+        assert_eq!(rows(&a, "hf-hub"), [(repo, 40 * MB)]);
+        assert_eq!(rows(&a, "hf-old-revisions").len(), 1);
+        let a = analyze(&t, &Env { min_bytes: 64 * MB, ..env() });
+        assert!(rows(&a, "hf-hub").is_empty(), "{:?}", ids(&a));
+        assert_eq!(rows(&a, "hf-old-revisions").iter().map(|r| r.1).collect::<Vec<_>>(), [1024 * MB]);
+        assert_items_reach(&t, &a, 64 * MB);
+    }
+
+    #[test]
+    fn cards_count_items_as_their_rows_show_them() {
+        let (b, _) = win_tree();
+        let t = b.finalize(TreeInfo { root_path: "C:\\".into(), ..Default::default() });
+        let e = env();
+        let cx = Ctx::new(&t, &e);
+        let item = |clean: Clean, bytes: u64, size: u64| Item { bytes, size, ..cx.item(t.root, clean, String::new(), String::new(), false) };
+        // a command or a kept item without a known yield counts with its size, a deletion never does
+        assert_eq!(item(Clean::Command, 0, 100 * MB).shown_bytes(), 100 * MB);
+        assert_eq!(item(Clean::None, 0, 100 * MB).shown_bytes(), 100 * MB);
+        assert_eq!(item(Clean::Command, 50 * MB, 100 * MB).shown_bytes(), 50 * MB);
+        assert_eq!(item(Clean::Delete, 0, 100 * MB).shown_bytes(), 0);
+        let mut card = cx.mk("x", "X".into(), Category::System, Safety::Review, "", "");
+        assert!(!card.big_enough(1));
+        card.items.push(item(Clean::Command, 0, 100 * MB));
+        assert!(card.big_enough(64 * MB) && !card.big_enough(200 * MB));
+        card.items[0] = item(Clean::Delete, 0, 100 * MB);
+        assert!(!card.big_enough(64 * MB));
+        // Good to know cards always are
+        let info = cx.mk("y", "Y".into(), Category::System, Safety::Info, "", "");
+        assert!(info.big_enough(u64::MAX));
     }
 
     #[test]

@@ -1728,6 +1728,25 @@ mod tests {
     use super::*;
 
     #[test]
+    fn a_folder_shows_no_part_below_the_size_threshold() {
+        // the demo's own 64 MB: a folder picked in the tree shows its share of the cards,
+        // made of items that each reach it (Downloads held a 30.7 MB installer)
+        let (t, env) = strata_core::demo::build(42);
+        let a = insights::analyze(&t, &env);
+        for p in ["Users\\sam\\Downloads", "Users\\sam\\AppData\\Local", "Users\\sam\\code"] {
+            let n = t.resolve(p).unwrap();
+            let sc = scope_items(&t, &a, (0, 1, 1, n), &FxHashMap::default());
+            for (ii, ins) in a.insights.iter().enumerate().filter(|(_, i)| i.safety != Safety::Info) {
+                for &i in &sc.items[ii] {
+                    let it = &ins.items[i as usize];
+                    assert!(it.big_enough(env.min_bytes), "{p}: {} / {} {}", ins.id, it.label, fmt::size(it.shown_bytes()));
+                }
+                assert!(sc.items[ii].is_empty() || sc.bytes[ii] >= env.min_bytes, "{p}: {}", ins.id);
+            }
+        }
+    }
+
+    #[test]
     fn scope_keeps_items_on_inside_and_around_it() {
         let (t, env) = strata_core::demo::build(42);
         let a = insights::analyze(&t, &env);

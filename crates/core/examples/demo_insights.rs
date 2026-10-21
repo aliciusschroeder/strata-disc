@@ -50,7 +50,7 @@ fn main() {
     let g = strata_core::dupes::size_groups(&tree, 32 << 20, 6000);
     let d = strata_core::dupes::by_name_and_size(&tree, &g);
     println!("dupes: {} size groups, {} name groups in {:?}", g.len(), d.len(), t2.elapsed());
-    if let Some(i) = strata_core::dupes::insight(&tree, &d, fmt::now_minutes()) {
+    if let Some(i) = strata_core::dupes::insight(&tree, &d, fmt::now_minutes(), 1) {
         println!("{} — {} ({} items) {}", i.title, fmt::size(i.bytes), i.items.len(), i.summary);
         for it in i.items.iter().take(6) {
             println!("   {} {} | {}", it.label, fmt::size(it.bytes), it.note);
