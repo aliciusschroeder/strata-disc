@@ -15,9 +15,13 @@ pub fn run(args: &[String]) {
             Ok(a) => {
                 if let Err(e) = delete(&a) {
                     println!("--bench-delete: {e}");
+                    std::process::exit(1);
                 }
             }
-            Err(e) => println!("--bench-delete: {e}\n{}", DeleteArgs::USAGE),
+            Err(e) => {
+                println!("--bench-delete: {e}\n{}", DeleteArgs::USAGE);
+                std::process::exit(2);
+            }
         }
         return;
     }
