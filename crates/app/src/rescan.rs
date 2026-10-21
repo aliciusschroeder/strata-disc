@@ -1,19 +1,25 @@
-//! Rescanning some places of a volume (Shift+F5, "Rescan" in the menus):
-//! what to scan again, the scans on a worker, and the toast saying what
-//! changed. The tree takes the result through `Mutation::Splice` (see
-//! `Tree::splice`).
+//! Rescanning some places of a volume (Shift+F5, "Rescan" in the menus, an
+//! insight card's places, the offer after a cleanup's commands): what to scan
+//! again, the scans on a worker, and the toast saying what changed. The tree
+//! takes the result through `Mutation::Splice` (see `Tree::splice`).
 
 use crate::app::{Act, Msg, StrataApp};
+use crate::icons::{self, Icon};
 use crate::platform;
-use crate::state::{Mutation, RescanJob, RescanPart, VolKind};
+use crate::state::{CleanEntry, CleanPlan, CleanReport, Mutation, RescanJob, RescanPart, VolKind};
+use crate::theme::{font_semi, mix, with_alpha};
+use egui::{pos2, vec2, Color32, CornerRadius, Rect, Sense, Stroke, Ui};
 use rustc_hash::FxHashSet;
 use std::sync::atomic::Ordering;
 use std::sync::Arc;
 use std::time::Instant;
 use strata_core::fmt;
-use strata_core::insights::{Clean, DockerDf};
+use strata_core::insights::{Analysis, Clean, Cmd, DockerDf};
 use strata_core::tree::{flags, Spliced, Tree};
 use strata_core::walk::Progress;
+
+/// Hover text of the rescan offered once a cleanup's commands ran.
+pub(crate) const AFTER_TIP: &str = "Once the command has finished: scan these places again to see what it freed";
 
 /// What a rescan of some nodes comes down to.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
@@ -101,6 +107,50 @@ pub(crate) fn rescan_targets(t: &Tree, nodes: &[u32]) -> RescanTargets {
     out
 }
 
+/// The places a card's rescan link takes: the items `idx[ii]` of card `ii`
+/// (by its places, see `place_of`), and apart, those of the cards cut from
+/// the same one for the other sides (Windows, each distro; `Insight::distro`),
+/// with where they are ("on Windows", "in WSL", "elsewhere").
+pub(crate) fn card_places(t: &Tree, a: &Analysis, ii: usize, idx: &[Vec<u32>]) -> (Vec<u32>, Vec<u32>, &'static str) {
+    let base = |id: &str| id.split_once("@wsl:").map_or(id, |x| x.0).to_string();
+    let places = |jj: usize| -> Vec<u32> {
+        let ins = &a.insights[jj];
+        let nodes = idx.get(jj).into_iter().flatten().map(|&i| ins.items[i as usize].node);
+        nodes.filter(|&n| (n as usize) < t.len() && (t.node(n).flags & flags::VIRTUAL == 0 || t.node(n).flags & flags::SLACK != 0)).collect()
+    };
+    let mut own = places(ii);
+    own.sort_unstable();
+    own.dedup();
+    let me = base(&a.insights[ii].id);
+    let sibs: Vec<usize> = (0..a.insights.len()).filter(|&jj| jj != ii && a.insights[jj].id != a.insights[ii].id && base(&a.insights[jj].id) == me).collect();
+    let mut more: Vec<u32> = sibs.iter().flat_map(|&jj| places(jj)).filter(|n| own.binary_search(n).is_err()).collect();
+    more.sort_unstable();
+    more.dedup();
+    let side = if sibs.iter().all(|&jj| a.insights[jj].distro.is_none()) {
+        "on Windows"
+    } else if sibs.iter().all(|&jj| a.insights[jj].distro.is_some()) {
+        "in WSL"
+    } else {
+        "elsewhere"
+    };
+    (own, more, side)
+}
+
+/// The label and hover text of a card's rescan link (see `card_places`).
+pub(crate) fn card_link(own: usize, more: usize, side: &str) -> (String, String) {
+    let label = match own {
+        1 => "Rescan this location".to_string(),
+        n => format!("Rescan these {n} locations"),
+    };
+    match more {
+        0 => {
+            let what = if own == 1 { "this place" } else { "these places" };
+            (label, format!("Scan {what} again to see what a command or cleanup changed"))
+        }
+        m => (format!("{label} (+{m} {side})"), format!("Scan these places again, and the card's places {side}, to see what a command or cleanup changed")),
+    }
+}
+
 /// The node a rescan of `n` takes: the disk file for what lies next to a
 /// grafted filesystem (its unused space), else `n`.
 fn place_of(t: &Tree, n: u32) -> u32 {
@@ -113,6 +163,60 @@ fn place_of(t: &Tree, n: u32) -> u32 {
 /// Paths of `nodes` for `Act::RescanItems` (see `place_of`).
 pub(crate) fn paths_of(t: &Tree, nodes: &[u32]) -> Vec<String> {
     nodes.iter().filter(|&&n| (n as usize) < t.len()).map(|&n| t.path(place_of(t, n))).collect()
+}
+
+/// The paths of the item nodes `nodes` a command run in `shell` works on: the
+/// ones inside its distro for a WSL shell, else the ones on the Windows side.
+pub(crate) fn cmd_places(t: &Tree, nodes: impl IntoIterator<Item = u32>, shell: &str) -> Vec<String> {
+    let linux = shell == "wsl" || shell.starts_with("wsl:");
+    let distro = shell.strip_prefix("wsl:").filter(|d| !d.is_empty());
+    let mut picked: Vec<u32> = nodes
+        .into_iter()
+        .filter(|&n| (n as usize) < t.len())
+        .map(|n| place_of(t, n))
+        .filter(|&n| match t.graft_of(n) {
+            Some(g) => linux && distro.is_none_or(|d| d == g.distro),
+            None => !linux,
+        })
+        .collect();
+    picked.sort_unstable();
+    picked.dedup();
+    paths_of(t, &picked)
+}
+
+/// The path a rescan of `path` takes in `t`, None when `t` has no such place.
+/// What lies next to a grafted filesystem ("ext4.vhdx › Unused space…", as
+/// `Tree::path` names it) stands for its disk file.
+pub(crate) fn rescan_place(t: &Tree, path: &str) -> Option<String> {
+    let n = t.resolve(path).or_else(|| t.resolve(path.rsplit_once(" \u{203a} ")?.0))?;
+    paths_of(t, &[n]).pop()
+}
+
+/// How a rescan offer names the place at `path` of `t`: a WSL disk by its
+/// distro, a folder as one ("the pkgs folder"), a file by its name.
+pub(crate) fn place_name(t: Option<&Tree>, path: &str) -> String {
+    let Some((t, n)) = t.and_then(|t| Some((t, t.resolve(path)?))) else {
+        return path.trim_end_matches(['\\', '/']).rsplit(['\\', '/']).next().unwrap_or(path).to_string();
+    };
+    if let Some(g) = t.grafts.iter().find(|g| g.container == n) {
+        format!("the {} disk", g.distro)
+    } else if t.node(n).is_dir() {
+        format!("the {} folder", t.name(n))
+    } else {
+        t.name(n).to_string()
+    }
+}
+
+/// The commands of `plan` (each once, as a run takes them) whose effect a
+/// rescan of the demo shows (see `strata_core::demo::shows`).
+pub(crate) fn demo_shown(plan: &CleanPlan) -> usize {
+    let mut cmds: Vec<&Cmd> = Vec::new();
+    for c in plan.entries.iter().filter(|e| e.on && e.mode == Clean::Command).filter_map(|e| e.cmd.as_ref()) {
+        if !cmds.iter().any(|x| x.text == c.text && x.shell == c.shell) {
+            cmds.push(c);
+        }
+    }
+    cmds.iter().filter(|c| strata_core::demo::shows(&c.text)).count()
 }
 
 /// What a rescan changed at one place: its name, the distro whose disk holds
@@ -389,6 +493,118 @@ impl StrataApp {
             self.pump(vi);
         }
     }
+
+    /// The volume whose tree holds `path`, the one on screen first.
+    pub(crate) fn vol_holding(&self, path: &str) -> Option<usize> {
+        std::iter::once(self.cur).chain(0..self.vols.len()).find(|&i| self.vols.get(i).and_then(|v| v.tree.as_deref()).is_some_and(|t| rescan_place(t, path).is_some()))
+    }
+
+    /// What to offer rescanning once a cleanup ran: the places its commands
+    /// work on and the WSL disks it compacts, each once, as (volume, path).
+    /// The demo runs nothing: it offers the places of the commands whose
+    /// effect its rescans show (see `strata_core::demo::shows`).
+    pub(crate) fn rescan_after(&self, plan: &CleanPlan, rep: &CleanReport) -> Vec<(usize, String)> {
+        let mut asked: Vec<(usize, String)> = Vec::new();
+        if rep.commands > 0 {
+            let ran = |e: &CleanEntry| e.on && e.mode == Clean::Command && (!self.demo || e.cmd.as_ref().is_some_and(|c| strata_core::demo::shows(&c.text)));
+            // a card's command names its places (`Act::RunCmd`); an insight item is one
+            if plan.entries.iter().any(ran) {
+                asked.extend(plan.rescan.iter().cloned());
+            }
+            asked.extend(plan.entries.iter().filter(|e| ran(e) && !e.path.is_empty()).map(|e| (e.vol, e.path.clone())));
+        }
+        for d in &rep.compacting {
+            if let Some(wd) = self.distros.iter().find(|x| &x.name == d && !x.vhdx.is_empty()) {
+                asked.extend(self.vol_holding(&wd.vhdx).map(|vi| (vi, wd.vhdx.clone())));
+            }
+        }
+        let mut out: Vec<(usize, String)> = Vec::new();
+        for (vi, p) in asked {
+            let Some(p) = self.vols.get(vi).and_then(|v| v.tree.as_deref()).and_then(|t| rescan_place(t, &p)) else {
+                continue;
+            };
+            if !out.iter().any(|x| x.0 == vi && x.1 == p) {
+                out.push((vi, p));
+            }
+        }
+        out
+    }
+
+    /// How the rescan offer names `places`: one by what it is (see
+    /// `place_name`), several by their number.
+    pub(crate) fn places_label(&self, places: &[(usize, String)]) -> String {
+        match places {
+            [(vi, p)] => place_name(self.vols.get(*vi).and_then(|v| v.tree.as_deref()), p),
+            _ => format!("{} locations", places.len()),
+        }
+    }
+
+    /// Rescans `places`, one rescan per volume, and takes them off the offer.
+    pub(crate) fn rescan_places(&mut self, places: &[(usize, String)]) {
+        self.rescan_offer.retain(|p| !places.contains(p));
+        let mut vols: Vec<usize> = places.iter().map(|p| p.0).collect();
+        vols.sort_unstable();
+        vols.dedup();
+        for vi in vols {
+            self.acts.push(Act::RescanItems(vi, places.iter().filter(|p| p.0 == vi).map(|p| p.1.clone()).collect()));
+        }
+    }
+
+    /// The cleanup dialog's rescan: now, and since its commands may still be
+    /// running in their terminal, again from the status bar until dismissed
+    /// (the demo runs nothing: now is all there is to see).
+    pub(crate) fn rescan_from_dialog(&mut self, places: &[(usize, String)]) {
+        self.rescan_places(places);
+        if !self.demo {
+            self.offer_rescan(places);
+        }
+    }
+
+    /// Keeps offering a rescan of `places` (in the status bar) once the
+    /// cleanup dialog is closed, along with what is offered already.
+    pub(crate) fn offer_rescan(&mut self, places: &[(usize, String)]) {
+        for p in places {
+            if !self.rescan_offer.contains(p) {
+                self.rescan_offer.push(p.clone());
+            }
+        }
+    }
+
+    /// The offered rescan in the status bar `bar`, ending at `right`: a link
+    /// and a cross to dismiss it. Returns where it starts.
+    pub(crate) fn rescan_offer_ui(&mut self, ui: &mut Ui, bar: Rect, right: f32) -> f32 {
+        if self.rescan_offer.is_empty() {
+            return right;
+        }
+        let pal = self.pal;
+        let p = ui.painter().clone();
+        let cy = bar.center().y;
+        let xr = Rect::from_center_size(pos2(right - 9.0, cy), vec2(18.0, 18.0));
+        let x = ui.interact(xr, ui.scope_id().with("rescan-offer-x"), Sense::click());
+        if x.hovered() {
+            p.rect_filled(xr, CornerRadius::same(5), pal.hover);
+        }
+        icons::paint(&p, xr.shrink(4.5), Icon::Close, if x.hovered() { pal.text } else { pal.text3 });
+        let g = crate::widgets::galley_trunc(ui, &format!("Rescan {}", self.places_label(&self.rescan_offer)), font_semi(12.0), Color32::PLACEHOLDER, 260.0);
+        let lr = Rect::from_min_max(pos2(xr.min.x - 4.0 - g.size().x - 18.0, bar.min.y + 3.0), pos2(xr.min.x - 4.0, bar.max.y - 3.0));
+        let link = ui.interact(lr, ui.scope_id().with("rescan-offer"), Sense::click());
+        // as `widgets::link` draws it
+        let col = if link.hovered() { mix(pal.accent, if pal.dark { Color32::WHITE } else { Color32::BLACK }, 0.18) } else { pal.accent };
+        icons::paint(&p, Rect::from_min_size(pos2(lr.min.x, cy - 7.0), vec2(14.0, 14.0)), Icon::Refresh, col);
+        let ty = cy - g.size().y / 2.0;
+        if link.hovered() {
+            p.hline(lr.min.x + 18.0..=lr.max.x, ty + g.size().y - 1.5, Stroke::new(1.0, with_alpha(col, 0.7)));
+        }
+        p.galley(pos2(lr.min.x + 18.0, ty), g, col);
+        if link.on_hover_text(AFTER_TIP).on_hover_cursor(egui::CursorIcon::PointingHand).clicked() {
+            let places = std::mem::take(&mut self.rescan_offer);
+            self.rescan_places(&places);
+        }
+        if x.on_hover_text("Dismiss").on_hover_cursor(egui::CursorIcon::PointingHand).clicked() {
+            self.rescan_offer.clear();
+        }
+        lr.min.x
+    }
 }
 
 /// Puts what rescans found into `t` (on the mutation worker): returns what
@@ -534,6 +750,38 @@ mod tests {
     }
 
     #[test]
+    fn a_card_link_takes_the_cards_for_the_other_sides() {
+        use strata_core::insights::{analyze, WslCards};
+        let (t, env) = strata_core::demo::build(42);
+        for cards in [WslCards::Separate, WslCards::Merged] {
+            let a = analyze(&t, &strata_core::insights::Env { wsl_cards: cards, ..env.clone() });
+            let all: Vec<Vec<u32>> = a.insights.iter().map(|i| (0..i.items.len() as u32).collect()).collect();
+            let card = |id: &str| a.insights.iter().position(|i| i.id == id);
+            let uv = |nodes: &[u32]| nodes.iter().filter(|&&n| t.name(n) == "uv" || t.path(n).ends_with("\\uv\\cache")).count();
+            let win = card("py-caches").expect("py-caches");
+            let (own, more, side) = card_places(&t, &a, win, &all);
+            match card("py-caches@wsl:Ubuntu-24.04") {
+                Some(wsl) => {
+                    assert_eq!(cards, WslCards::Separate);
+                    // the Windows card takes the WSL one's places too, and the other way round
+                    let (wown, wmore, wside) = card_places(&t, &a, wsl, &all);
+                    assert_eq!((own.len(), more.len(), side), (wmore.len(), wown.len(), "in WSL"));
+                    assert_eq!(wside, "on Windows");
+                    assert!(uv(&own) == 1 && uv(&more) == 1, "a uv cache on each side");
+                    assert_eq!(card_link(own.len(), more.len(), side).0, format!("Rescan these {} locations (+{} in WSL)", own.len(), more.len()));
+                }
+                None => {
+                    // one card holds both sides
+                    assert_eq!(cards, WslCards::Merged);
+                    assert!(more.is_empty() && uv(&own) == 2);
+                }
+            }
+        }
+        assert_eq!(card_link(1, 0, "in WSL"), ("Rescan this location".into(), "Scan this place again to see what a command or cleanup changed".into()));
+        assert_eq!(card_link(3, 2, "on Windows").0, "Rescan these 3 locations (+2 on Windows)");
+    }
+
+    #[test]
     fn a_demo_rescan_changes_the_tree_and_the_free_space() {
         let (mut t, _) = strata_core::demo::build(42);
         let free_node = |t: &Tree| t.children(t.root).iter().copied().find(|&c| t.node(c).flags & flags::FREE != 0).unwrap();
@@ -576,5 +824,114 @@ mod tests {
         let freed = (fx[0].2.before - fx[0].2.after) as i64;
         assert!(freed > 9 * GB as i64);
         assert_eq!(rows(&t), vec![(vhdx, 9 * GB as i64 - freed)]);
+    }
+
+    #[test]
+    fn commands_and_offers_name_their_places() {
+        let (t, env) = strata_core::demo::build(42);
+        let vhdx = env.wsl[0].vhdx.clone();
+        let n = |p: &str| t.resolve(p).unwrap_or_else(|| panic!("{p}"));
+        let disk = n(&vhdx);
+        let slack = t.children(disk).iter().copied().find(|&c| t.node(c).flags & flags::SLACK != 0).expect("slack");
+        let uv_win = "C:\\Users\\sam\\AppData\\Local\\uv\\cache";
+        let items = [n(uv_win), n(UV_WSL), slack, disk, n(DOCKER), n(uv_win)];
+        // a command works on the items on its own side; the unused space is its disk file
+        let mut ids = vec![n(uv_win), disk, n(DOCKER)];
+        ids.sort_unstable();
+        let win = paths_of(&t, &ids);
+        assert_eq!(win.len(), 3);
+        assert_eq!(cmd_places(&t, items, "powershell"), win);
+        assert_eq!(cmd_places(&t, items, "url"), win);
+        assert_eq!(cmd_places(&t, items, "wsl:Ubuntu-24.04"), vec![UV_WSL.to_string()]);
+        assert_eq!(cmd_places(&t, items, "wsl"), vec![UV_WSL.to_string()]);
+        assert!(cmd_places(&t, items, "wsl:Debian").is_empty());
+        // a path the tree has, the way a rescan takes it
+        assert_eq!(rescan_place(&t, DOCKER).as_deref(), Some(DOCKER));
+        assert_eq!(rescan_place(&t, &t.path(slack)), Some(vhdx.clone()));
+        assert_eq!(rescan_place(&t, "C:\\nowhere"), None);
+        assert_eq!(rescan_place(&t, "C:\\nowhere \u{203a} Unused space inside the virtual disk"), None);
+        // how the offer names a place
+        assert_eq!(place_name(Some(&t), DOCKER), "docker_data.vhdx");
+        assert_eq!(place_name(Some(&t), "\\\\wsl.localhost\\Ubuntu-24.04\\home\\sam\\miniconda3\\pkgs"), "the pkgs folder");
+        assert_eq!(place_name(Some(&t), &vhdx), "the Ubuntu-24.04 disk");
+        assert_eq!(place_name(Some(&t), "C:\\nowhere\\gone.bin"), "gone.bin");
+        assert_eq!(place_name(None, UV_WSL), "uv");
+    }
+
+    #[test]
+    fn a_cleanup_offers_rescanning_what_its_commands_work_on() {
+        use crate::state::PlanKind;
+        let cc = eframe::CreationContext::_new_kittest(egui::Context::default());
+        let mut app = StrataApp::new(&cc, crate::app::Opts { demo: true, scan_paths: Vec::new(), no_autoscan: true });
+        // as on a real PC, where the commands run
+        app.demo = false;
+        let t = app.vols[0].tree.clone().unwrap();
+        let vhdx = app.distros[0].vhdx.clone();
+        let disk = t.resolve(&vhdx).unwrap();
+        let slack = t.children(disk).iter().copied().find(|&c| t.node(c).flags & flags::SLACK != 0).expect("slack");
+        let cmd = Some(Cmd { text: "docker builder prune -f".into(), shell: "powershell".into(), admin: false });
+        let docker = t.resolve(DOCKER).unwrap();
+        let entries = vec![
+            app.entry_for(0, &t, docker, GB, "Build cache".into(), Clean::Command, cmd.clone(), false),
+            app.entry_for(0, &t, docker, GB, "Unused images".into(), Clean::Command, cmd.clone(), false),
+            app.entry_for(0, &t, slack, GB, "Ubuntu-24.04 (unused space)".into(), Clean::Command, cmd.clone(), false),
+            // deleted by Strata itself (the tree knows), or not run
+            app.entry_for(0, &t, t.resolve("C:\\Users\\sam\\Downloads").unwrap(), GB, "Downloads".into(), Clean::Delete, None, false),
+            CleanEntry { on: false, ..app.entry_for(0, &t, t.resolve(UV_WSL).unwrap(), GB, "uv".into(), Clean::Command, cmd.clone(), false) },
+        ];
+        let mut plan = CleanPlan::new("Clean selected items".into(), PlanKind::Insights, entries, true);
+        plan.rescan = vec![(0, "C:\\Users\\sam\\AppData\\Local\\uv\\cache".into())];
+        let ran = CleanReport { commands: 3, ..Default::default() };
+        let want = vec![(0, "C:\\Users\\sam\\AppData\\Local\\uv\\cache".to_string()), (0, DOCKER.to_string()), (0, vhdx.clone())];
+        assert_eq!(app.rescan_after(&plan, &ran), want);
+        // nothing ran: nothing to look at again; a disk compacted alone: the disk
+        assert!(app.rescan_after(&plan, &CleanReport::default()).is_empty());
+        let compacted = CleanReport { compacting: vec!["Ubuntu-24.04".into()], ..Default::default() };
+        assert_eq!(app.rescan_after(&plan, &compacted), vec![(0, vhdx.clone())]);
+        assert_eq!(app.vol_holding(&vhdx), Some(0));
+        assert_eq!(app.vol_holding("D:\\nowhere"), None);
+        // offered once, rescanned per volume, and then no longer offered
+        app.offer_rescan(&want[..2]);
+        app.offer_rescan(&want);
+        assert_eq!(app.rescan_offer, want);
+        app.acts.clear();
+        app.rescan_places(&want[1..]);
+        assert_eq!(app.rescan_offer, want[..1].to_vec());
+        match app.acts.as_slice() {
+            [Act::RescanItems(0, paths)] => assert_eq!(paths, &vec![DOCKER.to_string(), vhdx.clone()]),
+            _ => panic!("one rescan of volume 0"),
+        }
+        // the dialog's rescan: now, and offered on while the commands may still run
+        app.acts.clear();
+        app.rescan_offer.clear();
+        app.rescan_from_dialog(&want);
+        assert_eq!((app.acts.len(), app.rescan_offer.clone()), (1, want.clone()));
+        app.rescan_offer.clear();
+        assert_eq!(app.places_label(&want[1..2]), "docker_data.vhdx");
+        assert_eq!(app.places_label(&want), "3 locations");
+        // the demo runs nothing: it offers only what its rescans show a command do
+        app.demo = true;
+        assert_eq!(demo_shown(&plan), 0);
+        assert!(app.rescan_after(&plan, &ran).is_empty());
+        let conda = "\\\\wsl.localhost\\Ubuntu-24.04\\home\\sam\\miniconda3\\pkgs";
+        let clean = Some(Cmd { text: "conda clean --all -y".into(), shell: "wsl:Ubuntu-24.04".into(), admin: false });
+        let compact = Some(Cmd { text: strata_core::insights::compact_script("", DOCKER), shell: "powershell".into(), admin: true });
+        let mut entries = plan.entries.clone();
+        entries.push(app.entry_for(0, &t, t.resolve(conda).unwrap(), GB, "conda packages".into(), Clean::Command, clean.clone(), false));
+        entries.push(app.entry_for(0, &t, t.resolve(conda).unwrap(), GB, "conda packages".into(), Clean::Command, clean, false));
+        entries.push(app.entry_for(0, &t, docker, 0, "Compact the disk".into(), Clean::Command, compact, true));
+        let plan = CleanPlan::new("Clean selected items".into(), PlanKind::Insights, entries, true);
+        assert_eq!(demo_shown(&plan), 2);
+        assert_eq!(app.rescan_after(&plan, &ran), vec![(0, conda.to_string()), (0, DOCKER.to_string())]);
+        // a card's listing command: nothing to look at again in the demo
+        let df = Some(Cmd { text: "docker system df -v".into(), shell: "powershell".into(), admin: false });
+        let mut e = app.entry_for(0, &Tree::default(), u32::MAX, 0, "Docker Desktop data disk".into(), Clean::Command, df, false);
+        e.path = String::new();
+        let mut card = CleanPlan::new("Docker Desktop data disk".into(), PlanKind::Command, vec![e], false);
+        card.rescan = vec![(0, DOCKER.to_string())];
+        let one = CleanReport { commands: 1, ..Default::default() };
+        assert!(app.rescan_after(&card, &one).is_empty());
+        app.demo = false;
+        assert_eq!(app.rescan_after(&card, &one), vec![(0, DOCKER.to_string())]);
     }
 }

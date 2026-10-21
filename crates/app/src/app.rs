@@ -69,8 +69,9 @@ pub enum Act {
     CancelRescan(usize),
     ScanWsl(String),
     Clean(CleanPlan),
-    /// Asks before running an insight's command: (title, command).
-    RunCmd(String, Cmd),
+    /// Asks before running an insight's command: (title, command, the places it
+    /// works on, offered for a rescan once it ran).
+    RunCmd(String, Cmd, Vec<String>),
     Copy(String),
     Explorer(String),
     Open(String),
@@ -161,6 +162,9 @@ pub struct StrataApp {
     pub(crate) report_busy: bool,
     /// Number of the latest rescan started (see `Volume::rescan`).
     pub(crate) rescan_seq: u64,
+    /// Places a cleanup's commands work on, offered for a rescan in the status
+    /// bar once its dialog is closed: (volume, path).
+    pub(crate) rescan_offer: Vec<(usize, String)>,
 }
 
 /// Limits of "Expand all within", so a click on a drive root stays quick.
@@ -260,6 +264,7 @@ impl StrataApp {
             item_mode: FxHashMap::default(),
             report_busy: false,
             rescan_seq: 0,
+            rescan_offer: Vec::new(),
         };
         if let Some(h) = app.hwnd {
             platform::set_dark_titlebar(h, dark);
@@ -700,6 +705,8 @@ impl StrataApp {
             self.run_analysis(i);
         }
         if from_scan {
+            // a full scan shows what the commands did
+            self.rescan_offer.retain(|p| p.0 != i);
             // snapshot once the WSL interiors are in, so their growth is attributed inside them
             let waiting = self.vols[i].mutating || self.vols[i].wsl.iter().any(|s| s.state.busy());
             if waiting {
@@ -1431,10 +1438,12 @@ impl StrataApp {
                 }
                 Act::ScanWsl(d) => self.start_wsl_scan(d),
                 Act::Clean(plan) => self.open_plan(plan),
-                Act::RunCmd(title, c) => {
+                Act::RunCmd(title, c, places) => {
                     let mut e = self.entry_for(self.cur, &Tree::default(), u32::MAX, 0, title.clone(), Clean::Command, Some(c.clone()), c.admin);
                     e.path = String::new();
-                    self.open_plan(CleanPlan::new(title, PlanKind::Command, vec![e], false));
+                    let mut plan = CleanPlan::new(title, PlanKind::Command, vec![e], false);
+                    plan.rescan = places.into_iter().filter_map(|p| Some((self.vol_holding(&p)?, p))).collect();
+                    self.open_plan(plan);
                 }
                 Act::Copy(s) => {
                     self.ctx.copy_text(s);
@@ -1480,6 +1489,7 @@ impl StrataApp {
                         if let Some(t) = self.vols[i].stale.take().map(|s| s.tree).or_else(|| self.vols[i].tree.clone()) {
                             self.carry_items(i, Some(&t), None, false);
                         }
+                        self.rescan_offer.retain(|p| p.0 != i);
                         let v = &mut self.vols[i];
                         v.hidden = true;
                         v.dupes_cancel.store(true, Ordering::Relaxed);
@@ -1871,9 +1881,11 @@ impl StrataApp {
             self.vols[vi].queue.push_back(Mutation::Clean { removed, gen, sid, free });
             self.pump(vi);
         }
+        let rescan = self.plan.as_ref().map(|p| self.rescan_after(p, &rep)).unwrap_or_default();
         if let Some(p) = self.plan.as_mut() {
             p.running = false;
             p.done = Some(rep.clone());
+            p.rescan = rescan;
         }
         let mut parts = Vec::new();
         if rep.cancelled {
@@ -2384,13 +2396,16 @@ impl StrataApp {
             self.acts.push(Act::RestartAdmin);
         }
         // insights hidden on a narrow window: say what is waiting there
-        let mut left_end = r.min.x - 16.0;
+        let mut left_end = self.rescan_offer_ui(ui, rect, r.min.x - 16.0);
+        if !self.rescan_offer.is_empty() {
+            left_end -= 12.0;
+        }
         if !self.side_visible(ui.ctx()) {
             let ready = self.ready_bytes(self.cur);
             if ready > 0 {
                 let label = format!("{} ready to clean · show insights", fmt::size(ready));
                 let g = ui.fonts_mut(|f| f.layout_no_wrap(label, font_semi(12.0), Color32::PLACEHOLDER));
-                let pr = Rect::from_min_size(pos2(r.min.x - g.size().x - 34.0, rect.min.y + 3.0), vec2(g.size().x + 18.0, 20.0));
+                let pr = Rect::from_min_size(pos2(left_end - g.size().x - 18.0, rect.min.y + 3.0), vec2(g.size().x + 18.0, 20.0));
                 let resp = ui.interact(pr, ui.scope_id().with("show-insights"), Sense::click());
                 p.rect_filled(pr, CornerRadius::same(10), if resp.hovered() { with_alpha(pal.accent, 0.28) } else { with_alpha(pal.accent, 0.16) });
                 p.galley(pos2(pr.min.x + 9.0, pr.center().y - g.size().y / 2.0), g, pal.accent);

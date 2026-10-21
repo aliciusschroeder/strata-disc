@@ -309,6 +309,7 @@ impl StrataApp {
         let mut close = false;
         let mut confirm = false;
         let mut history = false;
+        let mut rescan = false;
         let mut follow: Option<Act> = None;
         let screen_h = ctx.content_rect().height();
         let id = egui::Id::unique("clean-modal");
@@ -343,6 +344,7 @@ impl StrataApp {
             let f = t.find_child_ci(b, sid.as_deref()?)?;
             Some((f, t.path(f), t.node(f).alloc))
         });
+        let rescan_label = self.plan.as_ref().map(|p| self.places_label(&p.rescan)).unwrap_or_default();
         let resp = modal.show(ctx, |ui| {
             ui.set_width(600.0);
             let Some(plan) = self.plan.as_mut() else { return };
@@ -447,14 +449,12 @@ impl StrataApp {
                     }
                     ui.add_space(4.0);
                 }
+                // places the commands work on, to look at again once they finished
+                let offer = !plan.rescan.is_empty();
                 for (d, b) in &done.wsl {
                     if done.compacting.contains(d) {
-                        modal_note(
-                            ui,
-                            &pal,
-                            Icon::Penguin,
-                            &format!("{} freed inside {d}. The disk is being compacted in a terminal window; rescan (F5) when it finishes.", fmt::size(*b)),
-                        );
+                        let then = if offer { "rescan it when that finishes" } else { "rescan (F5) when it finishes" };
+                        modal_note(ui, &pal, Icon::Penguin, &format!("{} freed inside {d}. The disk is being compacted in a terminal window; {then}.", fmt::size(*b)));
                     } else {
                         modal_note(ui, &pal, Icon::Penguin, &format!("{} freed inside {d}. Windows gets this space back once the virtual disk is compacted.", fmt::size(*b)));
                         if let Some(wd) = self.distros.iter().find(|x| &x.name == d && !x.vhdx.is_empty() && x.sparse != Some(true)) {
@@ -462,29 +462,57 @@ impl StrataApp {
                                 follow = Some(Act::RunCmd(
                                     format!("Compact the {d} disk"),
                                     strata_core::insights::Cmd { text: strata_core::insights::compact_script(d, &wd.vhdx), shell: "powershell".into(), admin: true },
+                                    vec![wd.vhdx.clone()],
                                 ));
                             }
                         }
                     }
                     ui.add_space(4.0);
                 }
-                if done.commands > 0 && demo && total > 0 {
-                    let what = if done.commands == 1 { "the command was".to_string() } else { format!("the {} commands were", done.commands) };
-                    modal_note(ui, &pal, Icon::Terminal, &format!("Demo: {what} not run."));
+                if done.commands > 0 && demo {
+                    let one = done.commands == 1;
+                    let what = if one { "the command was".to_string() } else { format!("the {} commands were", done.commands) };
+                    // the demo's rescans show what some commands do (the places offered), not the others
+                    let shown = if offer { crate::rescan::demo_shown(plan) } else { 0 };
+                    let shows = match shown {
+                        0 => None,
+                        n if n == done.commands => Some(format!("rescan shows what {} would have freed.", if one { "it" } else { "they" })),
+                        n if total > 0 => Some(format!("rescan shows what {n} of them would have freed.")),
+                        n => Some(format!("rescan shows what {n} of the {} commands would have freed.", done.commands)),
+                    };
+                    // the headline says they were not run when nothing else was done
+                    let text = match (total > 0, shows) {
+                        (true, Some(s)) => format!("Demo: {what} not run. A {s}"),
+                        (true, None) => format!("Demo: {what} not run."),
+                        (false, Some(s)) => format!("Demo: a {s}"),
+                        (false, None) => String::new(),
+                    };
+                    if !text.is_empty() {
+                        modal_note(ui, &pal, Icon::Terminal, &text);
+                    }
                 }
                 if done.commands > 0 && !demo {
+                    let (one, how) = (done.commands == 1, if offer { "rescan" } else { "rescan (F5)" });
                     modal_note(
                         ui,
                         &pal,
                         Icon::Terminal,
                         &format!(
-                            "{} command{} running in a terminal window. Rescan (F5) when {} finish{}.",
-                            done.commands,
-                            if done.commands == 1 { " is" } else { "s are" },
-                            if done.commands == 1 { "it" } else { "they" },
-                            if done.commands == 1 { "es" } else { "" }
+                            "{} running in a terminal window. When {} finish{}, {how} to see what {} freed.",
+                            if one { "1 command is".to_string() } else { format!("{} commands are", done.commands) },
+                            if one { "it" } else { "they" },
+                            if one { "es" } else { "" },
+                            if one { "it" } else { "they" },
                         ),
                     );
+                }
+                if offer {
+                    ui.add_space(2.0);
+                    let label = format!("Rescan {rescan_label}");
+                    if widgets::button(ui, &pal, Some(Icon::Refresh), &label, 0, true).on_hover_text(crate::rescan::AFTER_TIP).clicked() {
+                        rescan = true;
+                    }
+                    ui.add_space(4.0);
                 }
                 if !done.skipped.is_empty() {
                     ui.add_space(6.0);
@@ -841,6 +869,14 @@ impl StrataApp {
         }
         if history {
             self.cleanlog.show(true);
+        }
+        // the places to look at again: now, or later from the status bar
+        let places = self.plan.as_ref().filter(|p| p.done.is_some()).map(|p| p.rescan.clone()).unwrap_or_default();
+        if rescan {
+            self.rescan_from_dialog(&places);
+            close = true;
+        } else if close || follow.is_some() {
+            self.offer_rescan(&places);
         }
         if close {
             self.plan = None;

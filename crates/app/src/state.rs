@@ -439,6 +439,9 @@ pub struct CleanPlan {
     pub keep: FxHashMap<usize, Arc<FxHashSet<u32>>>,
     /// Progress of the run, and its Cancel switch.
     pub progress: Option<Arc<crate::cleanup::CleanProgress>>,
+    /// Places the plan's commands work on, by (volume, path): offered for a
+    /// rescan once they ran (see `StrataApp::rescan_after`).
+    pub rescan: Vec<(usize, String)>,
 }
 
 impl CleanPlan {
@@ -455,6 +458,7 @@ impl CleanPlan {
             snap: FxHashMap::default(),
             keep: FxHashMap::default(),
             progress: None,
+            rescan: Vec::new(),
         }
     }
 }
