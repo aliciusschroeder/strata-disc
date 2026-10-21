@@ -5,6 +5,7 @@
 ### Fixed
 
 - Scans without administrator rights go into OneDrive and other cloud-synced folders instead of leaving them empty.
+- Insight items that share a place, such as Docker's prune and compact steps, can be ticked one by one.
 
 ## [1.1.0] - 2026-10-21
 
