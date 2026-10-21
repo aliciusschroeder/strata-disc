@@ -21,6 +21,7 @@
 - Excluding an item from insights hides it in every card: Largest files, cold data, Downloads, model caches, toolchains, system and WSL cards refill or drop it. A duplicate leaves when one of its copies is excluded; a copy inside an excluded folder is kept and the other copies are still offered.
 - Duplicate folders as big as the folder around them (an archive extracted twice with one folder inside, plus a third copy of that folder) are counted once, and cleaning no longer empties the copy it keeps.
 - A model repo that one hub holds only part of is one duplicate item, not two with the same name; a copy two sets share no longer blocks a cleanup.
+- Duplicates were not shown when a cleanup ran during the first search after a scan.
 
 ## [1.1.0] - 2026-10-21
 

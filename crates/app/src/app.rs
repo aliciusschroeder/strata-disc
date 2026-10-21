@@ -1038,6 +1038,10 @@ impl StrataApp {
                         v.dupes = Some(Arc::new(idx));
                         v.dupes_gen = gen;
                         self.run_analysis(i);
+                    } else if !v.analyzing && self.dupes_due(i) {
+                        // the tree changed while this ran (a cleanup right after the scan) and its
+                        // analysis is done already: nothing else would look again
+                        self.start_dupes(i);
                     }
                 }
                 Msg::Treemap(key, r) => {
@@ -2630,5 +2634,32 @@ impl eframe::App for StrataApp {
         }
         // runs still being written get two seconds of their own
         self.cleanlog.flush(Instant::now() + std::time::Duration::from_secs(2));
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn duplicates_found_for_an_older_tree_are_looked_for_again() {
+        let cc = eframe::CreationContext::_new_kittest(egui::Context::default());
+        let mut app = StrataApp::new(&cc, Opts { demo: true, scan_paths: Vec::new(), no_autoscan: true });
+        // the first analysis arrives (and is left unhandled: no run of duplicates starts here)
+        while !matches!(app.rx.recv_timeout(std::time::Duration::from_secs(120)), Ok(Msg::Analyzed(..)) | Err(_)) {}
+        let stale = |app: &mut StrataApp, analyzing: bool| {
+            // a cleanup changed the tree while duplicates were looked for
+            let v = &mut app.vols[0];
+            v.gen += 1;
+            (v.analyzing, v.dupes_running) = (analyzing, true);
+            let old = v.gen - 1;
+            app.tx.send(Msg::Dupes(0, old, Default::default())).unwrap();
+            app.process_msgs();
+            (app.vols[0].dupes.is_none(), app.vols[0].dupes_running)
+        };
+        // its analysis still runs: that one starts the next run when it is done
+        assert_eq!(stale(&mut app, true), (true, false));
+        // analyzed already: nothing else would, so the result that came too late starts it
+        assert_eq!(stale(&mut app, false), (true, true));
     }
 }
