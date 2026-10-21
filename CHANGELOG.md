@@ -2,6 +2,10 @@
 
 ## Unreleased
 
+### Added
+
+- Cleanup progress names how many more items are being deleted along with the one shown.
+
 ### Fixed
 
 - An error inside a deleted folder names the file or folder that stayed, and how many more did.

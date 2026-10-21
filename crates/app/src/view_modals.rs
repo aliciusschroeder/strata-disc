@@ -1018,8 +1018,14 @@ fn progress_view(ui: &mut egui::Ui, pal: &crate::theme::Pal, p: &crate::cleanup:
     let (r, _) = ui.allocate_exact_size(vec2(ui.available_width(), 16.0), Sense::hover());
     if !current.is_empty() {
         icons::paint(ui.painter(), Rect::from_min_size(r.min, vec2(14.0, 14.0)), Icon::Trash, pal.text3);
-        let short = widgets::middle_ellipsis(ui, &current, &font(11.5), r.width() - 22.0);
-        ui.painter().text(pos2(r.min.x + 22.0, r.center().y), Align2::LEFT_CENTER, short, font(11.5), pal.text3);
+        // a permanent item begins as those under way near their end: small ones go several at a time
+        let more = match p.under_way.load(Relaxed) {
+            0 | 1 => String::new(),
+            n => format!(" and {} more", fmt::count(n - 1)),
+        };
+        let more_w = if more.is_empty() { 0.0 } else { ui.fonts_mut(|f| f.layout_no_wrap(more.clone(), font(11.5), Color32::PLACEHOLDER).size().x) };
+        let short = widgets::middle_ellipsis(ui, &current, &font(11.5), r.width() - 22.0 - more_w);
+        ui.painter().text(pos2(r.min.x + 22.0, r.center().y), Align2::LEFT_CENTER, short + &more, font(11.5), pal.text3);
     }
     ui.add_space(4.0);
     // a rough rate and time left once there is something to go by
