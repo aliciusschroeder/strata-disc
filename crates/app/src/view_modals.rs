@@ -263,8 +263,9 @@ impl StrataApp {
             ui.set_width(460.0);
             ui.label(egui::RichText::new("Keyboard and mouse").font(font_semi(17.0)).color(pal.text));
             ui.add_space(8.0);
-            let rows: [(&str, &str); 19] = [
+            let rows: [(&str, &str); 20] = [
                 ("F5", "rescan the drive (and look inside WSL again)"),
+                ("Shift+F5", "rescan only the selected items"),
                 ("Ctrl+F", "search; Enter jumps to the first match"),
                 ("↑ ↓  PgUp PgDn  Home End", "move in the tree or search results"),
                 ("→ ←", "expand / collapse, go to parent"),
@@ -280,7 +281,7 @@ impl StrataApp {
                 ("Click (treemap)", "select; click again to go one level deeper"),
                 ("Double-click (treemap)", "select the item under the pointer"),
                 ("Wheel (treemap)", "zoom in / out"),
-                ("Right-click", "Explorer, terminal, WSL shell, copy, report, delete"),
+                ("Right-click", "Explorer, terminal, WSL shell, copy, rescan, report, delete"),
                 ("Drop a folder", "scan just that folder"),
                 ("F1", "this list"),
             ];

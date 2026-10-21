@@ -10,6 +10,7 @@ mod dialogs;
 mod icons;
 mod platform;
 mod report;
+mod rescan;
 mod state;
 mod theme;
 mod treemap;

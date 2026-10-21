@@ -6,6 +6,10 @@
 
 - Settings › Diagnostics: export the diagnostics file, open the cleanup history or the data folder, and see the last cleanup, also before anything was cleaned.
 - The diagnostics file tells Windows 11 from Windows 10 and lists each volume's scan time, files and nodes.
+- Rescan just the selected items (Shift+F5, right-click › Rescan). A folder, a file, a WSL disk file or a place inside WSL is scanned again and spliced into the tree. A toast shows the change, e.g. "docker_data.vhdx: 64.3 GB → 29.7 GB (−34.6 GB)". The growth card follows; no history snapshot is written.
+- Folders a rescan cannot read keep their sizes from the last scan, and no rescan runs alongside a cleanup on the same drive.
+- Rescanning Docker's data disk reads Docker's figures again; the toast tells what a prune freed inside the disk.
+- Demo mode: a rescan shows what disk compaction, DISM's component cleanup, `uv cache prune` and `conda clean` would have freed.
 - Folder, drive and system reports (right-click menu, drive tab menu, Settings › Diagnostics), saved to `%LOCALAPPDATA%\Strata`. Each is a JSON inventory of file types per extension, the rules that matched, and the large folders and frequent folder names Strata cannot identify yet, to help it recognize more. User names and account SIDs in paths are replaced unless turned off.
 
 ### Fixed

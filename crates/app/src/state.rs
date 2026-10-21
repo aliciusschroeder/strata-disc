@@ -199,6 +199,11 @@ pub struct Volume {
     pub history_pending: bool,
     /// The next install of a scan also rescans the WSL distros (F5).
     pub rescan_wsl: bool,
+    /// Some places being scanned again (Shift+F5), at most one at a time.
+    pub rescan: Option<RescanJob>,
+    /// Docker's data disk by name, and what Docker could reclaim before and
+    /// after the rescan whose splice is on its way: its toast tells it.
+    pub rescan_docker: Option<(String, u64, u64)>,
     /// The insights shown before the tree was replaced, kept up (dimmed) until the new tree's arrive.
     pub stale: Option<Stale>,
 }
@@ -214,6 +219,28 @@ pub struct Stale {
     pub scope: u32,
 }
 
+/// A rescan of some places of a volume (see `StrataApp::rescan_items`).
+pub struct RescanJob {
+    /// Its answer counts only while it is the volume's job.
+    pub id: u64,
+    /// Places being scanned again.
+    pub count: usize,
+    pub prog: Arc<Progress>,
+    pub started: Instant,
+    /// Docker Desktop's data disk is among the places (its name): Docker's figures follow.
+    pub docker: Option<String>,
+}
+
+/// What a rescan found at some places of one volume, in one fresh tree.
+pub struct RescanPart {
+    /// Its root holds one child per place (see `Tree::splice`).
+    pub fresh: Arc<Tree>,
+    /// (path in the volume's tree, the place's node in `fresh`, None when it is gone)
+    pub places: Vec<(String, Option<u32>)>,
+    /// The distro scanned inside, with its filesystem's used and total bytes now.
+    pub wsl: Option<(String, u64, u64)>,
+}
+
 /// A change applied to a volume's tree off the UI thread.
 pub enum Mutation {
     Graft {
@@ -227,6 +254,12 @@ pub enum Mutation {
         removed: Vec<(u32, String, Dest)>,
         gen: u64,
         sid: Option<String>,
+        free: Option<u64>,
+    },
+    /// What rescans found, put in place of what the tree had; `free` is the
+    /// drive's free space measured after them.
+    Splice {
+        parts: Vec<RescanPart>,
         free: Option<u64>,
     },
 }
@@ -264,14 +297,16 @@ impl Volume {
             analysis_dirty: false,
             history_pending: false,
             rescan_wsl: false,
+            rescan: None,
+            rescan_docker: None,
             stale: None,
         }
     }
 
-    /// More changes to the tree are on their way: a scan, grafts queued or
-    /// running, WSL distros being looked inside.
+    /// More changes to the tree are on their way: a scan or rescan, grafts
+    /// queued or running, WSL distros being looked inside.
     pub fn awaits_changes(&self) -> bool {
-        self.scan.busy() || self.mutating || !self.queue.is_empty() || self.wsl.iter().any(|s| s.state.busy())
+        self.scan.busy() || self.rescan.is_some() || self.mutating || !self.queue.is_empty() || self.wsl.iter().any(|s| s.state.busy())
     }
 }
 
