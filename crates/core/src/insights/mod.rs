@@ -2819,6 +2819,49 @@ mod tests {
     }
 
     #[test]
+    fn crash_dumps_cover_wsl_and_service_dumps() {
+        let mut b = TreeBuilder::new(true);
+        let r = b.push(NONE, "C:", flags::DIR | flags::FS_ROOT, 0, 0, 0);
+        b.root = r;
+        let w = dir(&mut b, r, "Windows");
+        let s32 = dir(&mut b, w, "System32");
+        let sysd = mkdirs(&mut b, s32, "config/systemprofile/AppData/Local/CrashDumps");
+        file(&mut b, sysd, "svchost.exe.1204.dmp", 200 * MB);
+        let lsd = mkdirs(&mut b, w, "ServiceProfiles/LocalService/AppData/Local/CrashDumps");
+        file(&mut b, lsd, "audiodg.exe.88.dmp", 100 * MB);
+        let local = mkdirs(&mut b, r, "Users/me/AppData/Local");
+        let temp = dir(&mut b, local, "Temp");
+        file(&mut b, temp, "old.tmp", 50 * MB);
+        let wc = dir(&mut b, temp, "wsl-crashes");
+        file(&mut b, wc, "wsl-crash-1-_usr_bin_rg-6.dmp", 900 * MB);
+        let wer = mkdirs(&mut b, local, "Microsoft/Windows/WER/ReportArchive");
+        file(&mut b, wer, "memory.hdmp", 30 * MB);
+        let t = b.finalize(TreeInfo { root_path: "C:\\".into(), ..Default::default() });
+        let a = analyze(&t, &env());
+        let card = a.insights.iter().find(|i| i.id == "crash-dumps").expect("crash-dumps card");
+        let wc = t.resolve("Users\\me\\AppData\\Local\\Temp\\wsl-crashes").unwrap();
+        let it = card.items.iter().find(|i| i.node == wc).expect("wsl-crashes item");
+        assert_eq!(it.label, "WSL crash dumps");
+        assert!(it.selected && it.clean == Clean::Contents && !it.admin);
+        assert_eq!(it.bytes, 900 * MB);
+        // Temp, cleaned by age, holds the old folder too but does not count it again
+        let temp = t.resolve("Users\\me\\AppData\\Local\\Temp").unwrap();
+        let tc = a.insights.iter().find(|i| i.id == "temp").expect("temp card");
+        let tmp = tc.items.iter().find(|i| i.node == temp).expect("temp item");
+        assert_eq!((tmp.bytes, tmp.size), (50 * MB, 950 * MB));
+        let mut labels: Vec<&str> = card.items.iter().map(|i| i.label.as_str()).collect();
+        labels.sort();
+        assert_eq!(labels, ["Service crash dumps (LocalService)", "Service crash dumps (SYSTEM)", "User error reports", "WSL crash dumps"]);
+        assert!(card.items.iter().filter(|i| i.label.starts_with("Service")).all(|i| i.admin));
+        // per-user error reports left the Temporary files card
+        assert!(tc.items.iter().all(|x| x.label != "User error reports"));
+        // "What is this?" explains the folder itself
+        let e = explain(&t, wc, &a).unwrap();
+        assert_eq!(e.title, "WSL crash dumps");
+        assert!(e.what.contains("WSL") && e.how.contains("maxCrashDumpCount"));
+    }
+
+    #[test]
     fn browser_cache_items_name_their_browser() {
         let (mut b, r) = win_tree();
         let u = dir(&mut b, r, "Users");
