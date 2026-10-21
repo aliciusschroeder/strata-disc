@@ -25,6 +25,8 @@ jobs:
       VERSION: ${{ needs.build.outputs.version }}
     steps:
       - uses: actions/checkout@v7
+        with:
+          fetch-depth: 0
       - name: Check tag matches Cargo version
         if: github.ref_type == 'tag'
         run: |
@@ -41,8 +43,20 @@ jobs:
           mv strata.exe "strata-${VERSION}-windows-x64.exe"
           sed -i "s/strata.exe/strata-${VERSION}-windows-x64.exe/" strata.exe.sha256
           mv strata.exe.sha256 "strata-${VERSION}-windows-x64.exe.sha256"
+      - name: Write release notes
+        run: |
+          notes=".github/release-notes/v${VERSION}.md"
+          if [ -f "$notes" ]; then
+            cp "$notes" notes.md
+          else
+            awk -v h="## [${VERSION}]" 'index($0, h) == 1 { on = 1; next } on && /^(## )?\[/ { exit } on' CHANGELOG.md > notes.md
+            prev=$(git tag --sort=-v:refname --merged HEAD | grep -vx "v${VERSION}" | head -1)
+            [ -n "$prev" ] && printf '\n**Full Changelog**: %s/compare/%s...v%s\n' \
+              "$GITHUB_SERVER_URL/$GITHUB_REPOSITORY" "$prev" "$VERSION" >> notes.md
+          fi
+          [ -s notes.md ] || { echo "no release notes for ${VERSION}"; exit 1; }
       - name: Create release
         run: |
-          flags=(--generate-notes --target "$GITHUB_SHA" --title "Strata v${VERSION}")
+          flags=(--notes-file notes.md --target "$GITHUB_SHA" --title "Strata v${VERSION}")
           [ "${{ inputs.draft }}" = "true" ] && flags+=(--draft)
           gh release create "v${VERSION}" dist/* "${flags[@]}"
