@@ -4,10 +4,14 @@
 
 ### Added
 
+- `--bench-delete DIR [FILES]` (with `--threads N` and `--like SRC`) times deleting a node_modules-like folder with std, the 1.1 way and the current way.
+- Cleanup progress names how many more items are being deleted along with the one shown.
 - Crash dumps & error reports covers WSL's crash dumps (`%TEMP%\wsl-crashes`), crash dumps of Windows services and per-user error reports (previously under Temporary files).
 
 ### Fixed
 
+- An error inside a deleted folder names the file or folder that stayed, and how many more did.
+- A permanently deleted item that is still there afterwards, although the file system accepted the delete (seen under Wine), is reported as not removed instead of cleaned. A new folder or file an app makes at the same path right away does not count.
 - Copy path, Copy Linux path (now also in the Details panel), Copy command and Ctrl+C reach the Windows clipboard; text copied in other programs pastes into the search box.
 - "Hide insights smaller than" applies to every item of every card, special checks and duplicates included: an item below it is hidden unless the small ones on its side of the card (Windows, each WSL distro) add up to it, a card left without items is hidden, and the Insights list says how many items it hid. Good to know cards always show in full.
 - Only online-only files are marked as cloud placeholders. Programs and files written through WSL (both carry extended attributes) are no longer marked and are included in duplicate search; OneDrive files and folders kept on this device show as local, and of duplicate files the synced copy is the one kept. Files a program only marked offline show an "offline attribute" pill instead.
@@ -15,6 +19,11 @@
 - Growth card: a WSL distro looked inside in only one of the two scans compared is left out of the comparison, with a note and a link to look inside it, instead of showing its disk growing and shrinking by the same amount and all its folders as new.
 - Growth card: what one of the two scans could not read is no longer shown as growth or a saving. The headline is the drive's used space as Windows reports it, folders only one scan could open are left out with a note, and the files directly in the drive root (hiberfil.sys, pagefile.sys) have one row instead of a "C:\" row offsetting a folder.
 - Growth card: no change is listed twice (a download inside WSL is one row, not one for its folder and one for the disk file), rows inside WSL name their distro, and without a net change worth naming the headline reads "Largest changes in the last …" instead of "+0 B".
+- Demo machine: a file hard-linked into several places (the uv cache's libraries in each Python environment) is one file with all its links, so a cleanup that keeps one of them no longer counts it toward the free space and the growth card.
+
+### Performance
+
+- Permanent deletes empty every folder of an item in parallel, and the next item begins as the one before nears its end instead of after it; small items go together. Each file is opened once, by name inside its open folder. A stop takes effect within moments and leaves only the items under way part-deleted.
 
 ## [1.1.0] - 2026-10-21
 

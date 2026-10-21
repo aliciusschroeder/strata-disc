@@ -14,7 +14,7 @@ Ships as one portable `strata.exe` with the WSL helper embedded. No installer.
 - Insights: ranked, hard-link-aware suggestions in 13 categories: dev artifacts, package caches, AI models, app caches, system, WSL, downloads, duplicates, cold data, growth, large files, virtual machines, games. Each item states what the location is and how to clean it. Insights cover the selected folder or the whole drive. Where a tool offers several methods (prune the pnpm store or uv cache, or delete it), the item picks one and sizes and the cleanup plan follow. A setting shows WSL items per distro or merged with Windows items.
 - Duplicates: size groups, then a hash of three 64 KiB samples, then a full BLAKE3 hash within a read budget. Matching works across the WSL boundary.
 - History: scan snapshots in `%LOCALAPPDATA%\Strata\history` (40 by default), compared to show growth on the whole drive or the folder Insights cover. A drive's change is its used space as Windows reports it; folders only one of the two scans could open, and WSL contents unless both scans looked inside the distro, are not compared.
-- Cleanup: a confirmed plan moves items to the Recycle Bin or deletes them, deletes inside WSL through the helper, runs the cleaning commands some locations require, and optionally compacts affected WSL disks with `diskpart`. Runs can be stopped part-way and are logged to `%LOCALAPPDATA%\Strata\cleanups.jsonl` (last 300), exportable as a diagnostics file.
+- Cleanup: a confirmed plan moves items to the Recycle Bin or deletes them (every folder of an item in parallel; the next item begins as the one before nears its end, small items together), deletes inside WSL through the helper, runs the cleaning commands some locations require, and optionally compacts affected WSL disks with `diskpart`. Runs can be stopped part-way (the items under way keep what is left of them, items not begun stay whole) and are logged to `%LOCALAPPDATA%\Strata\cleanups.jsonl` (last 300), exportable as a diagnostics file.
 
 ## Search
 
@@ -62,6 +62,7 @@ Space-separated terms; all must match.
 
 ```
 strata [PATH...] [--demo] [--no-scan] [--no-elevate] [--bench [DRIVE]] [--bench-demo]
+       [--bench-delete DIR [FILES] [--threads N] [--like SRC]]
 ```
 
 | Argument | Effect |
@@ -72,6 +73,7 @@ strata [PATH...] [--demo] [--no-scan] [--no-elevate] [--bench [DRIVE]] [--bench-
 | `--no-elevate` | skip the administrator prompt |
 | `--bench [DRIVE]` | scan fixed drives (or `DRIVE`, e.g. `C:`) and print timings to the console |
 | `--bench-demo` | build the demo tree and time the insights analysis |
+| `--bench-delete DIR [FILES] [--threads N] [--like SRC]` | build a node_modules-like folder of FILES files (100,000) in DIR three times and time deleting it with std, the 1.1 way and the current way; deletes only what it built. `--threads` sets the delete threads (two per core, at most 32); `--like SRC` copies the shape of a real folder (names and nesting, sizes capped at 64 KB) instead |
 
 On start, Strata asks to relaunch as administrator for the MFT scan. Declining is remembered; the status bar offers elevation again. Settings live in `%LOCALAPPDATA%\Strata\settings.json`.
 
@@ -79,7 +81,7 @@ On start, Strata asks to relaunch as administrator for the MFT scan. Declining i
 
 | Path | Contents |
 |---|---|
-| `crates/core` | `strata-core`: tree, NTFS reader, directory walkers, tree codec, insights and knowledge base, duplicates, history, search, demo data |
+| `crates/core` | `strata-core`: tree, NTFS reader, directory walkers, tree deletion, tree codec, insights and knowledge base, duplicates, history, search, demo data |
 | `crates/wslhelper` | `strata-wslhelper`: static musl binary with the commands `scan`, `info`, `hash` and `rm` |
 | `crates/app` | `strata`: egui/eframe application |
 | `tools/` | Wine screenshot and interaction scripts, NTFS test image builder |

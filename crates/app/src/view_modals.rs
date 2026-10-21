@@ -1025,8 +1025,14 @@ fn progress_view(ui: &mut egui::Ui, pal: &crate::theme::Pal, p: &crate::cleanup:
     let (r, _) = ui.allocate_exact_size(vec2(ui.available_width(), 16.0), Sense::hover());
     if !current.is_empty() {
         icons::paint(ui.painter(), Rect::from_min_size(r.min, vec2(14.0, 14.0)), Icon::Trash, pal.text3);
-        let short = widgets::middle_ellipsis(ui, &current, &font(11.5), r.width() - 22.0);
-        ui.painter().text(pos2(r.min.x + 22.0, r.center().y), Align2::LEFT_CENTER, short, font(11.5), pal.text3);
+        // a permanent item begins as those under way near their end: small ones go several at a time
+        let more = match p.under_way.load(Relaxed) {
+            0 | 1 => String::new(),
+            n => format!(" and {} more", fmt::count(n - 1)),
+        };
+        let more_w = if more.is_empty() { 0.0 } else { ui.fonts_mut(|f| f.layout_no_wrap(more.clone(), font(11.5), Color32::PLACEHOLDER).size().x) };
+        let short = widgets::middle_ellipsis(ui, &current, &font(11.5), r.width() - 22.0 - more_w);
+        ui.painter().text(pos2(r.min.x + 22.0, r.center().y), Align2::LEFT_CENTER, short + &more, font(11.5), pal.text3);
     }
     ui.add_space(4.0);
     // a rough rate and time left once there is something to go by
@@ -1048,8 +1054,9 @@ fn progress_view(ui: &mut egui::Ui, pal: &crate::theme::Pal, p: &crate::cleanup:
             ui.label(egui::RichText::new("Stopping…").font(font(13.0)).color(pal.text2));
         } else if widgets::button(ui, pal, None, "Cancel", 0, true)
             .on_hover_text(
-                "Starts nothing new: no more deletions, commands or compaction. What is being deleted right now still finishes: one subfolder of each folder \
-             being emptied, the batch moving to the Recycle Bin (a big folder goes alone), and inside WSL the current item and at most one more.",
+                "Starts nothing new: no more deletions, commands or compaction. Items not begun stay whole; those being deleted (one big item, or \
+             several small ones) stop part-way and keep the rest. Still finishing: the files on their way out, the batch moving to the Recycle Bin \
+             (a big folder goes alone), and inside WSL the current item and at most one more.",
             )
             .clicked()
         {
