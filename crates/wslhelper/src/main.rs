@@ -5,16 +5,18 @@
 //!                 progress lines ("P files dirs bytes") to stderr
 //!   info          print environment info as JSON
 //!   hash          read "p|f<TAB>path\0" requests from stdin, answer "path\thex\n"
-//!   rm            read NUL-separated absolute paths, delete them, answer JSON lines
+//!   rm-stream     say hello (one JSON line), then read NUL-terminated absolute
+//!                 paths as they come, delete each, answer one JSON line each
 
 use std::ffi::CString;
-use std::io::{self, BufRead, Read, Write};
-use std::path::Path;
+use std::io::{self, BufRead, Write};
 use std::sync::atomic::Ordering;
 use std::time::Instant;
 use strata_core::codec::{self, HelperInfo, MountInfo};
 use strata_core::tree::TreeInfo;
 use strata_core::walk::{self, linux::LinuxFs, Progress};
+
+mod rm;
 
 fn main() {
     let args: Vec<String> = std::env::args().collect();
@@ -32,7 +34,9 @@ fn main() {
             0
         }
         "hash" => hash(),
-        "rm" => rm(),
+        // named apart from the old "rm" (which read all input before answering):
+        // an app and a helper that disagree fail at once instead of waiting
+        "rm-stream" => rm::run(),
         "version" => {
             println!("{}", env!("CARGO_PKG_VERSION"));
             0
@@ -202,178 +206,4 @@ fn hash() -> i32 {
         let _ = out.flush();
     }
     0
-}
-
-const PROTECTED: &[&str] = &[
-    "/", "/bin", "/boot", "/dev", "/etc", "/home", "/lib", "/lib32", "/lib64", "/libx32", "/mnt", "/opt", "/proc", "/root", "/run", "/sbin", "/snap", "/srv", "/sys", "/tmp",
-    "/usr", "/var", "/var/lib", "/var/log", "/usr/lib", "/usr/bin",
-];
-
-fn rm() -> i32 {
-    let mut input = Vec::new();
-    let _ = io::stdin().read_to_end(&mut input);
-    let root_dev = std::fs::symlink_metadata("/").map(|m| std::os::unix::fs::MetadataExt::dev(&m)).unwrap_or(0);
-    let stdout = io::stdout();
-    let mut out = stdout.lock();
-    for raw in input.split(|&b| b == 0) {
-        if raw.is_empty() {
-            continue;
-        }
-        let entry = String::from_utf8_lossy(raw).into_owned();
-        let Some((unchanged_since, path)) = parse_entry(&entry) else {
-            let _ = writeln!(out, "{}", serde_json::json!({"path": entry, "error": "refused: malformed request"}));
-            continue;
-        };
-        let trimmed = path.trim_end_matches('/');
-        let bad = !path.starts_with('/')
-            || path.contains("/../")
-            || path.ends_with("/..")
-            || PROTECTED.contains(&trimmed)
-            || PROTECTED.contains(&path.as_str())
-            || trimmed.matches('/').count() < 2 && !trimmed.starts_with("/tmp/");
-        if bad {
-            let _ = writeln!(out, "{}", serde_json::json!({"path": path, "error": "refused: protected path"}));
-            continue;
-        }
-        let meta = match std::fs::symlink_metadata(&path) {
-            Ok(m) => m,
-            Err(e) => {
-                let _ = writeln!(out, "{}", serde_json::json!({"path": path, "error": e.to_string()}));
-                continue;
-            }
-        };
-        if std::os::unix::fs::MetadataExt::dev(&meta) != root_dev {
-            let _ = writeln!(out, "{}", serde_json::json!({"path": path, "error": "refused: not on the distro's own disk"}));
-            continue;
-        }
-        if let Some(t) = unchanged_since {
-            let error = match changed_after(Path::new(&path), root_dev, t, &mut 200_000) {
-                Ok(false) => None,
-                Ok(true) => Some("changed since the scan, so it is no longer old; kept".to_string()),
-                Err(why) => Some(format!("{why}; kept")),
-            };
-            if let Some(error) = error {
-                let _ = writeln!(out, "{}", serde_json::json!({"path": path, "error": error}));
-                let _ = out.flush();
-                continue;
-            }
-        }
-        let mut freed = 0u64;
-        let res = remove_tree(Path::new(&path), root_dev, &mut freed);
-        let _ = match res {
-            Ok(()) => writeln!(out, "{}", serde_json::json!({"path": path, "freed": freed})),
-            Err(e) => writeln!(out, "{}", serde_json::json!({"path": path, "freed": freed, "error": e.to_string()})),
-        };
-        let _ = out.flush();
-    }
-    0
-}
-
-/// "/path", or "@<unix secs>@/path" to delete only if nothing in it changed
-/// after that time. None for anything else.
-fn parse_entry(entry: &str) -> Option<(Option<i64>, String)> {
-    match entry.strip_prefix('@') {
-        Some(rest) => {
-            let (t, p) = rest.split_once('@')?;
-            Some((Some(t.parse().ok()?), p.to_string()))
-        }
-        None => Some((None, entry.to_string())),
-    }
-}
-
-/// Whether anything at or below `path` (on this disk) was modified after
-/// `t`. Err when that cannot be told for sure: more entries than `budget`,
-/// or a folder that cannot be listed.
-fn changed_after(path: &Path, dev: u64, t: i64, budget: &mut usize) -> Result<bool, &'static str> {
-    use std::os::unix::fs::MetadataExt;
-    let Ok(m) = std::fs::symlink_metadata(path) else { return Ok(false) };
-    if m.dev() != dev {
-        return Ok(false);
-    }
-    if m.mtime() > t {
-        return Ok(true);
-    }
-    if *budget == 0 {
-        return Err("too many files to check their age again");
-    }
-    *budget -= 1;
-    if m.is_dir() {
-        let unreadable = "a folder inside cannot be read to check its age again";
-        for e in std::fs::read_dir(path).map_err(|_| unreadable)? {
-            if changed_after(&e.map_err(|_| unreadable)?.path(), dev, t, budget)? {
-                return Ok(true);
-            }
-        }
-    }
-    Ok(false)
-}
-
-/// Removes `path` and everything below it on this disk; names are passed as
-/// raw bytes, so names that are not valid UTF-8 are removed too.
-fn remove_tree(path: &Path, dev: u64, freed: &mut u64) -> io::Result<()> {
-    use std::os::unix::fs::MetadataExt;
-    let m = std::fs::symlink_metadata(path)?;
-    if m.dev() != dev {
-        return Ok(()); // never cross into other filesystems
-    }
-    if m.is_dir() {
-        let mut first_err = None;
-        for e in std::fs::read_dir(path)? {
-            let e = e?;
-            if let Err(err) = remove_tree(&e.path(), dev, freed) {
-                first_err.get_or_insert(err);
-            }
-        }
-        std::fs::remove_dir(path)?;
-        if let Some(e) = first_err {
-            return Err(e);
-        }
-    } else {
-        std::fs::remove_file(path)?;
-        if m.nlink() <= 1 {
-            *freed += m.blocks() * 512;
-        }
-    }
-    Ok(())
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-    use std::os::unix::fs::MetadataExt;
-
-    #[test]
-    fn requests_parse_strictly() {
-        assert_eq!(parse_entry("/tmp/a@b"), Some((None, "/tmp/a@b".into())));
-        assert_eq!(parse_entry("@1700000000@/tmp/a@b"), Some((Some(1_700_000_000), "/tmp/a@b".into())));
-        assert_eq!(parse_entry("@12x@/tmp/a"), None);
-        assert_eq!(parse_entry("@/tmp/a"), None);
-    }
-
-    #[test]
-    fn age_check_sees_changes_deep_inside() {
-        let base = std::env::temp_dir().join(format!("strata-helper-age-{}", std::process::id()));
-        let deep = base.join("cache/a/b");
-        std::fs::create_dir_all(&deep).unwrap();
-        let old = std::time::SystemTime::now() - std::time::Duration::from_secs(30 * 86400);
-        let f = std::fs::File::create(deep.join("old.bin")).unwrap();
-        f.set_modified(old).unwrap();
-        for d in ["cache/a/b", "cache/a", "cache"] {
-            std::fs::File::open(base.join(d)).unwrap().set_modified(old).unwrap();
-        }
-        let dev = std::fs::symlink_metadata(&base).unwrap().dev();
-        let cutoff = strata_core::fmt::now_secs() - 7 * 86400;
-        assert_eq!(changed_after(&base.join("cache"), dev, cutoff, &mut 1000), Ok(false));
-        // written after the scan, three levels down: the folder top looks old
-        std::fs::write(deep.join("new.bin"), b"x").unwrap();
-        std::fs::File::open(&deep).unwrap().set_modified(old).unwrap();
-        assert_eq!(changed_after(&base.join("cache"), dev, cutoff, &mut 1000), Ok(true));
-        // too much to look through: kept
-        std::fs::remove_file(deep.join("new.bin")).unwrap();
-        std::fs::File::open(&deep).unwrap().set_modified(old).unwrap();
-        assert!(changed_after(&base.join("cache"), dev, cutoff, &mut 2).is_err());
-        let mut freed = 0;
-        remove_tree(&base, dev, &mut freed).unwrap();
-        assert!(!base.exists());
-    }
 }

@@ -2,6 +2,8 @@
 
 mod app;
 mod bench;
+mod carry;
+mod cleanlog;
 mod cleanup;
 #[cfg(windows)]
 mod dialogs;

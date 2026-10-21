@@ -1,0 +1,728 @@
+//! Cleanup history: what each run removed, how much space it freed and how
+//! long it took, kept as JSON lines in the data folder; the totals, the text
+//! summary and the diagnostics export.
+
+use crate::state::{CleanEntry, CleanPlan, Dest, PlanKind, VolKind};
+use rustc_hash::FxHashSet;
+use serde::{Deserialize, Serialize};
+use std::path::{Path, PathBuf};
+use strata_core::fmt;
+
+/// Runs kept in the history file, at most, and its size.
+const KEEP_RUNS: usize = 300;
+const KEEP_BYTES: usize = 4 << 20;
+/// Errors kept per entry; the rest are only counted.
+const KEEP_ERRORS: usize = 40;
+
+/// One executed cleanup plan.
+#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct Run {
+    /// Start and end (Unix seconds) and how long it took.
+    pub started: i64,
+    pub ended: i64,
+    pub ms: u64,
+    pub title: String,
+    /// "insights", "delete" or "command".
+    pub kind: String,
+    /// Windows files deleted outright instead of recycled.
+    pub permanent: bool,
+    pub cancelled: bool,
+    /// Stopped because Strata was closed while it ran.
+    pub closed: bool,
+    pub elevated: bool,
+    /// Simulated on the demo data (kept in memory only).
+    pub demo: bool,
+    pub version: String,
+    pub volumes: Vec<VolRec>,
+    /// The ticked entries.
+    pub entries: Vec<EntryRec>,
+    /// Entries left unticked in the dialog.
+    pub unticked: usize,
+    pub commands: Vec<CmdRec>,
+    /// Distros whose disks were to be compacted, and those whose compaction started.
+    pub compact_asked: Vec<String>,
+    pub compacting: Vec<String>,
+    /// Errors that belong to no entry (commands, compaction).
+    pub errors: Vec<ErrRec>,
+    /// Freed on Windows, moved to the Recycle Bin, freed inside WSL disks.
+    pub freed: u64,
+    pub recycled: u64,
+    pub wsl: u64,
+    /// Files and folders to delete, and how many were removed.
+    pub items: usize,
+    pub items_removed: usize,
+}
+
+/// A volume the run deleted on.
+#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct VolRec {
+    pub name: String,
+    pub label: String,
+    pub fs: String,
+    pub root: String,
+    pub total: u64,
+    pub free_before: Option<u64>,
+    pub free_after: Option<u64>,
+    /// Index of the volume in the app (not stored).
+    #[serde(skip)]
+    pub vol: usize,
+    /// Free space can be asked from Windows (a drive, not demo data).
+    #[serde(skip)]
+    pub live: bool,
+}
+
+/// What became of one entry of the plan.
+#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct EntryRec {
+    pub label: String,
+    /// Insight the entry came from (empty for manual deletes).
+    pub group: String,
+    pub path: String,
+    pub distro: Option<String>,
+    pub linux: Option<String>,
+    /// "delete", "contents", "older than N days" or "command".
+    pub mode: String,
+    pub cmd: Option<String>,
+    pub admin: bool,
+    pub danger: Option<String>,
+    /// Bytes the dialog showed, and what actually went.
+    pub planned: u64,
+    pub bytes: u64,
+    pub dest: Option<Dest>,
+    /// Files and folders it came to, removed, already gone, and files in them as scanned.
+    pub targets: usize,
+    pub removed: usize,
+    pub gone: usize,
+    pub files: u64,
+    /// When its first item started (ms into the run) and how long until its last was done.
+    pub start_ms: u64,
+    pub ms: u64,
+    pub status: Status,
+    /// Removed as part of this other entry (it lies inside it).
+    pub within: Option<String>,
+    pub errors: Vec<ErrRec>,
+    /// Errors beyond the ones kept.
+    pub more_errors: usize,
+}
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum Status {
+    #[default]
+    Done,
+    /// Some of it went, or it was stopped half-way.
+    Partial,
+    /// Nothing of it went.
+    Failed,
+    /// Not started (stopped before).
+    NotRun,
+}
+
+#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct ErrRec {
+    pub path: String,
+    pub msg: String,
+    /// OS error code, when the message carries one.
+    pub code: Option<i64>,
+}
+
+impl ErrRec {
+    pub fn new(path: &str, msg: &str) -> Self {
+        ErrRec { path: path.to_string(), msg: msg.to_string(), code: code_of(msg) }
+    }
+}
+
+#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct CmdRec {
+    pub text: String,
+    pub shell: String,
+    pub admin: bool,
+    pub started: bool,
+}
+
+impl EntryRec {
+    pub fn add_error(&mut self, e: ErrRec) {
+        if self.errors.len() < KEEP_ERRORS {
+            self.errors.push(e);
+        } else {
+            self.more_errors += 1;
+        }
+    }
+    pub fn error_count(&self) -> usize {
+        self.errors.len() + self.more_errors
+    }
+}
+
+impl Run {
+    pub fn error_count(&self) -> usize {
+        self.errors.len() + self.entries.iter().map(|e| e.error_count()).sum::<usize>()
+    }
+    pub fn total(&self) -> u64 {
+        self.freed + self.recycled + self.wsl
+    }
+}
+
+/// The OS error code in a message: "… (os error 5)" or an HRESULT "0x80070005".
+pub fn code_of(msg: &str) -> Option<i64> {
+    if let Some(i) = msg.find("(os error ") {
+        let rest = &msg[i + 10..];
+        return rest[..rest.find(')')?].trim().parse().ok();
+    }
+    let i = msg.find("0x")?;
+    let hex: String = msg[i + 2..].chars().take_while(|c| c.is_ascii_hexdigit()).collect();
+    (hex.len() == 8).then(|| i64::from_str_radix(&hex, 16).ok()).flatten()
+}
+
+/// Lifetime totals over all runs.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize)]
+pub struct Totals {
+    pub runs: usize,
+    pub freed: u64,
+    pub recycled: u64,
+    pub wsl: u64,
+    pub items: usize,
+    pub ms: u64,
+    pub errors: usize,
+    pub cancelled: usize,
+}
+
+pub fn totals(runs: &[Run]) -> Totals {
+    let mut t = Totals { runs: runs.len(), ..Default::default() };
+    for r in runs {
+        t.freed += r.freed;
+        t.recycled += r.recycled;
+        t.wsl += r.wsl;
+        t.items += r.items_removed;
+        t.ms += r.ms;
+        t.errors += r.error_count();
+        t.cancelled += r.cancelled as usize;
+    }
+    t
+}
+
+pub fn path() -> PathBuf {
+    crate::platform::data_dir().join("cleanups.jsonl")
+}
+
+/// The lines of a history file: none when there is no file yet, an error
+/// when it is there but cannot be read (it is then left alone). A damaged
+/// byte costs its line, not the file.
+fn read_lines(p: &Path) -> std::io::Result<Vec<String>> {
+    match std::fs::read(p) {
+        Ok(b) => Ok(String::from_utf8_lossy(&b).lines().filter(|l| !l.trim().is_empty()).map(String::from).collect()),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(Vec::new()),
+        Err(e) => Err(e),
+    }
+}
+
+/// The runs in a history file, oldest first; unreadable lines are skipped.
+pub fn load(p: &Path) -> std::io::Result<Vec<Run>> {
+    Ok(read_lines(p)?.iter().filter_map(|l| serde_json::from_str(l).ok()).collect())
+}
+
+/// Adds a run to the history file, dropping the oldest beyond what is kept.
+/// A file that is there but cannot be read is not written over.
+pub fn append(p: &Path, run: &Run) -> std::io::Result<()> {
+    // one writer at a time, so two runs saved together both stay
+    static WRITING: parking_lot::Mutex<()> = parking_lot::Mutex::new(());
+    static SEQ: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
+    let _w = WRITING.lock();
+    let line = serde_json::to_string(run).map_err(std::io::Error::other)?;
+    if let Some(d) = p.parent() {
+        std::fs::create_dir_all(d)?;
+    }
+    // and one Strata at a time
+    let _lock = FileLock::take(&p.with_extension("jsonl.lock"))?;
+    let mut lines = read_lines(p)?;
+    lines.push(line);
+    trim(&mut lines, KEEP_RUNS, KEEP_BYTES);
+    // a whole new file, so a crash never leaves half a history; named per
+    // process and write, so two Strata windows never share one
+    let tmp = p.with_extension(format!("jsonl.{}-{}.tmp", std::process::id(), SEQ.fetch_add(1, std::sync::atomic::Ordering::Relaxed)));
+    let r = std::fs::write(&tmp, lines.join("\n") + "\n").and_then(|_| std::fs::rename(&tmp, p));
+    if r.is_err() {
+        let _ = std::fs::remove_file(&tmp);
+    }
+    r
+}
+
+/// A lock file held while the history is read and written again, so two
+/// Strata windows never write over each other's runs. One left behind by a
+/// Strata that ended while writing is taken over after half a minute.
+struct FileLock(PathBuf);
+
+impl FileLock {
+    fn take(p: &Path) -> std::io::Result<FileLock> {
+        let t0 = std::time::Instant::now();
+        loop {
+            match std::fs::OpenOptions::new().write(true).create_new(true).open(p) {
+                Ok(_) => return Ok(FileLock(p.to_path_buf())),
+                Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => {
+                    let stale = std::fs::metadata(p).and_then(|m| m.modified()).is_ok_and(|t| t.elapsed().unwrap_or_default().as_secs() > 30);
+                    if stale {
+                        let _ = std::fs::remove_file(p);
+                    } else if t0.elapsed().as_secs() >= 3 {
+                        return Err(std::io::Error::other("another Strata is writing the history"));
+                    } else {
+                        std::thread::sleep(std::time::Duration::from_millis(20));
+                    }
+                }
+                Err(e) => return Err(e),
+            }
+        }
+    }
+}
+
+impl Drop for FileLock {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_file(&self.0);
+    }
+}
+
+/// Drops the oldest lines until at most `runs` remain within `bytes`; the newest always stays.
+pub fn trim(lines: &mut Vec<String>, runs: usize, bytes: usize) {
+    let mut size: usize = lines.iter().map(|l| l.len() + 1).sum();
+    let mut drop = 0;
+    while lines.len() - drop > 1 && (lines.len() - drop > runs || size > bytes) {
+        size -= lines[drop].len() + 1;
+        drop += 1;
+    }
+    lines.drain(..drop);
+}
+
+/// The history as the app holds it, and the state of its dialog.
+#[derive(Default)]
+pub struct History {
+    /// The dialog is shown.
+    pub open: bool,
+    /// Runs, oldest first; read from disk the first time they are needed.
+    runs: Option<Vec<Run>>,
+    /// Runs opened up in the dialog, by (start, duration).
+    pub expanded: FxHashSet<(i64, u64)>,
+    /// Demo mode: runs stay in memory, the file is never read or written.
+    pub demo: bool,
+    /// Why the history file could not be read or written, if it could not.
+    pub error: std::sync::Arc<parking_lot::Mutex<Option<String>>>,
+    /// Runs being written to the file.
+    writing: std::sync::Arc<std::sync::atomic::AtomicUsize>,
+    /// Opened from Settings: closing the dialog goes back there.
+    pub from_settings: bool,
+}
+
+impl History {
+    pub fn new(demo: bool) -> Self {
+        History { demo, ..Default::default() }
+    }
+
+    pub fn runs(&mut self) -> &[Run] {
+        if self.runs.is_none() {
+            let runs = if self.demo { Ok(Vec::new()) } else { load(&path()) };
+            self.runs = Some(runs.unwrap_or_else(|e| {
+                *self.error.lock() = Some(format!("The history file could not be read ({e}); it is left as it is."));
+                Vec::new()
+            }));
+        }
+        self.runs.as_deref().unwrap_or_default()
+    }
+
+    /// The runs and the set of runs opened up, for the dialog.
+    pub fn parts(&mut self) -> (&[Run], &mut FxHashSet<(i64, u64)>) {
+        self.runs();
+        (self.runs.as_deref().unwrap_or_default(), &mut self.expanded)
+    }
+
+    /// Opens the dialog, with the latest run opened up when `latest` is set.
+    pub fn show(&mut self, latest: bool) {
+        self.open = true;
+        if let Some(r) = self.runs().last().filter(|_| latest).map(|r| (r.started, r.ms)) {
+            self.expanded.insert(r);
+        }
+    }
+
+    pub fn add(&mut self, run: Run) {
+        let demo = self.demo || run.demo;
+        self.runs();
+        if !demo {
+            let (r, error, writing) = (run.clone(), self.error.clone(), self.writing.clone());
+            writing.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+            std::thread::spawn(move || {
+                if let Err(e) = append(&path(), &r) {
+                    *error.lock() = Some(format!("The last cleanup could not be added to the history file ({e}); the file was left as it is."));
+                }
+                writing.fetch_sub(1, std::sync::atomic::Ordering::SeqCst);
+            });
+        }
+        if let Some(v) = self.runs.as_mut() {
+            v.push(run);
+            let extra = v.len().saturating_sub(KEEP_RUNS);
+            v.drain(..extra);
+        }
+    }
+}
+
+impl History {
+    /// Waits until the runs being written are in the file, at most until `until`.
+    pub fn flush(&self, until: std::time::Instant) {
+        while self.writing.load(std::sync::atomic::Ordering::SeqCst) > 0 && std::time::Instant::now() < until {
+            std::thread::sleep(std::time::Duration::from_millis(10));
+        }
+    }
+}
+
+/// The record of a run that broke off with an internal error.
+pub fn failed(job: &crate::cleanup::Job, why: &str) -> Run {
+    let mut run = job.log.clone();
+    (run.started, run.ended) = (fmt::now_secs(), fmt::now_secs());
+    (run.demo, run.permanent, run.version) = (job.demo, job.permanent, env!("CARGO_PKG_VERSION").into());
+    run.errors.push(ErrRec::new("cleanup", why));
+    run
+}
+
+impl crate::app::StrataApp {
+    /// What the history record of `plan` starts from: its title, kind and volumes.
+    pub(crate) fn run_log(&self, plan: &CleanPlan) -> Run {
+        let on: Vec<&CleanEntry> = plan.entries.iter().filter(|e| e.on).collect();
+        let title = match (plan.kind, on.len()) {
+            (PlanKind::Delete, 1) => format!("Delete \u{201c}{}\u{201d}", on[0].label),
+            (PlanKind::Delete, n) if n > 1 => format!("Delete {n} items"),
+            _ => plan.title.clone(),
+        };
+        let mut vols: Vec<usize> = plan.snap.keys().copied().collect();
+        vols.sort_unstable();
+        let volumes = vols
+            .into_iter()
+            .filter_map(|vi| {
+                let v = self.vols.get(vi)?;
+                let info = &plan.snap[&vi].1.info;
+                // a scanned folder reports the free space of its drive
+                let b = v.root_path.as_bytes();
+                let live = v.kind != VolKind::Demo && b.len() >= 2 && b[1] == b':';
+                Some(VolRec {
+                    name: v.name.clone(),
+                    label: v.title.clone(),
+                    fs: info.fs.clone(),
+                    root: match (&v.drive, live) {
+                        (Some(d), _) => d.root.clone(),
+                        (None, true) => format!("{}\\", &v.root_path[..2]),
+                        _ => v.root_path.clone(),
+                    },
+                    total: info.total_bytes,
+                    free_before: (v.kind == VolKind::Demo).then_some(info.free_bytes),
+                    free_after: None,
+                    vol: vi,
+                    live,
+                })
+            })
+            .collect();
+        let kind = match plan.kind {
+            PlanKind::Insights => "insights",
+            PlanKind::Delete => "delete",
+            PlanKind::Command => "command",
+        };
+        Run { title, kind: kind.into(), volumes, ..Default::default() }
+    }
+
+    /// Writes the diagnostics bundle, shows it in Explorer and copies its path.
+    pub(crate) fn export_diagnostics(&mut self) {
+        let offset = utc_offset();
+        let volumes: Vec<serde_json::Value> = self
+            .vols
+            .iter()
+            .filter(|v| !v.hidden)
+            .map(|v| {
+                let info = v.tree.as_ref().map(|t| &t.info);
+                serde_json::json!({
+                    "name": v.name,
+                    "title": v.title,
+                    "kind": format!("{:?}", v.kind),
+                    "root": v.root_path,
+                    "fs": info.map(|i| i.fs.clone()),
+                    "total": info.map(|i| i.total_bytes),
+                    "free": v.drive.as_ref().map(|d| d.free).or(info.map(|i| i.free_bytes)),
+                    "scan_method": info.map(|i| format!("{:?}", i.method)),
+                    "wsl": v.wsl.iter().map(|s| s.distro.name.clone()).collect::<Vec<_>>(),
+                })
+            })
+            .collect();
+        let now = fmt::now_secs();
+        let info = serde_json::json!({
+            "app": "Strata",
+            "version": env!("CARGO_PKG_VERSION"),
+            "exported_at": now,
+            "exported_local": when(now, offset),
+            "utc_offset_min": offset,
+            "os": os_info(),
+            "elevated": self.elevated,
+            "demo": self.demo,
+            "data_dir": crate::platform::data_dir(),
+            "history_file": path(),
+            "history_error": *self.cleanlog.error.lock(),
+            "settings": &self.settings,
+            "wsl_distros": &self.distros,
+            "volumes": volumes,
+            "totals": totals(self.cleanlog.runs()),
+        });
+        match export(self.cleanlog.runs(), info) {
+            Ok(p) => {
+                let p = p.to_string_lossy().into_owned();
+                crate::platform::show_in_explorer(&p);
+                self.ctx.copy_text(p.clone());
+                self.toast(format!("Diagnostics saved; path copied: {p}"), true);
+            }
+            Err(e) => self.toast(format!("Could not save the diagnostics: {e}"), false),
+        }
+    }
+}
+
+/// "2026-10-20 14:32" in local time (`offset`: minutes ahead of UTC).
+pub fn when(secs: i64, offset: i64) -> String {
+    let m = (secs / 60 + offset).max(0);
+    format!("{} {:02}:{:02}", fmt::date(m as u32), m / 60 % 24, m % 60)
+}
+
+/// Minutes local time is ahead of UTC.
+pub fn utc_offset() -> i64 {
+    #[cfg(windows)]
+    unsafe {
+        use windows::Win32::System::SystemInformation::{GetLocalTime, GetSystemTime};
+        let (l, u) = (GetLocalTime(), GetSystemTime());
+        let mut d = (l.wHour as i64 * 60 + l.wMinute as i64) - (u.wHour as i64 * 60 + u.wMinute as i64);
+        if l.wDay != u.wDay {
+            d += if d < 0 { 1440 } else { -1440 };
+        }
+        d
+    }
+    #[cfg(not(windows))]
+    {
+        0
+    }
+}
+
+pub fn dest_name(d: Option<Dest>) -> &'static str {
+    match d {
+        Some(Dest::Freed) => "freed",
+        Some(Dest::Recycled) => "Recycle Bin",
+        Some(Dest::InsideWsl) => "inside WSL",
+        Some(Dest::Gone) => "already gone",
+        None => "",
+    }
+}
+
+/// Plain-text summary: lifetime totals, then the latest runs.
+pub fn summary(runs: &[Run], offset: i64) -> String {
+    let t = totals(runs);
+    let mut s = format!(
+        "Strata cleanup history: {} · {} freed, {} to the Recycle Bin, {} inside WSL · {} · {} in all\n",
+        fmt::count_of(t.runs as u64, "run", "runs"),
+        fmt::size(t.freed),
+        fmt::size(t.recycled),
+        fmt::size(t.wsl),
+        fmt::count_of(t.items as u64, "item", "items"),
+        fmt::duration_ms(t.ms)
+    );
+    for r in runs.iter().rev().take(30) {
+        s.push_str(&format!(
+            "\n{}  {}  {} · {} · {}",
+            when(r.started, offset),
+            r.title,
+            fmt::size(r.total()),
+            fmt::count_of(r.items_removed as u64, "item", "items"),
+            fmt::duration_ms(r.ms)
+        ));
+        if r.cancelled {
+            s.push_str(" · stopped");
+        }
+        let n = r.error_count();
+        if n > 0 {
+            s.push_str(&format!(" · {}", fmt::count_of(n as u64, "error", "errors")));
+        }
+        for e in &r.entries {
+            s.push_str(&format!("\n    {}  {}  {}", e.label, fmt::size(e.bytes), dest_name(e.dest)));
+            if let Some(x) = e.errors.first() {
+                s.push_str(&format!("  ({})", x.msg));
+            }
+        }
+    }
+    s.push('\n');
+    s
+}
+
+/// Windows edition and build, from the registry.
+pub fn os_info() -> serde_json::Value {
+    #[cfg(windows)]
+    {
+        use windows::core::HSTRING;
+        use windows::Win32::System::Registry::{RegGetValueW, HKEY_LOCAL_MACHINE, RRF_RT_REG_DWORD, RRF_RT_REG_SZ};
+        let key = HSTRING::from("SOFTWARE\\Microsoft\\Windows NT\\CurrentVersion");
+        let s = |v: &str| -> Option<String> {
+            let mut buf = vec![0u16; 256];
+            let mut len = (buf.len() * 2) as u32;
+            let r = unsafe { RegGetValueW(HKEY_LOCAL_MACHINE, &key, &HSTRING::from(v), RRF_RT_REG_SZ, None, Some(buf.as_mut_ptr() as *mut _), Some(&mut len)) };
+            r.is_ok().then(|| String::from_utf16_lossy(&buf[..(len as usize / 2).saturating_sub(1).min(buf.len())]))
+        };
+        let mut ubr = 0u32;
+        let mut len = 4u32;
+        let ubr_ok = unsafe { RegGetValueW(HKEY_LOCAL_MACHINE, &key, &HSTRING::from("UBR"), RRF_RT_REG_DWORD, None, Some(&mut ubr as *mut u32 as *mut _), Some(&mut len)) }.is_ok();
+        serde_json::json!({
+            "os": std::env::consts::OS,
+            "arch": std::env::consts::ARCH,
+            "product": s("ProductName"),
+            "display_version": s("DisplayVersion"),
+            "build": s("CurrentBuild"),
+            "ubr": ubr_ok.then_some(ubr),
+        })
+    }
+    #[cfg(not(windows))]
+    {
+        serde_json::json!({ "os": std::env::consts::OS, "arch": std::env::consts::ARCH })
+    }
+}
+
+/// Writes the diagnostics bundle (`info` plus every run) as pretty JSON to a
+/// new file in the data folder; returns its path.
+pub fn export(runs: &[Run], mut info: serde_json::Value) -> Result<PathBuf, String> {
+    info["runs"] = serde_json::to_value(runs).map_err(|e| e.to_string())?;
+    let dir = crate::platform::data_dir();
+    std::fs::create_dir_all(&dir).map_err(|e| e.to_string())?;
+    // to the second, and numbered if that is taken: an export never replaces another
+    let secs = fmt::now_secs() + utc_offset() * 60;
+    let stamp = format!("{}-{:02}{:02}{:02}", fmt::date((secs / 60).max(0) as u32), secs / 3600 % 24, secs / 60 % 60, secs % 60);
+    let p = (1..)
+        .map(|n| dir.join(if n == 1 { format!("strata-diagnostics-{stamp}.json") } else { format!("strata-diagnostics-{stamp}-{n}.json") }))
+        .find(|p| !p.exists())
+        .unwrap_or_default();
+    std::fs::write(&p, serde_json::to_string_pretty(&info).map_err(|e| e.to_string())?).map_err(|e| e.to_string())?;
+    Ok(p)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn run(started: i64, freed: u64, errors: usize) -> Run {
+        let mut e = EntryRec {
+            label: "npm cache".into(),
+            path: "C:\\Users\\sam\\AppData\\Local\\npm-cache".into(),
+            planned: freed,
+            bytes: freed,
+            dest: Some(Dest::Freed),
+            ..Default::default()
+        };
+        for i in 0..errors {
+            e.add_error(ErrRec::new(&format!("C:\\x\\{i}"), "Access is denied. (os error 5)"));
+        }
+        Run { started, ms: 1500, title: "Clean selected items".into(), kind: "insights".into(), freed, items: 3, items_removed: 2, entries: vec![e], ..Default::default() }
+    }
+
+    #[test]
+    fn runs_survive_the_file() {
+        let dir = std::env::temp_dir().join(format!("strata-cleanlog-{}", std::process::id()));
+        let p = dir.join("cleanups.jsonl");
+        let mut a = run(1_760_000_000, 3 << 30, 1);
+        a.volumes.push(VolRec { name: "C:".into(), fs: "NTFS".into(), free_before: Some(10), free_after: Some(20), vol: 3, live: true, ..Default::default() });
+        a.commands.push(CmdRec { text: "pnpm store prune".into(), shell: "wsl:Ubuntu".into(), admin: false, started: true });
+        a.entries[0].status = Status::Partial;
+        let b = run(1_760_000_100, 5, 0);
+        append(&p, &a).unwrap();
+        append(&p, &b).unwrap();
+        let back = load(&p).unwrap();
+        // what is not stored comes back as default
+        a.volumes[0].vol = 0;
+        a.volumes[0].live = false;
+        assert_eq!(back, vec![a, b]);
+        assert_eq!(back[0].entries[0].errors[0].code, Some(5));
+        // a damaged line costs that line only
+        std::fs::write(&p, std::fs::read_to_string(&p).unwrap().replacen('{', "{oops", 1)).unwrap();
+        assert_eq!(load(&p).unwrap().len(), 1);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn a_damaged_file_is_never_wiped() {
+        let dir = std::env::temp_dir().join(format!("strata-cleanlog-bad-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let p = dir.join("cleanups.jsonl");
+        append(&p, &run(1, 10, 0)).unwrap();
+        append(&p, &run(2, 20, 0)).unwrap();
+        // a damaged byte (not UTF-8) in the first run: that line is lost, not the file
+        let mut b = std::fs::read(&p).unwrap();
+        b[0] = 0xFF;
+        std::fs::write(&p, &b).unwrap();
+        append(&p, &run(3, 30, 0)).unwrap();
+        let back = load(&p).unwrap();
+        assert_eq!(back.iter().map(|r| r.started).collect::<Vec<_>>(), vec![2, 3]);
+        // a "file" that cannot be read is left as it is, and nothing is written
+        let blocked = dir.join("blocked.jsonl");
+        std::fs::create_dir_all(&blocked).unwrap();
+        assert!(load(&blocked).is_err() && append(&blocked, &run(4, 40, 0)).is_err());
+        assert!(blocked.is_dir());
+        // no history yet: empty, and the first run starts it
+        let fresh = dir.join("fresh.jsonl");
+        assert!(load(&fresh).unwrap().is_empty());
+        append(&fresh, &run(5, 50, 0)).unwrap();
+        assert_eq!(load(&fresh).unwrap().len(), 1);
+        assert!(std::fs::read_dir(&dir).unwrap().flatten().all(|e| !e.file_name().to_string_lossy().ends_with(".tmp")));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn the_history_lock_is_taken_one_at_a_time() {
+        let dir = std::env::temp_dir().join(format!("strata-cleanlog-lock-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let p = dir.join("cleanups.jsonl.lock");
+        let first = FileLock::take(&p).unwrap();
+        let t0 = std::time::Instant::now();
+        assert!(FileLock::take(&p).is_err() && t0.elapsed().as_secs() >= 3);
+        drop(first);
+        assert!(!p.exists());
+        drop(FileLock::take(&p).unwrap());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn the_oldest_runs_go_first() {
+        let mut lines: Vec<String> = (0..10).map(|i| format!("{i:03}")).collect();
+        trim(&mut lines, 4, 1 << 20);
+        assert_eq!(lines, vec!["006", "007", "008", "009"]);
+        // by size: 4 bytes a line with its newline
+        trim(&mut lines, 100, 9);
+        assert_eq!(lines, vec!["008", "009"]);
+        // the newest stays even when it alone is too big
+        let mut big = vec!["x".repeat(50), "y".repeat(50)];
+        trim(&mut big, 100, 10);
+        assert_eq!(big, vec!["y".repeat(50)]);
+    }
+
+    #[test]
+    fn totals_add_up() {
+        let mut c = run(3, 7, 0);
+        c.cancelled = true;
+        c.recycled = 100;
+        c.wsl = 1000;
+        c.errors.push(ErrRec::new("commands", "could not start PowerShell"));
+        let t = totals(&[run(1, 10, 2), run(2, 20, 0), c.clone()]);
+        assert_eq!(t, Totals { runs: 3, freed: 37, recycled: 100, wsl: 1000, items: 6, ms: 4500, errors: 3, cancelled: 1 });
+        assert_eq!(c.total(), 1107);
+        let mut e = EntryRec::default();
+        for _ in 0..KEEP_ERRORS + 5 {
+            e.add_error(ErrRec::new("p", "m"));
+        }
+        assert_eq!((e.errors.len(), e.error_count()), (KEEP_ERRORS, KEEP_ERRORS + 5));
+    }
+
+    #[test]
+    fn error_codes_and_times() {
+        assert_eq!(code_of("Access is denied. (os error 5)"), Some(5));
+        assert_eq!(code_of("The process cannot access the file (0x80070020)"), Some(0x8007_0020));
+        assert_eq!(code_of("not found; it was moved"), None);
+        assert_eq!(when(1_760_000_000, 0), "2025-10-09 08:53");
+        assert_eq!(when(1_760_000_000, 120), "2025-10-09 10:53");
+        let s = summary(&[run(1_760_000_000, 3 << 30, 1)], 0);
+        assert!(s.contains("1 run · 3.00 GB freed") && s.contains("2025-10-09 08:53  Clean selected items  3.00 GB · 2 items · 1.50 s · 1 error"), "{s}");
+    }
+}

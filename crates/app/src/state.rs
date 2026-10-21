@@ -8,7 +8,7 @@ use serde::{Deserialize, Serialize};
 use std::sync::Arc;
 use std::time::Instant;
 use strata_core::history::Growth;
-use strata_core::insights::{Analysis, Env, Safety, WslDistro};
+use strata_core::insights::{Analysis, Env, Safety, WslCards, WslDistro};
 use strata_core::query::Results;
 use strata_core::tree::Tree;
 use strata_core::walk::Progress;
@@ -43,6 +43,8 @@ pub struct Settings {
     /// Window size and position (logical points) and maximized state.
     pub window: Option<[f32; 4]>,
     pub maximized: bool,
+    /// WSL items in insights: cards of their own per distro, or together with Windows items.
+    pub wsl_cards: WslCards,
 }
 
 impl Default for Settings {
@@ -65,6 +67,7 @@ impl Default for Settings {
             admin_declined: false,
             window: None,
             maximized: false,
+            wsl_cards: WslCards::Separate,
         }
     }
 }
@@ -130,6 +133,15 @@ pub struct View {
     pub anchor: Option<u32>,
     pub tree_offset: f32,
     pub tree_view_h: f32,
+    /// Sidebar scope kept against the selection (see `ScopeHold`).
+    pub hold: Option<ScopeHold>,
+    /// First row of the tree table in view and how far it is scrolled past.
+    pub top: Option<(u32, f32)>,
+    /// Row to put back at the top of the table once the rows are built again
+    /// (the tree changed under it).
+    pub keep_top: Option<(u32, f32)>,
+    /// What the last tree change could not put back yet (see `carry::Restore`).
+    pub restore: Option<Box<crate::carry::Restore>>,
 }
 
 pub struct WslSlot {
@@ -184,6 +196,19 @@ pub struct Volume {
     pub history_pending: bool,
     /// The next install of a scan also rescans the WSL distros (F5).
     pub rescan_wsl: bool,
+    /// The insights shown before the tree was replaced, kept up (dimmed) until the new tree's arrive.
+    pub stale: Option<Stale>,
+}
+
+/// An analysis of an earlier tree, with what it takes to draw it as it was.
+pub struct Stale {
+    pub analysis: Arc<Analysis>,
+    /// The tree its node ids belong to.
+    pub tree: Arc<Tree>,
+    /// Its scope cache key: tree generation, analysis number, sidebar scope.
+    pub gen: u64,
+    pub seq: u64,
+    pub scope: u32,
 }
 
 /// A change applied to a volume's tree off the UI thread.
@@ -236,7 +261,14 @@ impl Volume {
             analysis_dirty: false,
             history_pending: false,
             rescan_wsl: false,
+            stale: None,
         }
+    }
+
+    /// More changes to the tree are on their way: a scan, grafts queued or
+    /// running, WSL distros being looked inside.
+    pub fn awaits_changes(&self) -> bool {
+        self.scan.busy() || self.mutating || !self.queue.is_empty() || self.wsl.iter().any(|s| s.state.busy())
     }
 }
 
@@ -307,6 +339,9 @@ pub struct SearchState {
     pub nested: bool,
     /// Where the syntax help was drawn (kept open while the pointer is on it).
     pub help_rect: Option<egui::Rect>,
+    /// Result to pick again once the search ran on a changed tree: (volume,
+    /// path, the index picked meanwhile; another pick drops it).
+    pub keep: Option<(usize, String, usize)>,
 }
 
 #[derive(Clone, Debug)]
@@ -326,6 +361,8 @@ pub struct CleanEntry {
     pub on: bool,
     /// Why deleting this is dangerous (system folder, WSL disk…).
     pub danger: Option<String>,
+    /// Nodes inside the entry that always stay (see `insights::Item::keep`).
+    pub keep: Vec<u32>,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -362,11 +399,25 @@ pub struct CleanPlan {
     /// Nodes other insight items stand for; folders cleaned by age or contents
     /// go around them unless they are ticked themselves.
     pub keep: FxHashMap<usize, Arc<FxHashSet<u32>>>,
+    /// Progress of the run, and its Cancel switch.
+    pub progress: Option<Arc<crate::cleanup::CleanProgress>>,
 }
 
 impl CleanPlan {
     pub fn new(title: String, kind: PlanKind, entries: Vec<CleanEntry>, permanent: bool) -> Self {
-        CleanPlan { title, kind, entries, permanent, running: false, done: None, compact: Vec::new(), typed: String::new(), snap: FxHashMap::default(), keep: FxHashMap::default() }
+        CleanPlan {
+            title,
+            kind,
+            entries,
+            permanent,
+            running: false,
+            done: None,
+            compact: Vec::new(),
+            typed: String::new(),
+            snap: FxHashMap::default(),
+            keep: FxHashMap::default(),
+            progress: None,
+        }
     }
 }
 
@@ -380,7 +431,7 @@ pub struct Removed {
 }
 
 /// Where the bytes of a removed node went.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub enum Dest {
     /// Space is free on the Windows volume now.
     Freed,
@@ -407,6 +458,18 @@ pub struct CleanReport {
     pub commands: usize,
     /// Distros whose disks are being compacted.
     pub compacting: Vec<String>,
+    /// Stopped by the user before everything was done.
+    pub cancelled: bool,
+    /// Labels of the ticked entries a stop left untouched or half done.
+    pub skipped: Vec<String>,
+    /// Files and folders to delete, how many were dealt with and how many removed.
+    pub items: usize,
+    pub items_done: usize,
+    pub items_removed: usize,
+    /// How long the run took.
+    pub ms: u64,
+    /// The full record for the cleanup history.
+    pub run: crate::cleanlog::Run,
 }
 
 impl CleanReport {
@@ -430,4 +493,48 @@ pub enum SideTab {
     Insights,
     Details,
     Types,
+}
+
+/// Scope the Insights and Types tabs keep while the selection is one the
+/// sidebar made itself (clicking an insight item) or after "Whole drive";
+/// it ends when the selection (or, with nothing selected, the location)
+/// moves anywhere else. Each volume has its own.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct ScopeHold {
+    pub gen: u64,
+    /// `selected.unwrap_or(location)` the hold is for.
+    pub target: u32,
+    pub scope: u32,
+}
+
+impl ScopeHold {
+    /// The held scope, while the selection is still the one the hold was made for.
+    pub fn scope_for(&self, gen: u64, target: u32) -> Option<u32> {
+        (self.gen == gen && self.target == target).then_some(self.scope)
+    }
+
+    /// The hold once the view's target is `target`: picking the same node
+    /// again keeps it, anything else ends it for good.
+    pub fn kept_for(self, target: u32) -> Option<ScopeHold> {
+        (self.target == target).then_some(self)
+    }
+}
+
+/// Insight items inside the sidebar scope: on the scope node, inside it, or
+/// around it. Built once per (volume, tree generation, analysis, scope).
+pub struct ScopeCache {
+    pub key: (usize, u64, u64, u32),
+    /// Per insight, in analysis order: indices of its items in scope, ascending.
+    pub items: Vec<Vec<u32>>,
+    /// Per insight: what its card shows as size for those items.
+    pub bytes: Vec<u64>,
+    /// Safe, rebuildable and review-first bytes in scope, each folder counted once.
+    pub totals: [u64; 3],
+}
+
+impl ScopeCache {
+    /// Whether item `i` of insight `ii` is in scope.
+    pub fn has(&self, ii: usize, i: usize) -> bool {
+        self.items.get(ii).is_some_and(|v| v.binary_search(&(i as u32)).is_ok())
+    }
 }
