@@ -80,7 +80,7 @@ impl StrataApp {
             ui.label(egui::RichText::new(line.join(" · ")).font(font(12.0)).color(pal.text2));
             ui.add_space(10.0);
             egui::Frame::new().fill(pal.card).stroke(Stroke::new(1.0, pal.border_soft)).corner_radius(CornerRadius::same(8)).inner_margin(Margin::same(6)).show(ui, |ui| {
-                egui::ScrollArea::vertical().max_height(list_h).auto_shrink([false, true]).show(ui, |ui| {
+                egui::ScrollArea::vertical().max_height(list_h).min_scrolled_height(list_h).auto_shrink([false, true]).show(ui, |ui| {
                     if runs.is_empty() {
                         ui.add_space(18.0);
                         ui.vertical_centered(|ui| ui.label(egui::RichText::new("No cleanups yet. What Strata removes for you is listed here.").font(font(12.5)).color(pal.text3)));
@@ -291,7 +291,8 @@ impl StrataApp {
                 ("F1", "this list"),
             ];
             let max_h = (ctx.content_rect().height() - 140.0).max(160.0);
-            egui::ScrollArea::vertical().max_height(max_h).auto_shrink([false, true]).show(ui, |ui| {
+            // the minimum too, or the dialog stays at the size it opened with
+            egui::ScrollArea::vertical().max_height(max_h).min_scrolled_height(max_h).auto_shrink([false, true]).show(ui, |ui| {
                 // room for the scroll bar on the right
                 ui.set_max_width(ui.available_width() - 14.0);
                 egui::Grid::new("keys").num_columns(2).spacing(vec2(18.0, 3.0)).show(ui, |ui| {
