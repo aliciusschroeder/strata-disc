@@ -816,7 +816,7 @@ fn delete(job: &Job, targets: &[Target], done: &mut [bool], elevated: bool, out:
                     &|k| {
                         // never more than the item: it may hold more files than at the scan
                         let cap = targets[chunk[k]].bytes;
-                        if let Ok(was) = acc[k].fetch_update(Ordering::Relaxed, Ordering::Relaxed, |a| (a < cap).then(|| (a + share[k]).min(cap))) {
+                        if let Ok(was) = acc[k].try_update(Ordering::Relaxed, Ordering::Relaxed, |a| (a < cap).then(|| (a + share[k]).min(cap))) {
                             prog.partial.fetch_add((was + share[k]).min(cap) - was, Ordering::Relaxed);
                         }
                     },

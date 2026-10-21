@@ -230,7 +230,7 @@ impl<F: Fs> Run<'_, F> {
     /// the next target begins.
     fn worked<'s>(&'s self, s: &Scope<'s>, t: usize) {
         // more files than at the scan count for nothing
-        if self.targets[t].files_left.fetch_update(Ordering::Relaxed, Ordering::Relaxed, |l| l.checked_sub(1)).is_ok()
+        if self.targets[t].files_left.try_update(Ordering::Relaxed, Ordering::Relaxed, |l| l.checked_sub(1)).is_ok()
             && self.under_way.fetch_sub(1, Ordering::Relaxed) <= WINDOW
             && self.next.load(Ordering::Relaxed) < self.work.len()
         {
