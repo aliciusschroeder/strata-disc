@@ -106,6 +106,8 @@ pub struct StrataApp {
     pub(crate) toasts: Vec<Toast>,
     pub(crate) elevated: bool,
     pub(crate) distros: Vec<WslDistro>,
+    /// The WSL distro list has arrived (it says which disks are looked inside on their own).
+    pub(crate) distros_known: bool,
     pub(crate) docker: Option<DockerDf>,
     /// Installed Steam games from the library manifests.
     pub(crate) games: Vec<insights::Game>,
@@ -215,6 +217,7 @@ impl StrataApp {
             toasts: Vec::new(),
             elevated: platform::is_elevated(),
             distros: Vec::new(),
+            distros_known: false,
             docker: None,
             games: Vec::new(),
             show_settings: false,
@@ -350,6 +353,7 @@ impl StrataApp {
             }
         }
         old.used = old.used.saturating_sub(changes.iter().map(|c| c.1).sum());
+        old.drive_used = old.drive_used.map(|u| u.saturating_sub(changes.iter().map(|c| c.1).sum()));
         let mut g = history::diff(&tree, &old, 32 << 20, 512 << 20);
         g.series = (0..12).map(|i| (fmt::now_secs() - (11 - i) * 86400 * 3, tree.used() - (35u64 << 30) + (i as u64 * 35 / 11) * (1 << 30))).collect();
         v.growth = Some(g);
@@ -696,7 +700,7 @@ impl StrataApp {
         }
         if from_scan {
             // snapshot once the WSL interiors are in, so their growth is attributed inside them
-            let waiting = self.vols[i].mutating || self.vols[i].wsl.iter().any(|s| s.state.busy());
+            let waiting = self.vols[i].mutating || self.vols[i].wsl.iter().any(|s| s.state.busy()) || self.awaits_distros();
             if waiting {
                 self.vols[i].history_pending = true;
             } else {
@@ -735,9 +739,15 @@ impl StrataApp {
         }
     }
 
+    /// Distros may still be looked inside on their own, but which is not known yet: a snapshot
+    /// taken now would leave them out, and the next comparison could not compare them.
+    fn awaits_distros(&self) -> bool {
+        !self.distros_known && self.settings.wsl_auto && !self.demo
+    }
+
     fn maybe_save_history(&mut self, i: usize) {
         let v = &self.vols[i];
-        if v.history_pending && !v.mutating && v.queue.is_empty() && !v.wsl.iter().any(|s| s.state.busy()) {
+        if v.history_pending && !v.mutating && v.queue.is_empty() && !v.wsl.iter().any(|s| s.state.busy()) && !self.awaits_distros() {
             self.vols[i].history_pending = false;
             self.save_history(i);
         }
@@ -762,7 +772,7 @@ impl StrataApp {
         self.tm.hover = None;
     }
 
-    /// Compares the current tree with the growth card's snapshot again (after a cleanup).
+    /// Compares the current tree with the growth card's snapshot again (after a cleanup or a graft).
     fn refresh_growth(&mut self, i: usize) {
         let (Some(tree), Some(base)) = (self.vols[i].tree.clone(), self.vols[i].baseline.clone()) else {
             return;
@@ -938,6 +948,7 @@ impl StrataApp {
                             self.keep_search_pick(i, &old);
                         }
                         let v = &mut self.vols[i];
+                        let grafted = regrafted || v.tree.as_ref().is_some_and(|o| o.grafts.len() != t.grafts.len());
                         if let Some(old) = v.tree.take() {
                             // grafts append and cleaning only marks nodes; a re-graft can reuse ids
                             let stable = !regrafted
@@ -959,7 +970,8 @@ impl StrataApp {
                         v.view.expand_gen += 1;
                         self.sync_slots();
                         self.forget_ids(i);
-                        if cleaned {
+                        // a cleanup, or a WSL disk looked inside after the snapshot was saved, compares differently
+                        if cleaned || (grafted && !self.vols[i].history_pending) {
                             self.refresh_growth(i);
                         }
                     }
@@ -1116,6 +1128,7 @@ impl StrataApp {
                 Msg::Cleaned(rep) => self.finish_clean(rep),
                 Msg::Distros(d) => {
                     self.distros = d;
+                    self.distros_known = true;
                     // look inside the distros right away, in parallel with the Windows scans
                     for n in self.auto_wsl() {
                         self.start_wsl_scan(n);
@@ -1126,6 +1139,7 @@ impl StrataApp {
                             if self.vols[i].queue.is_empty() && !self.vols[i].mutating {
                                 self.run_analysis(i);
                             }
+                            self.maybe_save_history(i);
                         }
                     }
                 }
@@ -1148,10 +1162,23 @@ impl StrataApp {
                     }
                 }
                 Msg::Growth(i, g, base, seq) => {
-                    if let Some(v) = self.vols.get_mut(i).filter(|v| v.growth_seq == seq) {
-                        v.growth = g;
-                        if base.is_some() {
+                    if let Some(v) = self.vols.get_mut(i) {
+                        if v.growth_seq == seq {
+                            v.growth = g;
+                            if base.is_some() {
+                                v.baseline = base;
+                            }
+                        } else if base.is_some() {
+                            // a snapshot saved while the tree changed (a graft, a cleanup): its baseline
+                            // and line still hold, compared with the tree shown now
                             v.baseline = base;
+                            // with its line; a card shown until then stays
+                            match (v.growth.as_mut(), g) {
+                                (Some(shown), Some(g)) => shown.series = g.series,
+                                (None, g) => v.growth = g,
+                                _ => {}
+                            }
+                            self.refresh_growth(i);
                         }
                     }
                 }
@@ -2498,12 +2525,18 @@ fn apply_clean(t: &mut Tree, removed: &[(u32, Dest)], sid: Option<&str>, free: O
             }
         }
     }
-    if let Some(f) = free {
-        t.info.free_bytes = f;
-        if let Some(fr) = t.children(t.root).iter().copied().find(|&c| t.node(c).flags & flags::FREE != 0) {
-            t.nodes[fr as usize].alloc = f;
-            t.sort_children_of(t.root);
+    let fr = t.children(t.root).iter().copied().find(|&c| t.node(c).flags & flags::FREE != 0);
+    match (free, fr) {
+        (Some(f), _) => {
+            t.info.free_bytes = f;
+            if let Some(fr) = fr {
+                t.nodes[fr as usize].alloc = f;
+                t.sort_children_of(t.root);
+            }
         }
+        // the drive's free space unknown: as much as was freed, which the growth card compares
+        (None, Some(fr)) => t.info.free_bytes = t.node(fr).alloc,
+        (None, None) => {}
     }
 }
 

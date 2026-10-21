@@ -1,6 +1,6 @@
 //! Right sidebar: insights, details, file types.
 
-use crate::app::{Act, StrataApp};
+use crate::app::{is_internal_distro, Act, StrataApp};
 use crate::icons::{self, Icon};
 use crate::state::*;
 use crate::theme::{font, font_mono, font_semi, kind_color, with_alpha, Pal};
@@ -10,6 +10,7 @@ use egui::{pos2, vec2, Align2, Color32, CornerRadius, Margin, Rect, Sense, Strok
 use rustc_hash::FxHashMap;
 use std::sync::Arc;
 use strata_core::fmt;
+use strata_core::history;
 use strata_core::insights::{self, Category, Clean, Insight, Safety};
 use strata_core::kind::Kind;
 use strata_core::tree::{flags, Tree};
@@ -415,7 +416,7 @@ impl StrataApp {
         // (the scope's own change comes from the snapshot compared with: the rows are only the largest ones)
         let mut exact = None;
         let growth = self.vols[vi].growth.clone().and_then(|mut g| {
-            let mut delta = g.used_after as i64 - g.used_before as i64;
+            let mut delta = g.net.unwrap_or(0);
             if scoped {
                 let path = tree.path(scope);
                 g.changes = changes_in(&g.changes, &path);
@@ -423,7 +424,7 @@ impl StrataApp {
                 delta = exact.unwrap_or(0);
             }
             // nothing worth a card when it barely changed
-            (!g.changes.is_empty() || delta.unsigned_abs() >= 64 << 20).then_some(g)
+            (!g.changes.is_empty() || delta.unsigned_abs() >= history::NET_MIN).then_some(g)
         });
         if let Some(g) = growth {
             ui.add_space(10.0);
@@ -532,8 +533,26 @@ impl StrataApp {
         }
         ui.add_space(10.0);
         let n = cards.len();
-        if n > 0 {
-            ui.label(egui::RichText::new(format!("{n} insight{} in {} ms", if n == 1 { "" } else { "s" }, a.ms)).font(font(11.0)).color(pal.text3));
+        // what the size threshold left out, so a suggestion that went missing has its reason
+        let (hn, hb) = if scoped { (0, 0) } else { a.hidden };
+        if n > 0 || hn > 0 {
+            ui.horizontal_wrapped(|ui| {
+                ui.spacing_mut().item_spacing.x = 4.0;
+                let dim = |ui: &mut Ui, s: String| ui.label(egui::RichText::new(s).font(font(11.0)).color(pal.text3));
+                if n > 0 {
+                    dim(ui, format!("{n} insight{} in {} ms", if n == 1 { "" } else { "s" }, a.ms));
+                }
+                if hn > 0 {
+                    if n > 0 {
+                        dim(ui, "\u{b7}".into());
+                    }
+                    let text = format!("{} under {} MB hidden ({})", fmt::count_of(hn as u64, "item", "items"), self.settings.min_insight_mb, fmt::size(hb));
+                    let tip = "Smaller than \"Hide insights smaller than\" in Settings, and too few on their side of a card (Windows, a WSL distro) to add up to it. Click to change the setting.";
+                    if widgets::link(ui, &pal, None, &text, 11.0).on_hover_text(tip).clicked() {
+                        self.show_settings = true;
+                    }
+                }
+            });
         }
     }
 
@@ -541,9 +560,10 @@ impl StrataApp {
     /// name and own change (when the snapshot has it) and the rows of `g` inside it.
     fn growth_card(&mut self, ui: &mut Ui, g: &strata_core::history::Growth, vi: usize, scope: Option<(String, Option<i64>)>) {
         let pal = self.pal;
-        let delta = match &scope {
-            Some((_, d)) => d.unwrap_or(0),
-            None => g.used_after as i64 - g.used_before as i64,
+        // without the scope's own figure the rows' sum would understate it: name no total
+        let net = match &scope {
+            Some((_, d)) => *d,
+            None => g.net,
         };
         let age = (strata_core::fmt::now_secs() - g.since).max(0);
         // how far back the comparison goes, as it is
@@ -560,15 +580,12 @@ impl StrataApp {
             ui.horizontal(|ui| {
                 let (r, _) = ui.allocate_exact_size(vec2(18.0, 18.0), Sense::hover());
                 icons::paint(ui.painter(), r, Icon::History, pal.accent);
-                // without the scope's own figure the rows' sum would understate it: name no total
-                let head = match &scope {
-                    Some((n, Some(_))) => format!("{} in {n} {since}", fmt::delta(delta)),
-                    Some((n, None)) => format!("Largest changes in {n} {since}"),
-                    None => format!("{} {since}", fmt::delta(delta)),
-                };
+                let head = history::headline(net, scope.as_ref().map(|s| s.0.as_str()), &since);
+                // only a shrink the headline names is good news
+                let col = if net.is_some_and(|d| d < 0 && d.unsigned_abs() >= history::NET_MIN) { pal.safe } else { pal.text };
                 let w = ui.available_width();
                 let (r, _) = ui.allocate_exact_size(vec2(w, 18.0), Sense::hover());
-                widgets::text_trunc(ui, r.left_center(), Align2::LEFT_CENTER, &head, font_semi(13.5), if delta >= 0 { pal.text } else { pal.safe }, w);
+                widgets::text_trunc(ui, r.left_center(), Align2::LEFT_CENTER, &head, font_semi(13.5), col, w);
             });
             // the line is the whole drive's
             if scope.is_none() && g.series.len() >= 3 {
@@ -611,6 +628,44 @@ impl StrataApp {
                         self.select_keep_scope(vi, n);
                     }
                 }
+            }
+            // what the comparison left out has no rows above: say so, and offer to look inside a
+            // distro the drive shown now has not (a stopped one is started, as the WSL chip says)
+            let unread = (scope.is_none() && !g.unreadable.is_empty()).then(|| {
+                let names: Vec<String> = g.unreadable.iter().take(3).map(|p| self.short_path(vi, p)).collect();
+                let more = g.unreadable.len().saturating_sub(names.len());
+                let it = if g.unreadable.len() == 1 { "it" } else { "them" };
+                let names = if more > 0 { format!("{} and {more} more", names.join(", ")) } else { names.join(", ") };
+                format!("{names} not compared: one of the two scans could not open {it}")
+            });
+            if scope.is_none() && (!g.not_compared.is_empty() || unread.is_some()) {
+                ui.add_space(2.0);
+                egui::Frame::new().inner_margin(Margin { left: 4, right: 4, top: 0, bottom: 0 }).show(ui, |ui| {
+                    let note = |ui: &mut Ui, s: String| ui.add(egui::Label::new(egui::RichText::new(s).font(font(11.0)).color(pal.text3)).wrap());
+                    if !g.not_compared.is_empty() {
+                        note(ui, format!("{} (WSL) not compared: looked inside in one scan only", g.not_compared.join(", ")));
+                    }
+                    // registered distros on this drive only, by their registered name
+                    let offer: Vec<(String, bool)> = self.vols[vi]
+                        .wsl
+                        .iter()
+                        .filter(|s| !is_internal_distro(&s.distro.name) && !s.state.busy())
+                        .filter(|s| g.not_compared.iter().any(|d| d.eq_ignore_ascii_case(&s.distro.name)))
+                        .filter(|s| !t.grafts.iter().any(|x| x.distro.eq_ignore_ascii_case(&s.distro.name)))
+                        .map(|s| (s.distro.name.clone(), s.distro.running))
+                        .collect();
+                    for (d, running) in offer.into_iter().filter(|_| !self.demo) {
+                        let label = if running { format!("Look inside {d}") } else { format!("Start {d} and look inside") };
+                        let r = widgets::link(ui, &pal, None, &label, 11.0);
+                        let r = if running { r } else { r.on_hover_text(format!("{d} is not running. Looking inside starts it (a few seconds) and leaves it running.")) };
+                        if r.clicked() {
+                            self.acts.push(Act::ScanWsl(d));
+                        }
+                    }
+                    if let Some(s) = unread {
+                        note(ui, s);
+                    }
+                });
             }
         });
     }
@@ -980,6 +1035,9 @@ impl StrataApp {
                 if c.inside {
                     job.append("(in a duplicate folder)", 6.0, fmt(pal.text3));
                 }
+                if t.node(c.node).flags & flags::SYNCED != 0 {
+                    job.append("(synced)", 6.0, fmt(pal.text3));
+                }
                 ui.add(egui::Label::new(job).extend());
                 ui.end_row();
             }
@@ -1044,7 +1102,10 @@ impl StrataApp {
                 Some(g) => format!("WSL {}", g.distro),
                 None => drive_of(&path).unwrap_or_else(|| self.vols[vi].name.clone()),
             };
-            let detail = format!("modified {} · {side}", fmt::date(t.node(c.node).mtime));
+            let mut detail = format!("modified {} · {side}", fmt::date(t.node(c.node).mtime));
+            if t.node(c.node).flags & flags::SYNCED != 0 {
+                detail.push_str(" · synced: deleting it deletes it in the cloud too");
+            }
             let label = self.short_path(vi, &path);
             let linux = t.graft_of(c.node).is_some();
             if c.inside {
@@ -1258,28 +1319,34 @@ impl StrataApp {
             }
         }
         // attributes
-        let mut attrs: Vec<(&str, Color32)> = Vec::new();
-        for (f, l) in [
-            (flags::HIDDEN, "hidden"),
-            (flags::SYSTEM, "system"),
-            (flags::COMPRESSED, "compressed"),
-            (flags::SPARSE, "sparse"),
-            (flags::CLOUD, "cloud placeholder"),
-            (flags::HARDLINK, "hard link"),
-            (flags::REPARSE, "reparse point"),
-            (flags::ENCRYPTED, "encrypted"),
-            (flags::LINUX, "inside WSL"),
-            (flags::ERROR, "not readable"),
+        let mut attrs: Vec<(&str, Option<&str>)> = Vec::new();
+        for (f, l, tip) in [
+            (flags::HIDDEN, "hidden", None),
+            (flags::SYSTEM, "system", None),
+            (flags::COMPRESSED, "compressed", None),
+            (flags::SPARSE, "sparse", None),
+            (flags::CLOUD, "cloud placeholder", None),
+            // any program can set it: it says nothing about where the data is
+            (flags::OFFLINE, "offline attribute", Some("Set by a program or a storage tool; it is not a cloud placeholder. The size on disk is what this drive holds of it. Duplicate search skips it, since reading it could make such a tool fetch data from elsewhere.")),
+            (flags::HARDLINK, "hard link", None),
+            (flags::REPARSE, "reparse point", None),
+            (flags::ENCRYPTED, "encrypted", None),
+            (flags::LINUX, "inside WSL", None),
+            (flags::ERROR, "not readable", None),
         ] {
-            if nd.flags & f != 0 {
-                attrs.push((l, pal.text3));
+            // an online-only file is offline too; the cloud pill says so
+            if nd.flags & f != 0 && !(f == flags::OFFLINE && nd.flags & flags::CLOUD != 0) {
+                attrs.push((l, tip));
             }
         }
         if !attrs.is_empty() {
             ui.add_space(8.0);
             ui.horizontal_wrapped(|ui| {
-                for (l, c) in attrs {
-                    widgets::pill(ui, l, c, false);
+                for (l, tip) in attrs {
+                    let r = widgets::pill(ui, l, pal.text3, false);
+                    if let Some(tip) = tip {
+                        r.on_hover_text(tip);
+                    }
                 }
             });
         }
@@ -1419,6 +1486,11 @@ impl StrataApp {
                 }
                 if widgets::button(ui, &pal, Some(Icon::Copy), "Copy path", 0, true).clicked() {
                     self.acts.push(Act::Copy(path.clone()));
+                }
+                if let Some(lp) = t.graft_of(n).and_then(|_| t.linux_path(n)) {
+                    if widgets::button(ui, &pal, Some(Icon::Copy), "Copy Linux path", 0, true).clicked() {
+                        self.acts.push(Act::Copy(lp));
+                    }
                 }
                 if nd.is_dir() && nd.child_count > 0 && widgets::button(ui, &pal, Some(Icon::Search), "Zoom treemap", 0, true).clicked() {
                     self.acts.push(Act::Zoom(vi, n, None));
@@ -2084,6 +2156,25 @@ mod tests {
     use super::*;
 
     #[test]
+    fn a_folder_shows_no_part_below_the_size_threshold() {
+        // the demo's own 64 MB: a folder picked in the tree shows its share of the cards,
+        // made of items that each reach it (Downloads held a 30.7 MB installer)
+        let (t, env) = strata_core::demo::build(42);
+        let a = insights::analyze(&t, &env);
+        for p in ["Users\\sam\\Downloads", "Users\\sam\\AppData\\Local", "Users\\sam\\code"] {
+            let n = t.resolve(p).unwrap();
+            let sc = scope_items(&t, &a, (0, 1, 1, n), &FxHashMap::default());
+            for (ii, ins) in a.insights.iter().enumerate().filter(|(_, i)| i.safety != Safety::Info) {
+                for &i in &sc.items[ii] {
+                    let it = &ins.items[i as usize];
+                    assert!(it.big_enough(env.min_bytes), "{p}: {} / {} {}", ins.id, it.label, fmt::size(it.shown_bytes()));
+                }
+                assert!(sc.items[ii].is_empty() || sc.bytes[ii] >= env.min_bytes, "{p}: {}", ins.id);
+            }
+        }
+    }
+
+    #[test]
     fn scope_keeps_items_on_inside_and_around_it() {
         let (t, env) = strata_core::demo::build(42);
         let a = insights::analyze(&t, &env);
@@ -2266,7 +2357,7 @@ mod tests {
         assert_eq!(paths("C:\\").len(), 3);
         assert_eq!(paths("\\\\wsl.localhost\\Ubuntu\\home"), ["\\\\wsl.localhost\\Ubuntu\\home\\sam\\.cache"]);
         // a folder's own change is in the snapshot when it was big enough then
-        let snap = strata_core::history::Snapshot { ts: 0, key: String::new(), used: 0, total: 0, files: 0, dirs: vec![("C:\\Users\\sam".into(), 5, 1), ("C:\\".into(), 9, 2)] };
+        let snap = strata_core::history::Snapshot { dirs: vec![("C:\\Users\\sam".into(), 5, 1), ("C:\\".into(), 9, 2)], ..Default::default() };
         assert_eq!(snap_alloc(&snap, "c:\\users\\SAM"), Some(5));
         assert_eq!(snap_alloc(&snap, "C:\\Users\\sam\\code"), None);
     }

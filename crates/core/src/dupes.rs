@@ -6,7 +6,7 @@
 //! into sets in which no file is counted twice, `cards` into insights.
 
 use crate::fmt;
-use crate::insights::{is_excluded, Category, Clean, Cmd, DupCopy, Env, Insight, Item, Safety};
+use crate::insights::{hide_small, is_excluded, Category, Clean, Cmd, DupCopy, Env, Insight, Item, Safety};
 use crate::tree::{flags, Tree};
 use rustc_hash::{FxHashMap, FxHashSet};
 use serde::{Deserialize, Serialize};
@@ -117,7 +117,8 @@ pub fn size_groups(t: &Tree, min: u64, max_files: usize) -> Vec<Vec<u32>> {
         if nd.size < min {
             continue;
         }
-        if nd.flags & (flags::LINK_DUP | flags::CLOUD | flags::VIRTUAL | flags::SYSTEM | flags::SPARSE | flags::SYMLINK | flags::CONTAINER) != 0 {
+        // reading an online-only or offline file would recall it
+        if nd.flags & (flags::LINK_DUP | flags::CLOUD | flags::OFFLINE | flags::VIRTUAL | flags::SYSTEM | flags::SPARSE | flags::SYMLINK | flags::CONTAINER) != 0 {
             continue;
         }
         by.entry(nd.size).or_default().push(id);
@@ -703,11 +704,12 @@ fn set_item(t: &Tree, s: &DupSet, env: &Env) -> Option<Item> {
         None if repo => s.each,
         None => t.exclusive_alloc(c),
     };
-    // copies that free nothing (hard linked elsewhere) come first and all stay, then one
-    // outside Downloads and Temp, on Windows rather than inside WSL, the oldest
+    // copies that free nothing (hard linked elsewhere) come first and all stay, then one a
+    // cloud provider syncs (deleting it there deletes it everywhere), one outside Downloads
+    // and Temp, on Windows rather than inside WSL, the oldest
     let order = |c: &u32| {
         let nd = t.node(*c);
-        (bytes_of(*c) != 0, transient(t, *c), nd.flags & flags::LINUX != 0, nd.mtime, t.path(*c).len())
+        (bytes_of(*c) != 0, nd.flags & flags::SYNCED == 0, transient(t, *c), nd.flags & flags::LINUX != 0, nd.mtime, t.path(*c).len())
     };
     out.sort_by_cached_key(order);
     inn.sort_by_cached_key(order);
@@ -760,18 +762,24 @@ fn set_item(t: &Tree, s: &DupSet, env: &Env) -> Option<Item> {
 #[derive(Default)]
 struct Card {
     items: Vec<Item>,
-    /// copies deleted by default
-    extra: u64,
-    /// sets of folders (files on the files card) and of model repos
-    plain: u64,
-    repos: u64,
-    /// a set with copies on Windows and in WSL (said for files: the folders card's
-    /// line is long already, and its repos are about that anyway)
-    cross: bool,
+    /// the items (by node) that are model repos
+    repos: FxHashSet<u32>,
 }
 
 impl Card {
-    fn insight(mut self, id: &str, title: &str, summary: String, what: &str, how: String) -> Option<Insight> {
+    /// Copies deleted by default.
+    fn extra(&self) -> String {
+        let n: usize = self.items.iter().map(|it| it.copies.iter().filter(|c| !c.keep).count()).sum();
+        fmt::count_of(n as u64, "extra copy", "extra copies")
+    }
+
+    fn repos(&self) -> u64 {
+        self.items.iter().filter(|it| self.repos.contains(&it.node)).count() as u64
+    }
+
+    /// `cross`: a set with copies on Windows and in WSL (said for files: the folders
+    /// card's line is long already, and its repos are about that anyway).
+    fn insight(mut self, id: &str, title: &str, summary: String, cross: bool, what: &str, how: String) -> Option<Insight> {
         if self.items.is_empty() {
             return None;
         }
@@ -780,7 +788,7 @@ impl Card {
         Some(Insight {
             id: id.into(),
             title: title.into(),
-            summary: if self.cross { format!("{summary} · Windows and WSL") } else { summary },
+            summary: if cross { format!("{summary} · Windows and WSL") } else { summary },
             what: what.into(),
             how,
             category: Category::Duplicates,
@@ -798,40 +806,42 @@ impl Card {
 }
 
 /// The "Duplicate folders" and "Duplicate files" cards. Items below the
-/// insight threshold are left out, and with them a card left empty.
+/// insight threshold are left out as on every card (`hide_small`; copies are
+/// never split per side), and with them a card left empty.
 pub fn cards(t: &Tree, idx: &DupIndex, env: &Env) -> Vec<Insight> {
-    let min = env.min_bytes.max(1);
     let [mut folders, mut files] = [Card::default(), Card::default()];
     for s in &idx.sets {
         let Some(it) = set_item(t, s, env) else { continue };
-        if it.bytes < min {
-            continue;
-        }
         let of_folders = match s.kind {
             SetKind::Folder => true,
             SetKind::Repo(_) => it.copies.iter().all(|c| t.is_dir(c.node)),
             SetKind::File => false,
         };
         let c = if of_folders { &mut folders } else { &mut files };
-        c.extra += it.copies.iter().filter(|c| !c.keep).count() as u64;
-        match s.kind {
-            SetKind::Repo(_) => c.repos += 1,
-            _ => c.plain += 1,
+        if matches!(s.kind, SetKind::Repo(_)) {
+            c.repos.insert(it.node);
         }
-        let linux = it.copies.iter().filter(|c| t.node(c.node).flags & flags::LINUX != 0).count();
-        c.cross |= !of_folders && linux > 0 && linux < it.copies.len();
         c.items.push(it);
     }
-    let keeper = "Cleaning keeps one copy, preferring one outside Downloads and Temp, then one on Windows rather than inside WSL, then the oldest. Clean selected lists every copy to pick which go.";
+    for c in [&mut folders, &mut files] {
+        hide_small(&mut c.items, env.min_bytes, |_| ());
+    }
+    let cross = files.items.iter().any(|it| {
+        let linux = it.copies.iter().filter(|c| t.node(c.node).flags & flags::LINUX != 0).count();
+        linux > 0 && linux < it.copies.len()
+    });
+    let keeper = "Cleaning keeps one copy, preferring one synced by OneDrive or another cloud provider (deleting it would delete it in the cloud too), then one outside Downloads and Temp, then one on Windows rather than inside WSL, then the oldest. Clean selected lists every copy to pick which go.";
     let some = |n: u64, one: &str, many: &str| (n > 0).then(|| fmt::count_of(n, one, many));
-    let of_folders = [some(folders.plain, "folder", "folders"), some(folders.repos, "model repo", "model repos")].into_iter().flatten().collect::<Vec<_>>().join(" and ");
-    let extra = |c: &Card| fmt::count_of(c.extra, "extra copy", "extra copies");
-    let folders_summary = format!("{} of {of_folders}", extra(&folders));
-    let files_summary = format!("{} of {}", extra(&files), fmt::count_of(files.items.len() as u64, "file", "files"));
+    let repos = folders.repos();
+    let plain = folders.items.len() as u64 - repos;
+    let of_folders = [some(plain, "folder", "folders"), some(repos, "model repo", "model repos")].into_iter().flatten().collect::<Vec<_>>().join(" and ");
+    let folders_summary = format!("{} of {of_folders}", folders.extra());
+    let files_summary = format!("{} of {}", files.extra(), fmt::count_of(files.items.len() as u64, "file", "files"));
     let folders = folders.insight(
         "duplicate-folders",
         "Duplicate folders",
         folders_summary,
+        false,
         "Folders whose whole contents are identical: the same files, names and content. Model repos stored on both Windows and WSL (Hugging Face, LM Studio) are listed here too.",
         format!("{keeper} For models used from both Windows and WSL, keep them on one side and point the other side's cache there (for example HF_HOME); reading Windows files from WSL through /mnt/c is slower than the Linux disk."),
     );
@@ -839,6 +849,7 @@ pub fn cards(t: &Tree, idx: &DupIndex, env: &Env) -> Vec<Insight> {
         "duplicates",
         "Duplicate files",
         files_summary,
+        cross,
         "Files with identical content stored more than once. Files inside a folder of the Duplicate folders card are not listed again. Hard links are not counted: they already share their bytes. Likely copies have the same size and sampled content but were not read in full.",
         format!("{keeper} On the same NTFS volume, a hard link (`New-Item -ItemType HardLink`) keeps both paths with one copy of the bytes."),
     );
@@ -1430,5 +1441,61 @@ mod tests {
         e.excluded = vec!["c:\\users\\sam\\documents\\backup".into()];
         assert_eq!(labels(&e), without(&["Thesis 2023"]));
         assert_eq!(of(&e, "interview-01.wav").unwrap().bytes, 182 * MB);
+    }
+
+    #[test]
+    fn the_synced_copy_is_kept_and_small_copies_follow_the_threshold() {
+        let mut b = TreeBuilder::new(true);
+        let r = b.push(NONE, "C:", flags::DIR | flags::FS_ROOT, 0, 0, 0);
+        b.root = r;
+        let me = b.push(r, "Users", flags::DIR, 0, 0, 0);
+        let me = b.push(me, "me", flags::DIR, 0, 0, 0);
+        let synced = flags::REPARSE | flags::SYNCED;
+        let od = b.push(me, "OneDrive", flags::DIR | synced, 0, 0, 0);
+        let dl = b.push(me, "Docs", flags::DIR, 0, 0, 0);
+        // the OneDrive copy is the newer one, yet the one kept
+        b.push(dl, "a.iso", 0, 100 * MB, 100 * MB, 10);
+        b.push(od, "a.iso", synced, 100 * MB, 100 * MB, 20);
+        b.push(dl, "b.zip", 0, 80 * MB, 80 * MB, 10);
+        b.push(od, "b.zip", synced, 80 * MB, 80 * MB, 20);
+        let old = b.push(od, "old", flags::DIR | synced, 0, 0, 0);
+        b.push(old, "b.zip", synced, 80 * MB, 80 * MB, 30);
+        b.push(dl, "x.bin", 0, 40 * MB, 40 * MB, 10);
+        b.push(od, "x.bin", 0, 40 * MB, 40 * MB, 20);
+        let t = b.finalize(TreeInfo { root_path: "C:\\".into(), ..Default::default() });
+        let n = |p: &str| t.resolve(p).unwrap();
+        let groups: Vec<DupGroup> = ["a.iso", "b.zip", "x.bin"]
+            .iter()
+            .map(|nm| {
+                let nodes: Vec<u32> = (0..t.nodes.len() as u32).filter(|&i| t.name(i) == *nm).collect();
+                DupGroup { size: t.node(nodes[0]).size, nodes, verified: true }
+            })
+            .collect();
+        let idx = index(&t, &groups, &[]);
+        let kept = |it: &Item| it.copies.iter().filter(|c| c.keep).map(|c| t.rel_path(t.root, c.node)).collect::<Vec<_>>();
+        let cs = cards(&t, &idx, &env(64 * MB));
+        let files = card(&cs, "duplicates").unwrap();
+        // the 40 MB set alone is under the threshold
+        let mut labels: Vec<&str> = files.items.iter().map(|i| i.label.as_str()).collect();
+        labels.sort();
+        assert_eq!(labels, ["a.iso", "b.zip"]);
+        assert_eq!((files.bytes, files.summary.as_str()), (260 * MB, "3 extra copies of 2 files"));
+        for it in &files.items {
+            assert_eq!(kept(it), [format!("Users\\me\\OneDrive\\{}", it.label)]);
+        }
+        // a second synced copy is not kept for being synced: one copy stays
+        let bz = files.items.iter().find(|i| i.label == "b.zip").unwrap();
+        assert!(bz.copies.iter().any(|c| c.node == n("Users\\me\\OneDrive\\old\\b.zip") && !c.keep));
+        let cs = cards(&t, &idx, &env(MB));
+        let files = card(&cs, "duplicates").unwrap();
+        assert_eq!((files.items.len(), files.bytes, files.summary.as_str()), (3, 300 * MB, "4 extra copies of 3 files"));
+        // without a synced copy, the oldest
+        let x = files.items.iter().find(|i| i.label == "x.bin").unwrap();
+        assert_eq!(kept(x), ["Users\\me\\Docs\\x.bin"]);
+        // small ones that together reach the threshold stay
+        let small = win(&[f("a\\p.bin", 40 * MB), f("b\\p.bin", 40 * MB), f("a\\q.bin", 40 * MB), f("b\\q.bin", 40 * MB)]);
+        let sidx = index(&small, &by_name_and_size(&small, &size_groups(&small, 32 * MB, 6000)), &[]);
+        assert_eq!(card(&cards(&small, &sidx, &env(64 * MB)), "duplicates").map(|c| c.items.len()), Some(2));
+        assert!(cards(&t, &idx, &env(400 * MB)).is_empty());
     }
 }

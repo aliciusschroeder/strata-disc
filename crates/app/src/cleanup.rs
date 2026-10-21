@@ -3,9 +3,10 @@
 use crate::cleanlog::{CmdRec, EntryRec, ErrRec, Run, Status};
 use crate::platform::{self, Deleted};
 use crate::state::{CleanEntry, CleanReport, CompactOpt, Dest, Removed};
+use rayon::prelude::*;
 use rustc_hash::{FxHashMap, FxHashSet};
 use std::sync::atomic::{AtomicBool, AtomicU64, AtomicU8, Ordering};
-use std::sync::Arc;
+use std::sync::{Arc, OnceLock};
 use std::time::{Duration, Instant};
 use strata_core::insights::{self, Clean, Cmd};
 use strata_core::tree::{flags, Tree};
@@ -45,12 +46,17 @@ pub struct CleanProgress {
     /// Planned bytes of the items dealt with, and in all.
     pub bytes: AtomicU64,
     pub bytes_total: AtomicU64,
-    /// Bytes of files already removed inside the items being deleted.
+    /// Bytes deleted permanently: of the items finished or stopped, and what
+    /// is already gone of those under way (an item's bytes spread evenly over
+    /// its files).
     pub partial: AtomicU64,
-    /// What the items being deleted add up to: `partial` never shows more.
+    /// What the items dealt with and being dealt with add up to: the
+    /// progress never shows more.
     ceiling: AtomicU64,
     /// The file or folder being deleted.
     pub current: parking_lot::Mutex<String>,
+    /// Items being deleted permanently right now, the current one among them.
+    pub under_way: AtomicU64,
     pub started: Instant,
     /// Set by the Cancel button: nothing new is started after it.
     pub cancel: AtomicBool,
@@ -67,6 +73,7 @@ impl Default for CleanProgress {
             partial: AtomicU64::new(0),
             ceiling: AtomicU64::new(0),
             current: Default::default(),
+            under_way: AtomicU64::new(0),
             started: Instant::now(),
             cancel: AtomicBool::new(false),
         }
@@ -100,13 +107,18 @@ impl CleanProgress {
     }
     /// A batch of items worth `bytes` starts.
     fn begin(&self, bytes: u64) {
-        self.partial.store(0, Ordering::Relaxed);
-        self.ceiling.store(self.bytes.load(Ordering::Relaxed) + bytes, Ordering::Relaxed);
+        self.ceiling.store(self.bytes.load(Ordering::Relaxed) + self.partial.load(Ordering::Relaxed) + bytes, Ordering::Relaxed);
     }
     /// One item is dealt with (removed, failed or kept).
     fn tick(&self, bytes: u64) {
         self.items.fetch_add(1, Ordering::Relaxed);
         self.bytes.fetch_add(bytes, Ordering::Relaxed);
+    }
+    /// One item deleted permanently is dealt with, `had` of its `bytes`
+    /// counted already: one step, so the bar never goes back.
+    fn tick_rest(&self, bytes: u64, had: u64) {
+        self.items.fetch_add(1, Ordering::Relaxed);
+        self.partial.fetch_add(bytes.saturating_sub(had), Ordering::Relaxed);
     }
 }
 
@@ -229,7 +241,11 @@ impl Out {
     }
     /// Entry `e` was worked on from `from` until now.
     fn span(&mut self, e: usize, from: Instant) {
-        let (a, b) = (from.saturating_duration_since(self.t0).as_millis() as u64, self.t0.elapsed().as_millis() as u64);
+        self.span_to(e, from, Instant::now());
+    }
+    /// Entry `e` was worked on from `from` until `to`.
+    fn span_to(&mut self, e: usize, from: Instant, to: Instant) {
+        let (a, b) = (from.saturating_duration_since(self.t0).as_millis() as u64, to.saturating_duration_since(self.t0).as_millis() as u64);
         let s = self.spans[e].get_or_insert((a, b));
         *s = (s.0.min(a), s.1.max(b));
     }
@@ -467,14 +483,24 @@ pub fn execute(job: &Job) -> CleanReport {
         bins_done += 1;
     }
     if job.demo {
-        // nothing is deleted; paced so the progress can be followed (about two seconds)
+        // nothing is deleted; paced so the progress can be followed (about two seconds). Permanent
+        // deletes begin as the engine begins them: the next while less than rmtree::WINDOW files
+        // are left of those under way, so small ones are shown together
         let pace = Duration::from_micros((2_000_000 / targets.len().max(1) as u64).min(300_000));
         let start = Instant::now();
+        let permanent = |t: &Target| t.linux.is_none() && (job.permanent || t.permanent);
+        // begun so far, when each began, and the files of those under way
+        let (mut begun, mut began, mut left) = (0, vec![start; targets.len()], 0);
         for (i, t) in targets.iter().enumerate() {
             if prog.stopped() {
                 break;
             }
-            let started = Instant::now();
+            while begun < targets.len() && (begun == i || (permanent(t) && permanent(&targets[begun]) && left < strata_core::rmtree::WINDOW)) {
+                began[begun] = Instant::now();
+                left += targets[begun].files.max(1);
+                begun += 1;
+            }
+            prog.under_way.store(if permanent(t) { (begun - i) as u64 } else { 0 }, Ordering::Relaxed);
             prog.set_current(&t.path);
             prog.begin(t.bytes);
             if let Some(wait) = (pace * (i as u32 + 1)).checked_sub(start.elapsed()) {
@@ -482,14 +508,16 @@ pub fn execute(job: &Job) -> CleanReport {
             }
             let dest = match &t.linux {
                 Some(_) => Dest::InsideWsl,
-                None if job.permanent || t.permanent => Dest::Freed,
+                None if permanent(t) => Dest::Freed,
                 None => Dest::Recycled,
             };
             out.removed(t, dest, t.bytes);
-            out.span(t.entry, started);
+            out.span(t.entry, began[i]);
             prog.tick(t.bytes);
+            left -= t.files.max(1);
             done[i] = true;
         }
+        prog.under_way.store(0, Ordering::Relaxed);
         if !prog.stopped() {
             out.rep.commands = cmds.len();
             out.rep.compacting = disks.iter().map(|d| d.0.clone()).collect();
@@ -738,77 +766,124 @@ fn delete(job: &Job, targets: &[Target], done: &mut [bool], elevated: bool, out:
         }
     }
     for (list, permanent) in [(win_perm, true), (win_bin, false)] {
-        // batches of about half a second: few calls, yet quick to stop; a stop waits for the
-        // batch being recycled, so a folder with many files goes alone
+        // permanent deletes are handed over together: the next begins as those under way near
+        // their end, so small ones go together and a stop leaves few part-deleted; the Recycle Bin
+        // goes in batches of about half a second: few calls, yet quick to stop; a stop waits for
+        // the batch being recycled, so a folder with many files goes alone
         let (mut at, mut batch) = (0, 4);
         while at < list.len() && !prog.stopped() {
             let (mut end, mut files) = (at, 0);
-            while end < list.len() && end - at < batch && (end == at || files + targets[list[end]].files.max(1) <= BATCH_FILES) {
+            while end < list.len() && (permanent || (end - at < batch && (end == at || files + targets[list[end]].files.max(1) <= BATCH_FILES))) {
                 files += targets[list[end]].files.max(1);
                 end += 1;
             }
             let chunk = &list[at..end];
             at = end;
             let started = Instant::now();
-            prog.set_current(&targets[chunk[0]].path);
+            prog.set_current("");
             prog.begin(chunk.iter().map(|&i| targets[i].bytes).sum());
-            let mut go = Vec::with_capacity(chunk.len());
-            for &i in chunk {
-                let t = &targets[i];
-                if t.path.contains('\u{FFFD}') {
-                    // a name the scan could not keep exactly: it cannot be reached by this path
-                    out.err(Some(t.entry), &t.path, "its name has characters that cannot be passed on; delete it in Explorer".into());
-                } else if !platform::exists_exact(&t.path) {
-                    // a path that is not there is reported, never counted as cleaned
-                    out.err(Some(t.entry), &t.path, "not found; it was moved or deleted in the meantime".into());
-                    out.removed(t, Dest::Gone, 0);
-                } else {
-                    // picked for being old, but written to since the scan: kept
-                    match t.unchanged_since.map(|m| platform::changed_after(&t.path, m, 200_000)) {
-                        None | Some(Ok(false)) => {
-                            go.push(i);
-                            continue;
+            let paths: Vec<String> = chunk.iter().map(|&i| targets[i].path.clone()).collect();
+            // when each item was looked at once more and began, and when it ended and so was
+            // ticked (permanent deletes go in turn and tick as they go)
+            let begun: Vec<OnceLock<Instant>> = chunk.iter().map(|_| OnceLock::new()).collect();
+            let ended: Vec<OnceLock<Instant>> = chunk.iter().map(|_| OnceLock::new()).collect();
+            let mut res = if permanent {
+                // an item's bytes spread evenly over its files: smooth, and right however its files share links
+                let share: Vec<u64> = chunk.iter().map(|&i| targets[i].bytes / targets[i].files.max(1)).collect();
+                let acc: Vec<AtomicU64> = chunk.iter().map(|_| AtomicU64::new(0)).collect();
+                let files: Vec<u64> = chunk.iter().map(|&i| targets[i].files).collect();
+                // found fine as it began, and so being deleted until it ends
+                let going: Vec<AtomicBool> = chunk.iter().map(|_| AtomicBool::new(false)).collect();
+                // the first item not ended, shown as the current one while it is being deleted
+                let next = parking_lot::Mutex::new(0usize);
+                platform::delete_permanent_ex(
+                    &paths,
+                    &files,
+                    &prog.cancel,
+                    // looked at once more right as it begins, however long the items before it took
+                    &|k| {
+                        let _ = begun[k].set(Instant::now());
+                        let kept = check(&targets[chunk[k]]);
+                        if kept.is_none() {
+                            going[k].store(true, Ordering::Relaxed);
+                            prog.under_way.fetch_add(1, Ordering::Relaxed);
+                            if *next.lock() == k {
+                                prog.set_current(&paths[k]);
+                            }
                         }
-                        Some(Ok(true)) => out.err(Some(t.entry), &t.path, "changed since the scan, so it is no longer old; kept".into()),
-                        Some(Err(why)) => out.err(Some(t.entry), &t.path, format!("{why}; kept")),
-                    }
-                }
-                out.span(t.entry, started);
-                prog.tick(t.bytes);
-                done[i] = true;
-            }
-            if go.is_empty() {
-                continue;
-            }
-            let paths: Vec<String> = go.iter().map(|&i| targets[i].path.clone()).collect();
-            let res = if permanent {
-                // what each direct child is worth, for the progress while a folder is emptied
-                let worth: Vec<FxHashMap<&str, u64>> = go
-                    .iter()
-                    .map(|&i| {
-                        let (t, tree) = (&targets[i], &job.snap[&targets[i].vol].1);
-                        tree.children(t.node).iter().map(|&c| (tree.name(c), tree.exclusive_alloc(c))).collect()
-                    })
-                    .collect();
-                platform::delete_permanent_ex(&paths, &prog.cancel, &|k, name| worth[k].get(name).copied().unwrap_or(0), &prog.partial)
+                        kept
+                    },
+                    &|k| {
+                        // never more than the item: it may hold more files than at the scan
+                        let cap = targets[chunk[k]].bytes;
+                        if let Ok(was) = acc[k].fetch_update(Ordering::Relaxed, Ordering::Relaxed, |a| (a < cap).then(|| (a + share[k]).min(cap))) {
+                            prog.partial.fetch_add((was + share[k]).min(cap) - was, Ordering::Relaxed);
+                        }
+                    },
+                    &|k, r| {
+                        if going[k].load(Ordering::Relaxed) {
+                            prog.under_way.fetch_sub(1, Ordering::Relaxed);
+                        }
+                        // a stopped one keeps what went of it, and is not dealt with
+                        if !matches!(r, Deleted::NotStarted | Deleted::Stopped(_)) {
+                            prog.tick_rest(targets[chunk[k]].bytes, acc[k].load(Ordering::Relaxed));
+                        }
+                        let _ = ended[k].set(Instant::now());
+                        let mut n = next.lock();
+                        while ended.get(*n).is_some_and(|e| e.get().is_some()) {
+                            *n += 1;
+                        }
+                        // none while the next one is looked at, or once a stop leaves it alone
+                        prog.set_current(if going.get(*n).is_some_and(|g| g.load(Ordering::Relaxed)) { &paths[*n] } else { "" });
+                    },
+                )
             } else {
-                platform::recycle(&paths)
+                // looked at again, all at once (an age pick walks its folder), until a stop
+                let kept: Vec<Option<Deleted>> =
+                    platform::delete_pool().install(|| chunk.par_iter().map(|&i| if prog.stopped() { Some(Deleted::NotStarted) } else { check(&targets[i]) }).collect());
+                let go: Vec<String> = paths.iter().zip(&kept).filter(|x| x.1.is_none()).map(|x| x.0.clone()).collect();
+                if let Some(p) = go.first() {
+                    prog.set_current(p);
+                }
+                let mut went = if go.is_empty() { Vec::new() } else { platform::recycle(&go) }.into_iter();
+                kept.into_iter().map(|k| k.or_else(|| went.next()).unwrap_or(Deleted::Failed("no result from Windows".into()))).collect()
             };
-            for (&i, r) in go.iter().zip(res.into_iter().chain(std::iter::repeat(Deleted::Failed("no result from Windows".into())))) {
+            res.resize(chunk.len(), Deleted::Failed("no result from Windows".into()));
+            // looked at by path, all at once: what went of an item deleted in part is found by a walk of
+            // what is left of it, so several stopped together do not keep "Stopping…" up one after another
+            let res: Vec<(Deleted, Option<Vec<u32>>)> = platform::delete_pool().install(|| {
+                chunk
+                    .par_iter()
+                    .zip(res)
+                    .map(|(&i, r)| {
+                        let t = &targets[i];
+                        let r = match r {
+                            // went all the same (removed by someone else, or the error came after)
+                            Deleted::Failed(_) if !platform::exists_exact(&t.path) => Deleted::Done,
+                            r => r,
+                        };
+                        let walk = (permanent && matches!(r, Deleted::Failed(_) | Deleted::Stopped(_))).then(|| {
+                            let mut gone = Vec::new();
+                            gone_inside(&job.snap[&t.vol].1, t.node, 20_000, &mut gone);
+                            gone
+                        });
+                        (r, walk)
+                    })
+                    .collect()
+            });
+            for (k, (&i, (r, walk))) in chunk.iter().zip(res).enumerate() {
                 let t = &targets[i];
+                let (from, to) = (begun[k].get().copied().unwrap_or(started), ended[k].get().copied());
                 let (err, finished) = match r {
+                    // stopped before it began
                     Deleted::NotStarted => continue,
                     Deleted::Done => (None, true),
-                    // went all the same (removed by someone else, or the error came after)
-                    Deleted::Failed(_) if !platform::exists_exact(&t.path) => (None, true),
-                    Deleted::Failed(e) => (Some(e), true),
-                    // the path leads elsewhere now: nothing there is looked at again
-                    Deleted::Moved(e) => {
-                        out.err(Some(t.entry), &t.path, e);
-                        out.span(t.entry, started);
-                        prog.tick(t.bytes);
-                        done[i] = true;
-                        continue;
+                    // nothing (more) was deleted where the path leads now, or it was left alone
+                    Deleted::Failed(e) | Deleted::Moved(e) | Deleted::Kept(e) => (Some(e), true),
+                    Deleted::Gone => {
+                        // a path that is not there is reported, never counted as cleaned
+                        out.removed(t, Dest::Gone, 0);
+                        (Some("not found; it was moved or deleted in the meantime".into()), true)
                     }
                     // stopped half-way: not done, and not an error unless a part failed
                     Deleted::Stopped(e) => (e, false),
@@ -820,17 +895,17 @@ fn delete(job: &Job, targets: &[Target], done: &mut [bool], elevated: bool, out:
                             out.err(Some(t.entry), &t.path, e);
                         }
                         // what did go of a folder leaves the tree all the same
-                        if permanent {
-                            let tree = &job.snap[&t.vol].1;
-                            let mut gone = Vec::new();
-                            gone_inside(tree, t.node, 20_000, &mut gone);
-                            out.partly(t, tree, gone, None);
+                        if let Some(gone) = walk {
+                            out.partly(t, &job.snap[&t.vol].1, gone, None);
                         }
                     }
                 }
-                out.span(t.entry, started);
+                out.span_to(t.entry, from, to.unwrap_or_else(Instant::now));
                 if finished {
-                    prog.tick(t.bytes);
+                    // ticked once: as it ended (permanent), or here
+                    if to.is_none() {
+                        prog.tick(t.bytes);
+                    }
                     done[i] = true;
                 }
             }
@@ -840,6 +915,24 @@ fn delete(job: &Job, targets: &[Target], done: &mut [bool], elevated: bool, out:
                 _ => {}
             }
         }
+    }
+}
+
+/// Looks at a target once more just before it goes (by path, as the scan
+/// saw it): None to go on, else what becomes of it instead.
+fn check(t: &Target) -> Option<Deleted> {
+    if t.path.contains('\u{FFFD}') {
+        // a name the scan could not keep exactly: it cannot be reached by this path
+        return Some(Deleted::Kept("its name has characters that cannot be passed on; delete it in Explorer".into()));
+    }
+    if !platform::exists_exact(&t.path) {
+        return Some(Deleted::Gone);
+    }
+    // picked for being old, but written to since the scan: kept
+    match t.unchanged_since.map(|m| platform::changed_after(&t.path, m, 200_000)) {
+        None | Some(Ok(false)) => None,
+        Some(Ok(true)) => Some(Deleted::Kept("changed since the scan, so it is no longer old; kept".into())),
+        Some(Err(why)) => Some(Deleted::Kept(format!("{why}; kept"))),
     }
 }
 
@@ -1521,8 +1614,47 @@ mod tests {
         assert_eq!(j.progress.bytes_done(), 2 * 4096);
     }
 
+    /// Deletes permanently, with nothing to report on the way.
+    #[cfg(windows)]
+    fn del(paths: &[String]) -> Vec<Deleted> {
+        platform::delete_permanent_ex(paths, &[], &AtomicBool::new(false), &|_| None, &|_| {}, &|_, _| {})
+    }
+
+    /// Makes `at` a junction to the folder `to` (Windows needs no rights for
+    /// that, unlike a symbolic link); false where it cannot be made.
+    #[cfg(windows)]
+    fn junction(at: &std::path::Path, to: &std::path::Path) -> bool {
+        use std::os::windows::fs::OpenOptionsExt;
+        use std::os::windows::io::AsRawHandle;
+        use windows::Win32::Foundation::HANDLE;
+        use windows::Win32::System::IO::DeviceIoControl;
+        if std::fs::create_dir(at).is_err() {
+            return false;
+        }
+        let wide = |s: String| s.encode_utf16().flat_map(u16::to_le_bytes).collect::<Vec<u8>>();
+        let (target, print) = (wide(format!("\\??\\{}", to.display())), wide(to.display().to_string()));
+        // REPARSE_DATA_BUFFER of IO_REPARSE_TAG_MOUNT_POINT: tag, data length, reserved, the
+        // offsets and lengths of the target and the name shown, then both, ending in NUL
+        let u16s = |v: &[usize]| v.iter().flat_map(|&x| (x as u16).to_le_bytes()).collect::<Vec<u8>>();
+        let mut buf = 0xA000_0003u32.to_le_bytes().to_vec();
+        buf.extend(u16s(&[8 + target.len() + print.len() + 4, 0, 0, target.len(), target.len() + 2, print.len()]));
+        buf.extend(target.iter().chain(&[0, 0]).chain(&print).chain(&[0, 0]));
+        let Ok(f) = std::fs::OpenOptions::new().write(true).custom_flags(0x0200_0000 | 0x0020_0000).open(at) else {
+            return false;
+        };
+        let mut got = 0u32;
+        // FSCTL_SET_REPARSE_POINT
+        let ok = unsafe { DeviceIoControl(HANDLE(f.as_raw_handle()), 0x0009_00A4, Some(buf.as_ptr() as _), buf.len() as u32, None, 0, Some(&mut got), None) };
+        drop(f);
+        if ok.is_err() {
+            let _ = std::fs::remove_dir(at);
+        }
+        ok.is_ok()
+    }
+
     /// Stopped before it starts, a permanent delete leaves the folder alone;
-    /// otherwise it counts what each child is worth as it goes.
+    /// otherwise every file is reported as it goes, and the folder once, at
+    /// the end.
     #[cfg(windows)]
     #[test]
     fn permanent_deletes_stop_and_count() {
@@ -1531,21 +1663,45 @@ mod tests {
         std::fs::write(base.join("a\\b\\x.bin"), vec![1u8; 5000]).unwrap();
         std::fs::write(base.join("a\\y.bin"), vec![1u8; 3000]).unwrap();
         let p = base.join("a").to_string_lossy().into_owned();
-        let removed = AtomicU64::new(0);
-        let worth = |_: usize, name: &str| if name == "b" { 5000 } else { 3000 };
-        assert_eq!(platform::delete_permanent_ex(std::slice::from_ref(&p), &AtomicBool::new(true), &worth, &removed), vec![Deleted::NotStarted]);
+        let files = std::sync::atomic::AtomicUsize::new(0);
+        let ends = parking_lot::Mutex::new(Vec::new());
+        let on_file = |i: usize| {
+            files.fetch_add(1 + i * 1000, Ordering::Relaxed);
+        };
+        let on_done = |i: usize, r: &Deleted| ends.lock().push((i, r.clone()));
+        assert_eq!(platform::delete_permanent_ex(std::slice::from_ref(&p), &[2], &AtomicBool::new(true), &|_| None, &on_file, &on_done), vec![Deleted::NotStarted]);
         assert!(base.join("a\\b\\x.bin").exists());
-        assert_eq!(platform::delete_permanent_ex(std::slice::from_ref(&p), &AtomicBool::new(false), &worth, &removed), vec![Deleted::Done]);
+        assert_eq!(files.load(Ordering::Relaxed), 0);
+        assert_eq!(std::mem::take(&mut *ends.lock()), vec![(0, Deleted::NotStarted)]);
+        assert_eq!(platform::delete_permanent_ex(std::slice::from_ref(&p), &[2], &AtomicBool::new(false), &|_| None, &on_file, &on_done), vec![Deleted::Done]);
         assert!(!base.join("a").exists());
-        assert_eq!(removed.load(Ordering::Relaxed), 8000);
+        assert_eq!(files.load(Ordering::Relaxed), 2);
+        assert_eq!(*ends.lock(), vec![(0, Deleted::Done)]);
         let _ = std::fs::remove_dir_all(&base);
     }
 
-    /// A link inside a folder being deleted goes as a link: what it points
-    /// to stays. A read-only file goes; one with another hard link goes only
-    /// where Windows can delete it without touching attributes, and the other
-    /// name stays read-only either way. (Read-only files deeper inside go only
-    /// where Windows deletes them that way: NTFS on 10 1809+, not wine.)
+    /// A path the last look as it begins leaves alone is not touched; one
+    /// not there then is gone, not failed.
+    #[cfg(windows)]
+    #[test]
+    fn a_last_look_leaves_paths_alone() {
+        let base = std::env::temp_dir().join(format!("strata-look-{}", std::process::id()));
+        std::fs::create_dir_all(base.join("a")).unwrap();
+        std::fs::write(base.join("a\\x.bin"), [1u8; 100]).unwrap();
+        let paths = [base.join("a"), base.join("missing")].map(|p| p.to_string_lossy().into_owned());
+        let kept = |i: usize| (i == 0).then(|| Deleted::Kept("changed".into()));
+        let res = platform::delete_permanent_ex(&paths, &[], &AtomicBool::new(false), &kept, &|_| {}, &|_, _| {});
+        assert_eq!(res, vec![Deleted::Kept("changed".into()), Deleted::Gone]);
+        assert!(base.join("a\\x.bin").exists());
+        assert_eq!(del(&paths), vec![Deleted::Done, Deleted::Gone]);
+        assert!(!base.join("a").exists());
+        let _ = std::fs::remove_dir_all(&base);
+    }
+
+    /// A link inside a folder being deleted goes as a link, at any depth:
+    /// what it points to stays. A read-only file goes, also deep inside; one
+    /// with another hard link goes only where Windows can delete it without
+    /// touching attributes, and the other name stays read-only either way.
     #[cfg(windows)]
     #[test]
     fn deletes_never_follow_links_or_change_survivors() {
@@ -1561,7 +1717,7 @@ mod tests {
         let (t, outside) = (base.join("t"), base.join("outside"));
         writable(&outside.join("other-name.txt"));
         let _ = std::fs::remove_dir_all(&base);
-        std::fs::create_dir_all(t.join("sub")).unwrap();
+        std::fs::create_dir_all(t.join("sub\\deeper")).unwrap();
         std::fs::create_dir_all(&outside).unwrap();
         std::fs::write(outside.join("precious.txt"), b"keep").unwrap();
         std::fs::write(t.join("sub\\f.txt"), b"f").unwrap();
@@ -1573,12 +1729,16 @@ mod tests {
         };
         ro(&t.join("ro1.txt"));
         ro(&t.join("ro2.txt"));
+        ro(&t.join("sub\\deeper\\ro3.txt"));
         let linked = std::fs::hard_link(t.join("ro2.txt"), outside.join("other-name.txt")).is_ok();
-        // links need rights or developer mode (and wine fakes them); without one the rest is still checked
+        // symbolic links need rights or developer mode, junctions none (wine 9 makes neither);
+        // without them the rest is still checked
         let _ = std::os::windows::fs::symlink_dir(&outside, t.join("link"));
-        let res = platform::delete_permanent_ex(&[t.to_string_lossy().into_owned()], &AtomicBool::new(false), &|_, _| 0, &AtomicU64::new(0));
+        let _ = std::os::windows::fs::symlink_dir(&outside, t.join("sub\\deeper\\link"));
+        junction(&t.join("sub\\deeper\\junction"), &outside);
+        let res = del(&[t.to_string_lossy().into_owned()]);
         assert!(outside.join("precious.txt").exists(), "a link was followed");
-        assert!(!t.join("ro1.txt").exists() && !t.join("sub").exists());
+        assert!(!t.join("ro1.txt").exists() && !t.join("sub").exists(), "{res:?}");
         if linked {
             assert!(std::fs::metadata(outside.join("other-name.txt")).unwrap().permissions().readonly());
             // kept where it could not go without touching the shared file
@@ -1617,42 +1777,45 @@ mod tests {
             let _ = std::fs::remove_dir_all(&base);
             return;
         }
-        let res = platform::delete_permanent_ex(&[folder, file], &AtomicBool::new(false), &|_, _| 0, &AtomicU64::new(0));
+        let res = del(&[folder, file]);
         assert!(matches!(res[0], Deleted::Moved(_)) && matches!(res[1], Deleted::Moved(_)), "{res:?}");
         assert!(base.join("elsewhere\\Program Files\\precious.exe").exists() && base.join("elsewhere\\notes.txt").exists());
         // the real thing, where it really is now, still goes
         let moved = base.join("cache-away\\Program Files").to_string_lossy().into_owned();
-        assert_eq!(platform::delete_permanent_ex(&[moved], &AtomicBool::new(false), &|_, _| 0, &AtomicU64::new(0)), vec![Deleted::Done]);
+        assert_eq!(del(&[moved]), vec![Deleted::Done]);
         let _ = std::fs::remove_dir(base.join("cache"));
         let _ = std::fs::remove_dir_all(&base);
     }
 
     /// A folder above the one being emptied renamed meanwhile (NTFS refuses
-    /// that, wine allows it): nothing more goes at the place it moved to.
+    /// that, wine allows it) and a decoy put at the old path: everything goes
+    /// through the open folders, so the decoy is never touched.
     #[cfg(windows)]
     #[test]
-    fn emptying_stops_when_the_folder_moves() {
+    fn a_folder_moved_while_emptied_is_still_the_one_deleted() {
         let base = std::env::temp_dir().join(format!("strata-moving-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&base);
         let t = base.join("up").join("t");
-        std::fs::create_dir_all(&t).unwrap();
+        std::fs::create_dir_all(t.join("sub")).unwrap();
         for i in 0..64 {
             std::fs::write(t.join(format!("f{i:02}")), b"x").unwrap();
+            std::fs::write(t.join(format!("sub\\g{i:02}")), b"x").unwrap();
         }
-        let renamed = AtomicBool::new(false);
+        let (tried, moved) = (AtomicBool::new(false), AtomicBool::new(false));
         let (up, away) = (base.join("up"), base.join("away"));
-        let once = |_: usize, _: &str| {
-            if !renamed.swap(true, Ordering::SeqCst) && std::fs::rename(&up, &away).is_err() {
-                renamed.store(false, Ordering::SeqCst);
+        let once = |_: usize| {
+            if !tried.swap(true, Ordering::SeqCst) && std::fs::rename(&up, &away).is_ok() {
+                moved.store(true, Ordering::SeqCst);
+                let _ = std::fs::create_dir_all(&t).and_then(|_| std::fs::write(t.join("precious.txt"), b"keep"));
             }
-            0
         };
-        let res = platform::delete_permanent_ex(&[t.to_string_lossy().into_owned()], &AtomicBool::new(false), &once, &AtomicU64::new(0));
-        if renamed.load(Ordering::SeqCst) {
-            // wine reports the old path for the open folder, and the old paths lead nowhere
-            assert!(matches!(res[0], Deleted::Moved(_) | Deleted::Failed(_)), "{res:?}");
-            let left = std::fs::read_dir(away.join("t")).unwrap().count();
-            assert!(left > 32, "{left} left");
+        let res = platform::delete_permanent_ex(&[t.to_string_lossy().into_owned()], &[], &AtomicBool::new(false), &|_| None, &once, &|_, _| {});
+        assert!(tried.load(Ordering::SeqCst));
+        if moved.load(Ordering::SeqCst) {
+            assert!(t.join("precious.txt").exists(), "the decoy was touched: {res:?}");
+            // wine finds names in the moved folder by its old path: what is left there is not
+            // found any more, and the result may even be Done
+            assert!(matches!(res[0], Deleted::Done | Deleted::Moved(_) | Deleted::Failed(_)), "{res:?}");
         } else {
             assert_eq!(res, vec![Deleted::Done]);
         }
@@ -1703,6 +1866,312 @@ mod tests {
         // the two folders that went leave the tree, the rest stays
         assert_eq!(rep.removed.len(), 2, "{:?}", rep.removed);
         let _ = std::fs::remove_dir_all(&base);
+    }
+
+    /// A wide and deep folder goes whole: every folder is emptied on a task
+    /// of its own, a folder of 600 files is split between threads, a path
+    /// runs past 300 characters, and names that a path would change
+    /// ("aux.js", "report.") go exactly.
+    #[cfg(windows)]
+    #[test]
+    fn a_wide_deep_tree_goes_whole() {
+        let base = std::env::temp_dir().join(format!("strata-wide-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&base);
+        let nm = base.join("nm");
+        let mut files = 0;
+        let mut put = |p: std::path::PathBuf| {
+            std::fs::write(platform::exact_path(&p.to_string_lossy()), b"x").unwrap();
+            files += 1;
+        };
+        // 5, 4, 3, 2 and 1 subfolders a level down: 325 folders, 5 deep, 8 files in each
+        let mut level = vec![nm.clone()];
+        for (depth, n) in [5, 4, 3, 2, 1, 0].into_iter().enumerate() {
+            let mut below = Vec::new();
+            for d in &level {
+                std::fs::create_dir_all(d).unwrap();
+                for f in 0..8 {
+                    put(d.join(format!("f{depth}-{f}.js")));
+                }
+                below.extend((0..n).map(|k| d.join(format!("d{k}"))));
+            }
+            level = below;
+        }
+        std::fs::create_dir_all(nm.join("big")).unwrap();
+        for f in 0..600 {
+            put(nm.join(format!("big\\{f}.js")));
+        }
+        let long = (0..6).fold(nm.join("d0"), |p, i| p.join(format!("{i}-a-folder-name-long-enough-to-pass-the-old-limit-soon")));
+        assert!(long.to_string_lossy().len() > 300);
+        std::fs::create_dir_all(platform::exact_path(&long.to_string_lossy())).unwrap();
+        put(long.join("deep.js"));
+        put(nm.join("d1\\d2\\aux.js"));
+        put(nm.join("d1\\d2\\report."));
+        let count = std::sync::atomic::AtomicUsize::new(0);
+        let res = platform::delete_permanent_ex(
+            &[nm.to_string_lossy().into_owned()],
+            &[],
+            &AtomicBool::new(false),
+            &|_| None,
+            &|_| {
+                count.fetch_add(1, Ordering::Relaxed);
+            },
+            &|_, _| {},
+        );
+        assert_eq!(res, vec![Deleted::Done]);
+        assert!(!platform::exists_exact(&nm.to_string_lossy()));
+        assert_eq!(count.load(Ordering::Relaxed), files);
+        let _ = std::fs::remove_dir_all(&base);
+    }
+
+    /// A file that cannot go deep inside: the error names its place below
+    /// the folder, it and the folders around it stay, the rest goes.
+    #[cfg(windows)]
+    #[test]
+    fn a_locked_file_deep_inside_names_its_place() {
+        use std::os::windows::fs::OpenOptionsExt;
+        let base = std::env::temp_dir().join(format!("strata-lockdeep-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&base);
+        let nm = base.join("nm");
+        for d in ["a", "b\\c"] {
+            std::fs::create_dir_all(nm.join(d)).unwrap();
+        }
+        for f in ["a\\x.js", "b\\c\\f.js", "b\\c\\g.js", "b\\h.js"] {
+            std::fs::write(nm.join(f), b"x").unwrap();
+        }
+        // open without delete sharing: it cannot be deleted while this is held
+        let lock = std::fs::OpenOptions::new().read(true).share_mode(0x1).open(nm.join("b\\c\\f.js")).unwrap();
+        let res = del(&[nm.to_string_lossy().into_owned()]);
+        drop(lock);
+        match &res[0] {
+            Deleted::Failed(e) => assert!(e.starts_with("b\\c\\f.js: "), "{e}"),
+            r => panic!("{r:?}"),
+        }
+        assert!(!nm.join("a").exists() && nm.join("b\\c\\f.js").exists());
+        assert!(!nm.join("b\\c\\g.js").exists() && !nm.join("b\\h.js").exists());
+        let _ = std::fs::remove_dir_all(&base);
+    }
+
+    /// A folder inside that another program holds open without delete
+    /// sharing (a shell standing in it): what is in it still goes, it stays,
+    /// and the error says why.
+    #[cfg(windows)]
+    #[test]
+    fn a_folder_held_open_elsewhere_is_still_emptied() {
+        use std::os::windows::fs::OpenOptionsExt;
+        let base = std::env::temp_dir().join(format!("strata-held-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&base);
+        let nm = base.join("nm");
+        for d in ["a", "b\\c"] {
+            std::fs::create_dir_all(nm.join(d)).unwrap();
+        }
+        for f in ["a\\x.js", "b\\y.js", "b\\c\\z.js"] {
+            std::fs::write(nm.join(f), b"x").unwrap();
+        }
+        // FILE_LIST_DIRECTORY, read and write sharing, FILE_FLAG_BACKUP_SEMANTICS
+        let held = std::fs::OpenOptions::new().access_mode(0x1).share_mode(0x1 | 0x2).custom_flags(0x0200_0000).open(nm.join("b")).unwrap();
+        let res = del(&[nm.to_string_lossy().into_owned()]);
+        drop(held);
+        match &res[0] {
+            Deleted::Failed(e) => assert!(e.starts_with("b: ") && e.contains("(os error 32)"), "{e}"),
+            r => panic!("{r:?}"),
+        }
+        assert!(!nm.join("a").exists() && nm.join("b").exists());
+        assert_eq!(std::fs::read_dir(nm.join("b")).unwrap().count(), 0);
+        let _ = std::fs::remove_dir_all(&base);
+    }
+
+    /// Two small items of a plan go together; each is counted once, the
+    /// progress ends at the total, and each item's time is its own.
+    #[cfg(windows)]
+    #[test]
+    fn several_items_go_at_once() {
+        let base = std::env::temp_dir().join(format!("strata-several-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&base);
+        for d in ["one", "two"] {
+            std::fs::create_dir_all(base.join(d).join("sub")).unwrap();
+            for f in 0..20 {
+                std::fs::write(base.join(d).join(format!("{f}.bin")), vec![1u8; 4096]).unwrap();
+                std::fs::write(base.join(d).join(format!("sub\\{f}.bin")), vec![1u8; 4096]).unwrap();
+            }
+        }
+        let prog = strata_core::walk::Progress::default();
+        let t = Arc::new(platform::scan_folder(&base.to_string_lossy(), &prog).unwrap());
+        let entries = ["one", "two"].iter().map(|d| entry(&t, &base.join(d).to_string_lossy(), Clean::Delete, true)).collect();
+        let mut j = job(&t, entries, &[], true, None);
+        j.demo = false;
+        let rep = execute(&j);
+        assert!(!base.join("one").exists() && !base.join("two").exists());
+        assert!(rep.errors.is_empty(), "{:?}", rep.errors);
+        assert_eq!((rep.items, rep.items_done, rep.items_removed), (2, 2, 2));
+        assert_eq!(j.progress.items.load(Ordering::Relaxed), 2);
+        assert_eq!(j.progress.bytes_done(), j.progress.bytes_total.load(Ordering::Relaxed));
+        assert_eq!(j.progress.under_way.load(Ordering::Relaxed), 0);
+        assert!(rep.run.entries.iter().all(|e| e.status == Status::Done && e.ms <= rep.ms), "{:?}", rep.run.entries);
+        let _ = std::fs::remove_dir_all(&base);
+    }
+
+    /// A stop while big items are deleted: the one under way stops part-way
+    /// and is not counted as dealt with, those not begun stay whole, and the
+    /// progress never goes back.
+    #[cfg(windows)]
+    #[test]
+    fn a_stop_amid_big_items_keeps_those_not_begun() {
+        let base = std::env::temp_dir().join(format!("strata-stopbig-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&base);
+        let names = ["a", "b", "c"];
+        for d in names {
+            for s in 0..25 {
+                let sub = base.join(d).join(format!("s{s}"));
+                std::fs::create_dir_all(&sub).unwrap();
+                for f in 0..100 {
+                    std::fs::write(sub.join(format!("{f}.js")), [1u8; 4096]).unwrap();
+                }
+            }
+        }
+        let prog = strata_core::walk::Progress::default();
+        let t = Arc::new(platform::scan_folder(&base.to_string_lossy(), &prog).unwrap());
+        let entries = names.iter().map(|d| entry(&t, &base.join(d).to_string_lossy(), Clean::Delete, true)).collect();
+        let mut j = job(&t, entries, &[], true, None);
+        j.demo = false;
+        let (p, over) = (j.progress.clone(), AtomicBool::new(false));
+        let (rep, (back, shown)) = std::thread::scope(|sc| {
+            // stops once something is gone, and watches the progress all along
+            let watch = sc.spawn(|| {
+                let (mut last, mut back, mut shown) = (0, 0, FxHashSet::default());
+                while !over.load(Ordering::SeqCst) {
+                    if p.partial.load(Ordering::Relaxed) > 0 {
+                        p.cancel.store(true, Ordering::Relaxed);
+                    }
+                    let b = p.bytes_done();
+                    back += usize::from(b < last);
+                    last = last.max(b);
+                    shown.insert(p.current.lock().clone());
+                    std::thread::yield_now();
+                }
+                (back, shown)
+            });
+            let rep = execute(&j);
+            over.store(true, Ordering::SeqCst);
+            (rep, watch.join().unwrap())
+        });
+        assert_eq!(back, 0, "the progress went back");
+        // the one never begun is never named as being deleted, and nothing is once all stopped
+        assert!(!shown.iter().any(|s| s.ends_with("\\c")), "{shown:?}");
+        assert!(j.progress.current.lock().is_empty());
+        assert!(rep.cancelled);
+        let status: Vec<Status> = rep.run.entries.iter().map(|e| e.status).collect();
+        assert_eq!((status[0], status[2]), (Status::Partial, Status::NotRun), "{:?}", rep.run.entries);
+        assert!(matches!(status[1], Status::Partial | Status::NotRun), "{status:?}");
+        assert!(rep.items_done < rep.items && j.progress.items.load(Ordering::Relaxed) == 0, "{} of {}", rep.items_done, rep.items);
+        assert_eq!(j.progress.under_way.load(Ordering::Relaxed), 0);
+        // the last one never began: all of it is still there
+        let left = |d: &str| (0..25).map(|s| std::fs::read_dir(base.join(d).join(format!("s{s}"))).map_or(0, |r| r.count())).sum::<usize>();
+        assert_eq!(left("c"), 2500);
+        assert!(left("a") < 2500);
+        let _ = std::fs::remove_dir_all(&base);
+    }
+
+    /// Items are looked at once more as each begins, not as the plan starts:
+    /// an age pick written to while a big item ahead of it is deleted stays,
+    /// and an item removed meanwhile is reported as not found, never freed.
+    #[cfg(windows)]
+    #[test]
+    fn items_are_looked_at_as_they_begin() {
+        let base = std::env::temp_dir().join(format!("strata-late-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&base);
+        // ahead of the others: they begin only once 4,000 of its files are gone
+        for s in 0..60 {
+            let sub = base.join("big").join(format!("s{s}"));
+            std::fs::create_dir_all(&sub).unwrap();
+            for f in 0..100 {
+                std::fs::write(sub.join(format!("{f}.js")), [1u8; 64]).unwrap();
+            }
+        }
+        let (tmp, vanish) = (base.join("Temp"), base.join("vanish"));
+        std::fs::create_dir_all(&tmp).unwrap();
+        std::fs::create_dir_all(&vanish).unwrap();
+        std::fs::write(vanish.join("x.bin"), vec![1u8; 9000]).unwrap();
+        let month_ago = std::time::SystemTime::now() - std::time::Duration::from_secs(30 * 86400);
+        for n in ["old.log", "rewritten.log"] {
+            let f = std::fs::File::create(tmp.join(n)).unwrap();
+            f.set_len(8192).unwrap();
+            f.set_modified(month_ago).unwrap();
+        }
+        let prog = strata_core::walk::Progress::default();
+        let t = Arc::new(platform::scan_folder(&base.to_string_lossy(), &prog).unwrap());
+        let node = |p: &[&str]| t.resolve_from(t.root, p).unwrap();
+        let (big, old, gone) = (node(&["big"]), node(&["Temp", "old.log"]), node(&["vanish"]));
+        let e = |n: u32, mode: Clean| CleanEntry { mode, ..entry(&t, &t.path(n), Clean::Delete, true) };
+        let mut j = job(&t, vec![e(big, Clean::Delete), e(node(&["Temp"]), Clean::OlderThan(7)), e(gone, Clean::Delete)], &[], true, None);
+        j.demo = false;
+        j.now = strata_core::fmt::now_minutes();
+        let (p, over, acted) = (j.progress.clone(), AtomicBool::new(false), AtomicBool::new(false));
+        let (rep, shown) = std::thread::scope(|sc| {
+            // once the big one is under way: one pick is written to, one item removed
+            let watch = sc.spawn(|| {
+                let mut shown = FxHashSet::default();
+                while !over.load(Ordering::SeqCst) {
+                    if !acted.load(Ordering::SeqCst) && p.partial.load(Ordering::Relaxed) > 0 {
+                        std::fs::write(tmp.join("rewritten.log"), b"fresh").unwrap();
+                        std::fs::remove_dir_all(&vanish).unwrap();
+                        acted.store(true, Ordering::SeqCst);
+                    }
+                    shown.insert(p.current.lock().clone());
+                    std::thread::yield_now();
+                }
+                shown
+            });
+            let rep = execute(&j);
+            over.store(true, Ordering::SeqCst);
+            (rep, watch.join().unwrap())
+        });
+        assert!(acted.into_inner());
+        assert!(!base.join("big").exists() && !tmp.join("old.log").exists());
+        assert!(tmp.join("rewritten.log").exists());
+        assert_eq!(rep.errors.len(), 2, "{:?}", rep.errors);
+        assert!(rep.errors.iter().any(|e| e.0.ends_with("rewritten.log") && e.1.contains("no longer old")), "{:?}", rep.errors);
+        assert!(rep.errors.iter().any(|e| e.0 == t.path(gone) && e.1.starts_with("not found")), "{:?}", rep.errors);
+        assert!(rep.removed.iter().any(|r| r.node == gone && r.dest == Dest::Gone));
+        assert_eq!(rep.freed, t.exclusive_alloc(big) + t.exclusive_alloc(old));
+        // what was left alone is never named as being deleted
+        assert!(!shown.iter().any(|s| s.ends_with("rewritten.log") || s.ends_with("vanish")), "{shown:?}");
+        let _ = std::fs::remove_dir_all(&base);
+    }
+
+    /// The demo begins permanent items as the engine does, small ones
+    /// together and named with how many more go along; the Recycle Bin one
+    /// at a time.
+    #[test]
+    fn the_demo_shows_small_items_together() {
+        let t = temp_tree(3);
+        let entries: Vec<CleanEntry> = (0..3).map(|i| entry(&t, &format!("Temp\\f{i}.tmp"), Clean::Delete, true)).collect();
+        for permanent in [true, false] {
+            let j = job(&t, entries.clone(), &[], permanent, None);
+            let (p, over) = (j.progress.clone(), AtomicBool::new(false));
+            let seen = std::thread::scope(|sc| {
+                let watch = sc.spawn(|| {
+                    let mut seen: Vec<(String, u64)> = Vec::new();
+                    while !over.load(Ordering::SeqCst) {
+                        let now = (p.current.lock().clone(), p.under_way.load(Ordering::Relaxed));
+                        if seen.last() != Some(&now) {
+                            seen.push(now);
+                        }
+                        std::thread::yield_now();
+                    }
+                    seen
+                });
+                execute(&j);
+                over.store(true, Ordering::SeqCst);
+                watch.join().unwrap()
+            });
+            let shown = |i: usize, n: u64| seen.contains(&(format!("C:\\Temp\\f{i}.tmp"), n));
+            if permanent {
+                assert!(shown(0, 3) && shown(1, 2) && shown(2, 1), "{seen:?}");
+            } else {
+                assert!(shown(0, 0) && shown(1, 0) && shown(2, 0) && seen.iter().all(|s| s.1 == 0), "{seen:?}");
+            }
+            assert_eq!(j.progress.under_way.load(Ordering::Relaxed), 0);
+        }
     }
 
     /// A folder deleted half-way: what is gone from it is found.

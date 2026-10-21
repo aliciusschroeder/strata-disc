@@ -82,6 +82,10 @@ impl LocRule {
     const fn modes(self, mode: &'static str, alts: &'static [AltRule]) -> LocRule {
         LocRule { mode, alts, ..self }
     }
+    /// The rule with its own "What is this?" text instead of its group's.
+    const fn about(self, what: &'static str, how: &'static str) -> LocRule {
+        LocRule { what, how, ..self }
+    }
 }
 
 pub struct NameRule {
@@ -247,7 +251,7 @@ pub static GROUPS: &[Group] = &[
       "Windows.old can only be removed through Settings › System › Storage › Temporary files. Update downloads are safe to delete when no update is installing.",
       None, false),
     g("crash-dumps", "Crash dumps & error reports", Category::System, Safety::Safe,
-      "Kernel and application crash dumps and Windows Error Reporting archives.",
+      "Kernel, app and service crash dumps, Windows Error Reporting files and WSL's dumps of crashed Linux programs.",
       "Only useful for debugging a specific crash.",
       None, false),
     g("driver-leftovers", "Driver installer leftovers", Category::System, Safety::Safe,
@@ -489,7 +493,6 @@ pub static LOCATIONS: &[LocRule] = &[
     loc("temp", "{temp}", W, "Temp (older than 7 days)", Safe, OlderThan(7)),
     locc("temp", "{windir}\\Temp", W, "Windows\\Temp (older than 7 days)", Safe, OlderThan(7), "", true),
     loc("temp", "{local}\\Microsoft\\Windows\\INetCache", W, "Internet cache", Safe, Contents),
-    loc("temp", "{local}\\Microsoft\\Windows\\WER", W, "Error reports", Safe, Contents),
     loc("temp", "{temp}\\WinGet", W, "winget downloads", Safe, Delete),
     loc("temp", "{temp}\\chocolatey", W, "Chocolatey downloads", Safe, Delete),
     locc("windows-update", "{windir}\\SoftwareDistribution\\Download", W, "Windows Update downloads", Safe, Contents, "", true),
@@ -505,6 +508,15 @@ pub static LOCATIONS: &[LocRule] = &[
     locc("crash-dumps", "{pd}\\Microsoft\\Windows\\WER\\ReportArchive", W, "Error report archive", Safe, Contents, "", true),
     locc("crash-dumps", "{pd}\\Microsoft\\Windows\\WER\\ReportQueue", W, "Error report queue", Safe, Contents, "", true),
     loc("crash-dumps", "{local}\\CrashDumps", W, "App crash dumps", Safe, Contents),
+    loc("crash-dumps", "{local}\\Microsoft\\Windows\\WER", W, "User error reports", Safe, Contents),
+    // WSL's crash collector ([wsl2] crashDumpFolder, default %TEMP%\wsl-crashes); counted out of
+    // "Temp (older than 7 days)" around it, which also goes around it when cleaning
+    loc("crash-dumps", "{temp}\\wsl-crashes", W, "WSL crash dumps", Safe, Contents).about(
+      "Crash dumps WSL writes when a program inside a distro or WSLg crashes. It keeps the newest 10 by default, and one dump can take several GB.",
+      "Only useful for reporting a crash. `maxCrashDumpCount` in the [wsl2] section of %UserProfile%\\.wslconfig sets how many WSL keeps."),
+    // WER LocalDumps of services land in the service account's profile
+    locc("crash-dumps", "{windir}\\System32\\config\\systemprofile\\AppData\\Local\\CrashDumps", W, "Service crash dumps (SYSTEM)", Safe, Contents, "", true),
+    locc("crash-dumps", "{windir}\\ServiceProfiles\\*\\AppData\\Local\\CrashDumps", W, "Service crash dumps ({star})", Safe, Contents, "", true),
     locc("driver-leftovers", "{sys}\\NVIDIA", W, "NVIDIA installer files", Safe, Delete, "", true),
     locc("driver-leftovers", "{sys}\\AMD", W, "AMD installer files", Safe, Delete, "", true),
     locc("driver-leftovers", "{pd}\\NVIDIA Corporation\\Downloader", W, "NVIDIA app downloads", Safe, Contents, "", true),
