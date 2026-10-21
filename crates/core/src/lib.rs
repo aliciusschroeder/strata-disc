@@ -9,6 +9,7 @@ pub mod kind;
 pub mod ntfs;
 pub mod paged;
 pub mod query;
+pub mod rmtree;
 pub mod tree;
 pub mod walk;
 pub mod wsl;

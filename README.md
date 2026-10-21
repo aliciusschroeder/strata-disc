@@ -79,7 +79,7 @@ On start, Strata asks to relaunch as administrator for the MFT scan. Declining i
 
 | Path | Contents |
 |---|---|
-| `crates/core` | `strata-core`: tree, NTFS reader, directory walkers, tree codec, insights and knowledge base, duplicates, history, search, demo data |
+| `crates/core` | `strata-core`: tree, NTFS reader, directory walkers, tree deletion, tree codec, insights and knowledge base, duplicates, history, search, demo data |
 | `crates/wslhelper` | `strata-wslhelper`: static musl binary with the commands `scan`, `info`, `hash` and `rm` |
 | `crates/app` | `strata`: egui/eframe application |
 | `tools/` | Wine screenshot and interaction scripts, NTFS test image builder |
