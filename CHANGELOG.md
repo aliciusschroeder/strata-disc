@@ -4,7 +4,7 @@
 
 ### Added
 
-- Insight cards: Ctrl+click and Shift+click select several items, and the right-click menu excludes all selected ones from insights at once (also for a multi-selection in the tree); Esc clears the selection. The exclusion list in Settings scrolls and keeps Remove in reach for long paths.
+- Insight cards: Ctrl+click and Shift+click select several items, and the right-click menu excludes all selected ones from insights at once (also for a multi-selection in the tree), or all the rows you ticked (not the analysis' default ticks); Esc clears the selection. The exclusion list in Settings scrolls and keeps Remove in reach for long paths.
 - Duplicate folders card: folders whose whole contents are identical, confirmed by the hashes of every file, with model repos stored on both Windows and WSL. Their files are not listed again under Duplicate files.
 - Duplicates show every copy: in the row hover, in the treemap hover (also for a file inside a duplicate folder), in the Details tab and in the clean dialog with its path (whole in the hover), size, date and drive or distro. The clean dialog ticks copies one by one, so 1 or 2 of 3 can go; the copy kept by default is marked, copies inside a duplicate folder or not deletable from there are listed without a tick, and a plan that would leave no copy of a set (every copy ticked or inside a ticked folder) does not run.
 

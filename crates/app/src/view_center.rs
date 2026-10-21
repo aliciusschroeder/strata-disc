@@ -617,6 +617,14 @@ impl StrataApp {
 
     /// Right-click menu for node `n` of volume `vi`, whose tree is `t`.
     pub(crate) fn node_menu(&mut self, ui: &mut Ui, vi: usize, t: &Arc<Tree>, n: u32) {
+        self.node_menu_with(ui, vi, t, n, None);
+    }
+
+    /// `node_menu` on an insight row the user ticked: `ticked` counts the rows
+    /// ticked in its card and those of them not shown. True when they are to
+    /// be excluded together (the caller lists them).
+    pub(crate) fn node_menu_with(&mut self, ui: &mut Ui, vi: usize, t: &Arc<Tree>, n: u32, ticked: Option<(usize, usize)>) -> bool {
+        let mut exclude_ticked = false;
         let nd = *t.node(n);
         let path = t.path(n);
         let virt = nd.flags & flags::VIRTUAL != 0;
@@ -687,6 +695,17 @@ impl StrataApp {
                     self.acts.push(Act::Exclude(vec![path.clone()]));
                     ui.close();
                 }
+                // "selected" in a card also means its ticks (as "Clean selected" reads them)
+                if let Some((k, not_shown)) = ticked.filter(|x| x.0 > 1) {
+                    let label = match not_shown {
+                        0 => format!("Exclude {k} ticked from insights"),
+                        h => format!("Exclude {k} ticked from insights ({h} not shown)"),
+                    };
+                    if ui.button(label).clicked() {
+                        exclude_ticked = true;
+                        ui.close();
+                    }
+                }
             } else if ui.button(format!("Exclude {k} selected from insights")).clicked() {
                 let marked: Vec<u32> = self.vols[vi].view.multi.iter().copied().collect();
                 self.acts.push(Act::Exclude(exclusion_paths(t, &marked)));
@@ -712,6 +731,7 @@ impl StrataApp {
         } else if nd.flags & flags::SLACK != 0 {
             ui.label("Trapped free space of the virtual disk");
         }
+        exclude_ticked
     }
 
     pub(crate) fn tree_keys(&mut self, ctx: &egui::Context) {

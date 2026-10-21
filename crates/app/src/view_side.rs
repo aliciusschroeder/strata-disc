@@ -857,7 +857,15 @@ impl StrataApp {
                     }
                 }
                 let node = it.node;
-                resp.context_menu(|ui| self.node_menu(ui, vi, t, node));
+                resp.context_menu(|ui| {
+                    // a row the user ticked offers to exclude every ticked one, unless the analysis'
+                    // own ticks are among them (one click would take the card's defaults along)
+                    let ticked = user_ticks(ins, &pickable, &idx[listed..], i, |j| self.item_selected(vi, ins, j));
+                    if self.node_menu_with(ui, vi, t, node, ticked) {
+                        let nodes: Vec<u32> = pickable.iter().filter(|&&j| self.item_selected(vi, ins, j)).map(|&j| ins.items[j].node).collect();
+                        self.acts.push(Act::Exclude(crate::view_center::exclusion_paths(t, &nodes)));
+                    }
+                });
             }
             // paging: next 20, all, or back to the first few
             let rest = n - listed;
@@ -1929,6 +1937,19 @@ fn selected_frees(ins: &Insight, idx: &[u32], here: Option<&CopiesHere>, ticked:
     out
 }
 
+/// The rows the user ticked in a card, which row `i`'s menu offers to exclude
+/// together: how many, and how many of them are among the rows not shown.
+/// None when row `i` is not one of them, or while a row the analysis ticks
+/// by default is ticked (a click would take the card's defaults along).
+fn user_ticks(ins: &Insight, rows: &[usize], not_shown: &[u32], i: usize, ticked: impl Fn(usize) -> bool) -> Option<(usize, usize)> {
+    let default = |j: usize| ins.items[j].selected;
+    if default(i) || !ticked(i) || rows.iter().any(|&j| default(j) && ticked(j)) {
+        return None;
+    }
+    let hidden = not_shown.iter().map(|&j| j as usize).filter(|&j| ins.items[j].clean != Clean::None && ticked(j)).count();
+    Some((rows.iter().filter(|&&j| ticked(j)).count(), hidden))
+}
+
 /// Whether a duplicate's copy is in the sidebar scope: the whole volume, the
 /// scope or inside it, or (a folder copy) around it.
 fn copy_in(t: &Tree, scope: u32, c: &insights::DupCopy) -> bool {
@@ -2378,6 +2399,26 @@ mod tests {
         assert!(every_copy_goes(&plan.entries).is_empty());
         plan.entries.iter_mut().for_each(|e| e.on = true);
         assert_eq!(every_copy_goes(&plan.entries).len(), 2);
+    }
+
+    #[test]
+    fn only_rows_the_user_ticked_are_excluded_together() {
+        let (_, _, a) = demo_app_dupes();
+        // a card the analysis ticks: its own ticks are no choice
+        let temp = a.insights.iter().find(|i| i.id == "temp").unwrap();
+        assert!(temp.items.len() >= 2 && temp.items.iter().all(|it| it.selected));
+        let rows: Vec<usize> = (0..temp.items.len()).collect();
+        assert_eq!(user_ticks(temp, &rows, &[], 0, |j| temp.items[j].selected), None);
+        // a card the user ticked: every row ticked, those not shown counted
+        let (fi, _) = item_at(&a, "duplicates", "interview-01.wav");
+        let mut dup = a.insights[fi].clone();
+        assert!(dup.items.len() == 2 && dup.items.iter().all(|it| !it.selected));
+        assert_eq!(user_ticks(&dup, &[0, 1], &[], 0, |_| true), Some((2, 0)));
+        assert_eq!(user_ticks(&dup, &[0, 1], &[1], 0, |_| true), Some((2, 1)));
+        assert_eq!(user_ticks(&dup, &[0, 1], &[], 0, |j| j == 1), None, "not on a row left unticked");
+        // nor while a default tick is among them
+        dup.items[1].selected = true;
+        assert_eq!(user_ticks(&dup, &[0, 1], &[], 0, |_| true), None);
     }
 
     #[test]
