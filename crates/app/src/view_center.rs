@@ -505,9 +505,9 @@ impl StrataApp {
         let mut x = rect.min.x + 10.0;
         let cy = rect.center().y;
         let vi = self.cur;
-        let (can_back, can_fwd, loc) = {
+        let (can_back, can_fwd) = {
             let v = &self.vols[vi].view;
-            (!v.back.is_empty(), !v.fwd.is_empty(), v.location)
+            (!v.back.is_empty(), !v.fwd.is_empty())
         };
         for (icon, tip, enabled, act) in [(Icon::ArrowLeft, "Back (Alt+Left)", can_back, 0), (Icon::ArrowRight, "Forward (Alt+Right)", can_fwd, 1)] {
             let r = Rect::from_min_size(pos2(x, cy - 15.0), vec2(30.0, 30.0));
@@ -523,19 +523,33 @@ impl StrataApp {
             x += 32.0;
         }
         x += 6.0;
-        // breadcrumb, with the whole width (up, colours and levels are over the map)
-        let mut chain: Vec<u32> = t.ancestors(loc).collect();
-        chain.reverse();
-        chain.push(loc);
+        // the address: the selection, else the location; with the whole width
+        // (up, colours and levels are over the map)
+        let shown = address_node(t, &self.vols[vi].view);
         let avail_all = rect.max.x - 10.0 - x;
         let crumb_r = Rect::from_min_max(pos2(x, cy - 15.0), pos2(x + avail_all, cy + 15.0));
-        ui.painter().rect(crumb_r, CornerRadius::same(7), pal.card, Stroke::new(1.0, pal.border_soft), StrokeKind::Inside);
-        // size of the location, right-aligned inside the bar; the path gets the rest
-        let (alloc, files) = loc_size(t, loc);
+        self.addr.drawn = true;
+        if self.addr.editing && self.addr.vol != vi {
+            self.addr.editing = false;
+        }
+        if std::mem::take(&mut self.addr.start) {
+            self.start_address_edit(ui, vi, t.path(shown));
+        }
+        ui.painter().rect(crumb_r, CornerRadius::same(7), pal.card, Stroke::new(1.0, if self.addr.editing { pal.accent } else { pal.border_soft }), StrokeKind::Inside);
+        // size of the address, right-aligned inside the bar; the path gets the rest
+        let (alloc, files) = loc_size(t, shown);
         let info = if avail_all > 420.0 { format!("{}  ·  {}", fmt::size(alloc), fmt::count_of(files, "file", "files")) } else { fmt::size(alloc) };
         let info_g = ui.fonts_mut(|f| f.layout_no_wrap(info, font(12.5), pal.text3));
         let info_w = info_g.size().x;
-        ui.painter().galley(pos2(crumb_r.max.x - 10.0 - info_w, cy - info_g.size().y / 2.0), info_g, pal.text3);
+        let info_x = crumb_r.max.x - 10.0 - info_w;
+        ui.painter().galley(pos2(info_x, cy - info_g.size().y / 2.0), info_g, pal.text3);
+        if self.addr.editing {
+            self.address_edit(ui, vi, Rect::from_min_max(pos2(crumb_r.min.x + 10.0, crumb_r.min.y + 2.0), pos2(info_x - 12.0, crumb_r.max.y - 2.0)));
+            return;
+        }
+        let mut chain: Vec<u32> = t.ancestors(shown).collect();
+        chain.reverse();
+        chain.push(shown);
         let avail = (avail_all - info_w - 24.0).max(60.0);
         let mut items: Vec<(u32, String)> = chain.iter().map(|&n| (n, loc_name(t, n))).collect();
         // collapse from the left if too long
@@ -563,7 +577,7 @@ impl StrataApp {
                     egui::Popup::menu(&eresp).show(|ui| {
                         for (hn, hname) in &hidden {
                             if ui.button(hname).clicked() {
-                                self.acts.push(Act::Zoom(vi, *hn, None));
+                                self.go_to(vi, *hn);
                             }
                         }
                     });
@@ -583,8 +597,8 @@ impl StrataApp {
             let col = if k == last { pal.text } else { pal.text2 };
             let f = if k == last { font_semi(13.0) } else { font(13.0) };
             ui.painter().text(pos2(cx + 6.0, cy), Align2::LEFT_CENTER, &name, f, col);
-            if n != loc && resp.on_hover_cursor(egui::CursorIcon::PointingHand).clicked() {
-                self.acts.push(Act::Zoom(vi, n, None));
+            if n != shown && resp.on_hover_cursor(egui::CursorIcon::PointingHand).clicked() {
+                self.go_to(vi, n);
             }
             cx += w;
             if k != last {
@@ -592,6 +606,58 @@ impl StrataApp {
                 cx += sep_w;
             }
         }
+        // the empty space after the path turns the bar into a text field with the whole path
+        let er = Rect::from_min_max(pos2(cx + 2.0, crumb_r.min.y), pos2(info_x - 4.0, crumb_r.max.y));
+        if er.width() > 4.0 {
+            let eresp = ui.interact(er, ui.scope_id().with("addr-edit"), Sense::click()).on_hover_cursor(egui::CursorIcon::Text).on_hover_text("Edit or copy the path (Ctrl+L)");
+            if eresp.clicked() {
+                self.start_address_edit(ui, vi, t.path(shown));
+            }
+        }
+    }
+
+    fn start_address_edit(&mut self, ui: &Ui, vi: usize, path: String) {
+        let id = ui.make_persistent_id("addr-text");
+        let mut st = egui::text_edit::TextEditState::load(ui.ctx(), id).unwrap_or_default();
+        st.cursor.set_char_range(Some(egui::text::CCursorRange::select_all_str(&path)));
+        st.store(ui.ctx(), id);
+        ui.memory_mut(|m| m.request_focus(id));
+        self.addr = AddrEdit { editing: true, start: false, vol: vi, text: path.clone(), orig: path, drawn: true };
+    }
+
+    /// The bar as a text field: Enter or leaving it goes to the path typed
+    /// when it is in a scan, Esc puts the address back.
+    fn address_edit(&mut self, ui: &mut Ui, vi: usize, r: Rect) {
+        let id = ui.make_persistent_id("addr-text");
+        let resp = ui.put(
+            r,
+            egui::TextEdit::singleline(&mut self.addr.text)
+                .id(id)
+                .frame(egui::Frame::NONE)
+                .font(font(13.0))
+                .text_color(self.pal.text)
+                .align(Align2::LEFT_CENTER)
+                .desired_width(r.width()),
+        );
+        if !resp.has_focus() {
+            self.addr.editing = false;
+            let cancel = ui.input(|i| i.key_pressed(egui::Key::Escape));
+            let text = std::mem::take(&mut self.addr.text);
+            if cancel || text.trim() == self.addr.orig.trim() {
+                return;
+            }
+            match resolve_address(&self.vols, vi, &text) {
+                Some((v, n)) => self.go_to(v, n),
+                None => self.toast(format!("{} is not in this scan", text.trim()), false),
+            }
+        }
+    }
+
+    /// Makes `n` the address: the treemap shows it (a folder) or the folder it
+    /// is in, and the tree selects and reveals it.
+    fn go_to(&mut self, vi: usize, n: u32) {
+        self.acts.push(Act::Zoom(vi, n, None));
+        self.acts.push(Act::Select(vi, n, true));
     }
 
     /// True when the rows changed.
@@ -2125,6 +2191,22 @@ fn loc_name(t: &Tree, n: u32) -> String {
     }
 }
 
+/// The node the address bar shows: the selection, else the location.
+fn address_node(t: &Tree, v: &View) -> u32 {
+    v.selected.filter(|&n| (n as usize) < t.nodes.len() && t.node(n).flags & flags::DELETED == 0).unwrap_or(v.location)
+}
+
+/// The node a path typed in the address bar names: in volume `cur`, else in
+/// another scanned one. Quotes around it and spaces are ignored.
+fn resolve_address(vols: &[Volume], cur: usize, text: &str) -> Option<(usize, u32)> {
+    let p = text.trim().trim_matches('"').trim();
+    if p.is_empty() {
+        return None;
+    }
+    let order = std::iter::once(cur).chain((0..vols.len()).filter(|&i| i != cur));
+    order.filter_map(|i| Some((i, vols.get(i)?.tree.as_ref()?))).find_map(|(i, t)| t.resolve(p).filter(|&n| t.node(n).flags & flags::DELETED == 0).map(|n| (i, n)))
+}
+
 /// Size on disk and file count of a location; a virtual disk counts the
 /// files of the file system inside it.
 fn loc_size(t: &Tree, n: u32) -> (u64, u64) {
@@ -2726,6 +2808,55 @@ mod tests {
         let v = t.add_virtual_child(t.root, "Unaccounted", 0, 0, 4096);
         t.add_pseudo_child(v, "inside", 0, 4096);
         t
+    }
+
+    fn vol_with(t: Tree, root_path: &str) -> Volume {
+        let mut v = Volume::new("C:".into(), "C:".into(), None, VolKind::Drive, root_path.into());
+        v.view.location = t.root;
+        v.tree = Some(Arc::new(t));
+        v
+    }
+
+    #[test]
+    fn the_address_is_the_selection_else_the_location() {
+        let t = tree();
+        let a = t.find_child_ci(t.root, "a").unwrap();
+        let a2 = t.find_child_ci(a, "a2").unwrap();
+        let mut v = View { location: a, ..Default::default() };
+        assert_eq!(address_node(&t, &v), a);
+        v.selected = Some(a2);
+        assert_eq!(address_node(&t, &v), a2);
+        // a stale id or a deleted node falls back to the location
+        v.selected = Some(t.nodes.len() as u32 + 5);
+        assert_eq!(address_node(&t, &v), a);
+        let mut t2 = tree();
+        t2.remove_subtree(a2);
+        v.selected = Some(a2);
+        assert_eq!(address_node(&t2, &v), a);
+    }
+
+    #[test]
+    fn a_typed_address_resolves_in_this_scan_then_the_others() {
+        let t = tree();
+        let a1x = t.resolve("C:\\a\\a1\\a1x").unwrap();
+        let a2 = t.resolve("C:\\a\\a2").unwrap();
+        let mut d = TreeBuilder::new(true);
+        let root = d.push(NONE, "D:", flags::DIR | flags::FS_ROOT, 0, 0, 0);
+        d.root = root;
+        let games = d.push(root, "Games", flags::DIR, 0, 0, 0);
+        let d = d.finalize(TreeInfo { root_path: "D:\\".into(), ..Default::default() });
+        let vols = vec![vol_with(t, "C:\\"), vol_with(d, "D:\\")];
+        assert_eq!(resolve_address(&vols, 0, "C:\\a\\a1\\a1x"), Some((0, a1x)));
+        // case, quotes, spaces and forward slashes as Explorer takes them
+        assert_eq!(resolve_address(&vols, 0, "  \"c:/A/a1/A1X/\" "), Some((0, a1x)));
+        assert_eq!(resolve_address(&vols, 0, "C:\\a\\a2"), Some((0, a2)));
+        assert_eq!(resolve_address(&vols, 0, "C:\\"), Some((0, vols[0].tree.as_ref().unwrap().root)));
+        // another drive's path goes to that drive
+        assert_eq!(resolve_address(&vols, 0, "D:\\games"), Some((1, games)));
+        assert_eq!(resolve_address(&vols, 1, "C:\\a\\a2"), Some((0, a2)));
+        for bad in ["", "   ", "\"\"", "C:\\nope", "E:\\a", "C:\\a\\a2\\deeper"] {
+            assert_eq!(resolve_address(&vols, 0, bad), None, "{bad:?}");
+        }
     }
 
     #[test]

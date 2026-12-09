@@ -1,5 +1,15 @@
 # Changelog
 
+## [Unreleased]
+
+### Added
+
+- The address bar can be edited: a click in the empty space after the path, or Ctrl+L, shows the whole path as text to copy or change. Enter or leaving the field goes to the path typed (a folder or file in this or another scanned drive), Esc puts it back.
+
+### Changed
+
+- The address bar shows the path of the selection: a click in the tree or a double-click on the treemap changes it, and a click on one of its folders selects that folder in the tree and zooms the treemap to it.
+
 ## [1.2.0] - 2026-10-21
 
 ### Added

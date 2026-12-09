@@ -152,6 +152,7 @@ pub struct StrataApp {
     /// Insight card to scroll into view on the next frame ("Show card").
     pub(crate) scroll_card: Option<String>,
     pub(crate) show_keys: bool,
+    pub(crate) addr: AddrEdit,
     pub(crate) window_fixed: bool,
     /// Volumes waiting to be scanned after the current one.
     pub(crate) scan_queue: Vec<usize>,
@@ -252,6 +253,7 @@ impl StrataApp {
             side_forced: None,
             scroll_card: None,
             show_keys: false,
+            addr: AddrEdit::default(),
             window_fixed: false,
             scan_queue: Vec::new(),
             hwnd,
@@ -2531,8 +2533,13 @@ impl StrataApp {
     }
 
     fn shortcuts(&mut self, ctx: &egui::Context) {
-        let typing = ctx.memory(|m| m.focused().is_some());
-        let (ctrl_b, f1) = ctx.input(|i| (i.modifiers.command && i.key_pressed(egui::Key::B), i.key_pressed(egui::Key::F1)));
+        // the address bar's edit counts as typing also in the frame Esc took its focus
+        let typing = ctx.memory(|m| m.focused().is_some()) || self.addr.editing;
+        let (ctrl_b, f1, ctrl_l) =
+            ctx.input(|i| (i.modifiers.command && i.key_pressed(egui::Key::B), i.key_pressed(egui::Key::F1), i.modifiers.command && i.key_pressed(egui::Key::L)));
+        if ctrl_l && !typing {
+            self.addr.start = true;
+        }
         if ctrl_b {
             self.toggle_side();
         }
@@ -2763,10 +2770,16 @@ impl eframe::App for StrataApp {
                 self.settings.sidebar_w = sw;
             }
         }
+        self.addr.drawn = false;
         egui::CentralPanel::no_frame().show(ui, |ui| {
             ui.painter().rect_filled(ui.max_rect(), CornerRadius::ZERO, pal.bg);
             self.center(ui);
         });
+        // an edit the address bar no longer shows (the volume closed, its scan started over) ends
+        if !self.addr.drawn {
+            self.addr.editing = false;
+            self.addr.start = false;
+        }
         self.modals(&ctx);
         self.toasts_ui(&ctx);
         // folder dragged over the window
