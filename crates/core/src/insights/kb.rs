@@ -17,6 +17,8 @@ pub enum Marker {
     SiblingOrChild(&'static [&'static str], &'static [&'static str]),
     /// A sibling from the first list and a child from the second.
     SiblingAndChild(&'static [&'static str], &'static [&'static str]),
+    /// A parent named from the first list, next to a sibling from the second.
+    ParentWithSibling(&'static [&'static str], &'static [&'static str]),
     Parent(&'static [&'static str]),
 }
 
@@ -153,9 +155,9 @@ pub static GROUPS: &[Group] = &[
       "Compiled classes and packaged jars next to pom.xml.",
       "`mvn clean` or delete.",
       None, true),
-    g("game-engine", "Game engine caches (Unity Library, Unreal Intermediate/DerivedDataCache)", Category::DevArtifacts, Safety::Rebuild,
-      "Imported asset caches and intermediate build files. Regenerated when the project is opened, which can take a while for large projects.",
-      "Delete with the editor closed.",
+    g("game-engine", "Game engine caches (Unity Library, Unreal DerivedDataCache/Intermediate)", Category::DevArtifacts, Safety::Rebuild,
+      "Imported asset caches, Unreal's shared derived data caches and intermediate build files. Regenerated when the project is opened, which can take a while for large projects.",
+      "Delete with the editor closed. For an engine built from source, run GenerateProjectFiles.bat again afterwards and rebuild the engine, which takes a long while.",
       None, true),
     g("misc-build", "Other build outputs", Category::DevArtifacts, Safety::Rebuild,
       "Build trees of Zig, Dart/Flutter, Swift, Elixir, Haskell, Terraform and similar tools.",
@@ -450,6 +452,13 @@ pub static LOCATIONS: &[LocRule] = &[
     loc("browser-caches", "{roaming}\\Opera Software\\*\\Cache", W, "{star} › HTTP cache", Safe, Delete),
     loc("browser-caches", "{local}\\Mozilla\\Firefox\\Profiles\\*\\cache2", W, "Firefox › {star} › HTTP cache", Safe, Delete),
 
+    // Unreal Engine: the derived data (cooked shaders, textures, meshes) every project shares
+    loc("game-engine", "{local}\\UnrealEngine\\Common\\DerivedDataCache", W, "Unreal shared DerivedDataCache", Rebuild, Delete).about(
+      "Unreal Engine's local derived data cache, shared by every project and engine version: compiled shaders and processed textures, meshes and animations. It is never trimmed and easily grows to tens of GB.",
+      "Delete with every Unreal Editor closed. The next time a project opens, the editor compiles shaders and rebuilds the data it needs again, which can take a long while."),
+    loc("game-engine", "{local}\\UnrealEngine\\Common\\Zen\\Data", W, "Unreal Zen cache", Rebuild, Delete).about(
+      "The store of Unreal Engine's Zen server (UE 5.4 and later), which keeps the shared derived data cache instead of DerivedDataCache: compiled shaders and processed assets of every project.",
+      "Close every Unreal Editor and end zenserver.exe in Task Manager first, then delete. The next time a project opens, the editor compiles shaders and rebuilds the data it needs again."),
     // GPU
     loc("gpu-caches", "{local}\\NVIDIA\\DXCache", W, "NVIDIA DirectX cache", Safe, Contents),
     loc("gpu-caches", "{local}\\NVIDIA\\GLCache", W, "NVIDIA OpenGL cache", Safe, Contents),
@@ -722,6 +731,17 @@ pub static NAMES: &[NameRule] = &[
         safety: Rebuild,
         clean: Delete,
         project: true,
+        min_item: 16 << 20,
+    },
+    // an engine built from source (UnrealEngine\Engine next to GenerateProjectFiles.bat);
+    // installed engines have no such file and ship libraries in Intermediate
+    NameRule {
+        group: "game-engine",
+        names: &["intermediate", "deriveddatacache"],
+        marker: Marker::ParentWithSibling(&["Engine"], &["GenerateProjectFiles.bat"]),
+        safety: Rebuild,
+        clean: Delete,
+        project: false,
         min_item: 16 << 20,
     },
     NameRule {

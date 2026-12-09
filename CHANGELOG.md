@@ -1,5 +1,11 @@
 # Changelog
 
+## [Unreleased]
+
+### Fixed
+
+- Unreal Engine's shared derived data caches are recognized under Game engine caches: `%LOCALAPPDATA%\UnrealEngine\Common\DerivedDataCache` and the Zen server's store of UE 5.4 and later (`Common\Zen\Data`), as are `Engine\Intermediate` and `Engine\DerivedDataCache` of an engine built from source. Installed engines, which ship libraries in Intermediate, are left alone.
+
 ## [1.2.0] - 2026-10-21
 
 ### Added

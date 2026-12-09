@@ -851,6 +851,7 @@ impl<'a> Ctx<'a> {
             Marker::SiblingOrChild(s, c) => self.has_sibling(dir, s) || self.has_child(dir, c),
             Marker::SiblingAndChild(s, c) => self.has_sibling(dir, s) && self.has_child(dir, c),
             Marker::Parent(n) => self.t.parent(dir).map(|p| n.iter().any(|x| self.t.name(p).eq_ignore_ascii_case(x))).unwrap_or(false),
+            Marker::ParentWithSibling(n, s) => self.t.parent(dir).map(|p| n.iter().any(|x| self.t.name(p).eq_ignore_ascii_case(x)) && self.has_sibling(p, s)).unwrap_or(false),
         }
     }
 
@@ -3024,6 +3025,49 @@ mod tests {
         let e = explain(&t, wc, &a).unwrap();
         assert_eq!(e.title, "WSL crash dumps");
         assert!(e.what.contains("WSL") && e.how.contains("maxCrashDumpCount"));
+    }
+
+    #[test]
+    fn unreal_engine_caches_are_recognized() {
+        let (mut b, r) = win_tree();
+        let local = mkdirs(&mut b, r, "Users/me/AppData/Local");
+        let common = mkdirs(&mut b, local, "UnrealEngine/Common");
+        let ddc = dir(&mut b, common, "DerivedDataCache");
+        let d1 = mkdirs(&mut b, ddc, "0/1");
+        file(&mut b, d1, "a.udd", 3000 * MB);
+        let zen = mkdirs(&mut b, common, "Zen/Data");
+        file(&mut b, zen, "cas.ucas", 2000 * MB);
+        // an engine built from source
+        let src = mkdirs(&mut b, r, "src/UnrealEngine");
+        file(&mut b, src, "GenerateProjectFiles.bat", 1);
+        let eng = dir(&mut b, src, "Engine");
+        let d2 = dir(&mut b, eng, "Intermediate");
+        file(&mut b, d2, "x.obj", 900 * MB);
+        let d3 = dir(&mut b, eng, "DerivedDataCache");
+        file(&mut b, d3, "y.udd", 400 * MB);
+        let d4 = dir(&mut b, eng, "Source");
+        file(&mut b, d4, "z.cpp", 10 * MB);
+        // an installed engine outside Program Files ships libraries in Intermediate
+        let inst = mkdirs(&mut b, r, "Epic/UE_5.4/Engine");
+        let d5 = dir(&mut b, inst, "Intermediate");
+        file(&mut b, d5, "lib.lib", 900 * MB);
+        let t = b.finalize(TreeInfo { root_path: "C:\\".into(), ..Default::default() });
+        let a = analyze(&t, &env());
+        let card = a.insights.iter().find(|i| i.id == "game-engine").expect("game-engine card");
+        let at = |p: &str| card.items.iter().find(|i| i.node == t.resolve(p).unwrap());
+        let it = at("Users\\me\\AppData\\Local\\UnrealEngine\\Common\\DerivedDataCache").expect("shared DDC");
+        assert_eq!((it.label.as_str(), it.clean.clone(), it.bytes), ("Unreal shared DerivedDataCache", Clean::Delete, 3000 * MB));
+        let it = at("Users\\me\\AppData\\Local\\UnrealEngine\\Common\\Zen\\Data").expect("Zen store");
+        assert_eq!((it.label.as_str(), it.bytes), ("Unreal Zen cache", 2000 * MB));
+        assert!(at("src\\UnrealEngine\\Engine\\Intermediate").is_some());
+        assert!(at("src\\UnrealEngine\\Engine\\DerivedDataCache").is_some());
+        assert!(at("src\\UnrealEngine\\Engine\\Source").is_none());
+        assert!(at("Epic\\UE_5.4\\Engine\\Intermediate").is_none());
+        assert_eq!(card.items.len(), 4);
+        // "What is this?" explains the shared cache itself
+        let e = explain(&t, t.resolve("Users\\me\\AppData\\Local\\UnrealEngine\\Common\\DerivedDataCache").unwrap(), &a).unwrap();
+        assert_eq!(e.title, "Unreal shared DerivedDataCache");
+        assert!(e.how.contains("Unreal Editor"));
     }
 
     #[test]
