@@ -7,6 +7,7 @@ mod cleanlog;
 mod cleanup;
 #[cfg(windows)]
 mod dialogs;
+mod fold;
 mod icons;
 mod platform;
 mod report;

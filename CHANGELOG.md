@@ -1,5 +1,11 @@
 # Changelog
 
+## [Unreleased]
+
+### Added
+
+- Tree table: Settings › Tree can fold folders smaller than a size, and the files of a folder holding more than a number of them, into one row per folder, "N items" with their total size, file count and newest date. It sorts among the other rows by the column sorted on (last by name) and opens like a folder; selecting something inside, from the treemap, search or an insight, opens it. Both are off by default.
+
 ## [1.2.0] - 2026-10-21
 
 ### Added

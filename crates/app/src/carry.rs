@@ -336,6 +336,8 @@ fn carry_view(old: &Tree, new: &Tree, v: &mut View, gen: u64, same_ids: bool, fa
             None => rest.expanded.extend(path(n)),
         }
     }
+    // open folded rows stay open where their folder still is
+    v.folds_open = std::mem::take(&mut v.folds_open).into_iter().filter_map(|n| r.get(n)).collect();
     // entries that are gone go to the folder around them, so the stacks keep their places
     for (stack, list) in [(&mut v.back, &mut rest.back), (&mut v.fwd, &mut rest.fwd)] {
         for (i, n) in stack.iter_mut().enumerate() {
@@ -359,8 +361,8 @@ fn carry_view(old: &Tree, new: &Tree, v: &mut View, gen: u64, same_ids: bool, fa
             None => {
                 rest.top = path(n).map(|p| (p, frac));
                 // the rows below move up into the place of the ones that are gone
-                let at = if v.rows_key.0 == gen { v.rows.iter().position(|x| x.0 == n) } else { None };
-                let next = at.and_then(|i| v.rows[i + 1..].iter().take(500).find_map(|x| r.get(x.0)));
+                let at = if v.rows_key.0 == gen { v.row_of(n) } else { None };
+                let next = at.and_then(|i| v.rows[i + 1..].iter().filter(|x| !x.fold).take(500).find_map(|x| r.get(x.n)));
                 (next.unwrap_or_else(|| r.nearest(n)), 0.0)
             }
         });

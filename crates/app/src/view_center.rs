@@ -597,39 +597,22 @@ impl StrataApp {
     /// True when the rows changed.
     fn rebuild_rows(&mut self, t: &Tree) -> bool {
         let vi = self.cur;
+        let fold = crate::fold::Fold::of(&self.settings);
         let gen = self.vols[vi].gen;
         let v = &mut self.vols[vi].view;
-        let key = (gen, v.expand_gen, v.sort, v.asc);
+        if v.fold != fold {
+            // folding turned on or changed: what is selected stays in view
+            for x in [v.selected, Some(v.location)].into_iter().flatten().filter(|&x| (x as usize) < t.nodes.len()) {
+                crate::fold::open_to(t, &mut v.folds_open, fold, x);
+            }
+            v.fold = fold;
+        }
+        let key = (gen, v.expand_gen, v.sort, v.asc, fold);
         if v.rows_key == key && !v.rows.is_empty() {
             return false;
         }
         v.rows_key = key;
-        v.rows.clear();
-        let sort = v.sort;
-        let asc = v.asc;
-        let mut stack: Vec<(u32, u16)> = vec![(t.root, 0)];
-        while let Some((n, d)) = stack.pop() {
-            v.rows.push((n, d));
-            if v.expanded.contains(&n) {
-                let mut kids: Vec<u32> = t.children(n).iter().copied().filter(|&c| t.node(c).flags & flags::DELETED == 0).collect();
-                match sort {
-                    Sort::Size => {}
-                    Sort::Name => kids.sort_by(|&a, &b| cmp_ci(t.name_bytes(a), t.name_bytes(b))),
-                    Sort::Files => kids.sort_by(|&a, &b| t.node(b).files.cmp(&t.node(a).files)),
-                    Sort::Modified => kids.sort_by(|&a, &b| t.node(b).mtime.cmp(&t.node(a).mtime)),
-                }
-                // each column starts in its natural order: A→Z, largest, most files, newest
-                if asc {
-                    kids.reverse();
-                }
-                for &c in kids.iter().rev() {
-                    stack.push((c, d + 1));
-                }
-            }
-            if v.rows.len() > 2_000_000 {
-                break;
-            }
-        }
+        (v.rows, v.fold_sums) = crate::fold::build_rows(t, &v.expanded, &v.folds_open, v.sort, v.asc, fold);
         true
     }
 
@@ -728,7 +711,7 @@ impl StrataApp {
             ui.ctx().request_repaint();
         } else if let Some(target) = self.vols[vi].view.scroll_to.take() {
             self.vols[vi].view.keep_top = None;
-            if let Some(idx) = self.vols[vi].view.rows.iter().position(|r| r.0 == target) {
+            if let Some(idx) = self.vols[vi].view.row_of(target) {
                 let v = &self.vols[vi].view;
                 let y = idx as f32 * ROW_H;
                 if y < v.tree_offset || y + ROW_H > v.tree_offset + v.tree_view_h {
@@ -738,7 +721,7 @@ impl StrataApp {
         } else if let Some((n, frac)) = self.vols[vi].view.keep_top {
             // the tree changed under the table: the same rows stay in view; set
             // again a frame later, as egui bounds the offset by last frame's rows
-            if let Some(idx) = self.vols[vi].view.rows.iter().position(|r| r.0 == n) {
+            if let Some(idx) = self.vols[vi].view.row_of(n) {
                 force_offset = Some(idx as f32 * ROW_H + frac);
             }
             if rebuilt {
@@ -754,14 +737,18 @@ impl StrataApp {
         ui.spacing_mut().item_spacing.y = 0.0;
         let out = sa.show_rows(ui, ROW_H, nrows, |ui, range| {
             for i in range {
-                let (n, depth) = self.vols[vi].view.rows[i];
-                self.tree_row(ui, t, n, depth, &cols);
+                let r = self.vols[vi].view.rows[i];
+                if r.fold {
+                    self.fold_row(ui, t, r.n, r.depth, &cols);
+                } else {
+                    self.tree_row(ui, t, r.n, r.depth, &cols);
+                }
             }
         });
         let v = &mut self.vols[vi].view;
         v.tree_offset = out.state.clamped_offset().y;
         v.tree_view_h = out.inner_rect.height();
-        v.top = v.rows.get((v.tree_offset / ROW_H) as usize).map(|r| (r.0, v.tree_offset % ROW_H));
+        v.top = v.rows.get((v.tree_offset / ROW_H) as usize).map(|r| (r.n, v.tree_offset % ROW_H));
     }
 
     fn tree_row(&mut self, ui: &mut Ui, t: &Arc<Tree>, n: u32, depth: u16, cols: &Cols) {
@@ -858,6 +845,56 @@ impl StrataApp {
             self.hover_node = Some((vi, n));
         }
         resp.context_menu(|ui| self.node_menu(ui, vi, t, n));
+    }
+
+    /// The folded row of folder `p`: what Settings › Tree folds there, in one
+    /// row that opens like a folder.
+    fn fold_row(&mut self, ui: &mut Ui, t: &Arc<Tree>, p: u32, depth: u16, cols: &Cols) {
+        let pal = self.pal;
+        let vi = self.cur;
+        let (rect, resp) = ui.allocate_exact_size(vec2(cols.w, ROW_H), Sense::click());
+        if !ui.is_rect_visible(rect) {
+            return;
+        }
+        let v = &self.vols[vi].view;
+        let Some(s) = v.fold_sums.get(&p).copied() else { return };
+        let open = v.folds_open.contains(&p);
+        let fold = v.fold;
+        let painter = ui.painter().clone();
+        if resp.hovered() {
+            painter.rect_filled(rect.shrink2(vec2(4.0, 1.0)), CornerRadius::same(5), pal.hover);
+            ui.ctx().set_cursor_icon(egui::CursorIcon::PointingHand);
+        }
+        let x0 = rect.min.x + 10.0 + depth as f32 * 16.0;
+        let cy = rect.center().y;
+        icons::paint(&painter, Rect::from_min_size(pos2(x0, cy - 8.0), vec2(16.0, 16.0)).shrink(2.0), if open { Icon::ChevronDown } else { Icon::ChevronRight }, pal.text3);
+        icons::paint(&painter, Rect::from_min_size(pos2(x0 + 18.0, cy - 8.0), vec2(16.0, 16.0)), Icon::Layers, pal.text3);
+        let name_x = x0 + 40.0;
+        let name_w = (cols.bar_x - name_x - 10.0).max(20.0);
+        let label = fmt::count_of(s.items() as u64, "item", "items");
+        let used = widgets::text_trunc(ui, pos2(name_x, cy), Align2::LEFT_CENTER, &label, font_semi(13.0), pal.text2, name_w);
+        let what = fold_detail(&s, fold);
+        if used.max.x + 40.0 < cols.bar_x {
+            widgets::text_trunc(ui, pos2(used.max.x + 8.0, cy), Align2::LEFT_CENTER, &what, font(12.0), pal.text3, cols.bar_x - used.max.x - 18.0);
+        }
+        let parent_alloc = t.node(p).alloc.max(1);
+        let frac = (s.alloc as f32 / parent_alloc as f32).min(1.0);
+        if cols.bar_w > 0.0 {
+            let br = Rect::from_min_size(pos2(cols.bar_x + 4.0, cy - 3.0), vec2(cols.bar_w - 8.0, 6.0));
+            widgets::bar(&painter, br, frac, with_alpha(pal.text3, 0.6), pal.bar_bg);
+            painter.text(pos2(cols.pct_x1 - 6.0, cy), Align2::RIGHT_CENTER, format!("{:.0}%", frac * 100.0), font(12.0), pal.text3);
+        }
+        painter.text(pos2(cols.size_x1 - 6.0, cy), Align2::RIGHT_CENTER, fmt::size(s.alloc), font_semi(12.5), pal.text2);
+        if cols.files_x1 > cols.size_x1 {
+            painter.text(pos2(cols.files_x1 - 6.0, cy), Align2::RIGHT_CENTER, fmt::count(s.file_count), font(12.0), pal.text3);
+        }
+        if cols.mod_x1 > cols.files_x1 && s.mtime > 0 {
+            painter.text(pos2(cols.mod_x1 - 8.0, cy), Align2::RIGHT_CENTER, fmt::age_short(s.mtime, self.now_m()), font(12.0), pal.text3);
+        }
+        let tip = format!("{what}, {} in total. {} them; Settings › Tree sets what folds.", fmt::size(s.alloc), if open { "Click to fold" } else { "Click to list" });
+        if resp.on_hover_text(tip).clicked() {
+            self.acts.push(Act::ToggleFold(vi, p));
+        }
     }
 
     pub(crate) fn node_icon(&self, p: &egui::Painter, r: Rect, t: &Tree, n: u32) {
@@ -1085,9 +1122,9 @@ impl StrataApp {
             return;
         }
         // a selection inside a collapsed folder moves from the row that hides it
-        let cur_idx = v.selected.filter(|&s| (s as usize) < t.nodes.len()).map(|s| shown_row(&t, &v.expanded, s)).and_then(|s| rows.iter().position(|r| r.0 == s)).unwrap_or(0);
+        let cur_idx = v.selected.filter(|&s| (s as usize) < t.nodes.len()).map(|s| shown_row(&t, v, s)).and_then(|s| v.row_of(s)).unwrap_or(0);
         let page = (v.tree_view_h / ROW_H).max(1.0) as usize;
-        let sel = rows[cur_idx].0;
+        let sel = rows[cur_idx].n;
         let mut target = None;
         if up {
             target = Some(cur_idx.saturating_sub(1));
@@ -1103,8 +1140,18 @@ impl StrataApp {
             target = Some(rows.len() - 1);
         }
         if let Some(ti) = target {
-            let n = rows[ti].0;
-            self.acts.push(Act::Select(vi, n, true));
+            // a folded row is no node to select: the keys step over it
+            let down = ti > cur_idx;
+            let ti = if !rows[ti].fold {
+                Some(ti)
+            } else if down {
+                (ti..rows.len()).find(|&i| !rows[i].fold).or((cur_idx..ti).rev().find(|&i| !rows[i].fold))
+            } else {
+                (0..=ti).rev().find(|&i| !rows[i].fold).or((ti..=cur_idx).find(|&i| !rows[i].fold))
+            };
+            if let Some(ti) = ti {
+                self.acts.push(Act::Select(vi, rows[ti].n, true));
+            }
             return;
         }
         let expanded = v.expanded.contains(&sel);
@@ -2057,17 +2104,6 @@ impl StrataApp {
 
 static RENDER_MS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
 
-/// Case-insensitive byte order without allocating.
-fn cmp_ci(a: &[u8], b: &[u8]) -> std::cmp::Ordering {
-    for (x, y) in a.iter().zip(b.iter()) {
-        let o = x.to_ascii_lowercase().cmp(&y.to_ascii_lowercase());
-        if o != std::cmp::Ordering::Equal {
-            return o;
-        }
-    }
-    a.len().cmp(&b.len())
-}
-
 pub struct Cols {
     pub w: f32,
     pub bar_x: f32,
@@ -2094,6 +2130,18 @@ impl Cols {
         let bar_x = pct_x1 - pct_w - bar_w;
         Cols { w, bar_x, bar_w, pct_x1, size_x1, files_x1, mod_x1 }
     }
+}
+
+/// What a folded row holds: "12 folders under 1 MB · 340 files".
+fn fold_detail(s: &crate::fold::Sum, f: crate::fold::Fold) -> String {
+    let mut parts = Vec::new();
+    if s.dirs > 0 {
+        parts.push(format!("{} under {}", fmt::count_of(s.dirs as u64, "folder", "folders"), fmt::size(f.min_dir)));
+    }
+    if s.files > 0 {
+        parts.push(fmt::count_of(s.files as u64, "file", "files"));
+    }
+    parts.join(" · ")
 }
 
 pub fn display_name(t: &Tree, n: u32) -> String {
@@ -2582,12 +2630,10 @@ pub(crate) fn expand_within(t: &Tree, n: u32, max_dirs: usize, max_rows: usize) 
     (out, skipped, false)
 }
 
-/// The row showing `n` with the folders in `expanded` open: `n`, or its
-/// highest collapsed ancestor.
-pub(crate) fn shown_row(t: &Tree, expanded: &rustc_hash::FxHashSet<u32>, n: u32) -> u32 {
-    let mut chain: Vec<u32> = t.ancestors(n).collect();
-    chain.reverse();
-    chain.into_iter().find(|a| !expanded.contains(a)).unwrap_or(n)
+/// The row showing `n` in view `v`: `n`, its highest collapsed ancestor, or
+/// the folder whose closed folded row holds it.
+pub(crate) fn shown_row(t: &Tree, v: &View, n: u32) -> u32 {
+    crate::fold::shown_row(t, &v.expanded, &v.folds_open, &mut crate::fold::Memo::new(t, v.fold), n)
 }
 
 /// Collapses every folder within `n`; the top level stays open. From the root
@@ -2603,15 +2649,26 @@ pub(crate) fn collapse_within(t: &Tree, v: &mut View, n: u32) -> bool {
     };
     let before = v.expanded.len();
     v.expanded.retain(|&x| x == t.root || (x as usize) >= t.nodes.len() || !t.is_ancestor(n, x) || keep.contains(&x));
-    v.expanded.insert(t.root) || v.expanded.len() != before
+    // folded rows within close too, but those around what is kept
+    let folds = v.folds_open.len();
+    let mut kept_open = FxHashSet::default();
+    for &x in [v.selected, Some(v.location)].iter().flatten().filter(|_| n == t.root) {
+        if (x as usize) < t.nodes.len() {
+            crate::fold::open_to(t, &mut kept_open, v.fold, x);
+        }
+    }
+    v.folds_open.retain(|&x| (x as usize) >= t.nodes.len() || !t.is_ancestor(n, x) || kept_open.contains(&x));
+    v.expanded.insert(t.root) || v.expanded.len() != before || v.folds_open.len() != folds
 }
 
 /// After a collapse, as in Explorer: a selection now hidden moves to the
 /// row that hides it, and extra picks now hidden are dropped. Returns the
 /// new selection when it moved.
 pub(crate) fn unhide_selection(t: &Tree, v: &mut View) -> Option<u32> {
-    let View { expanded, selected, multi, anchor, .. } = v;
-    let shown = |x: u32| (x as usize) < t.nodes.len() && shown_row(t, expanded, x) == x;
+    let View { expanded, folds_open, fold, selected, multi, anchor, .. } = v;
+    let mut memo = crate::fold::Memo::new(t, *fold);
+    let mut row = |x: u32| crate::fold::shown_row(t, expanded, folds_open, &mut memo, x);
+    let mut shown = |x: u32| (x as usize) < t.nodes.len() && row(x) == x;
     multi.retain(|&x| shown(x));
     let Some(s) = selected.filter(|&s| (s as usize) < t.nodes.len() && !shown(s)) else {
         if anchor.is_some_and(|a| !shown(a)) {
@@ -2619,7 +2676,7 @@ pub(crate) fn unhide_selection(t: &Tree, v: &mut View) -> Option<u32> {
         }
         return None;
     };
-    let row = shown_row(t, expanded, s);
+    let row = row(s);
     *selected = Some(row);
     *anchor = Some(row);
     multi.clear();
@@ -2842,14 +2899,22 @@ mod tests {
     fn shown_row_is_the_highest_collapsed_ancestor() {
         let t = tree();
         let id = |p: &str| t.resolve(p).unwrap();
-        let mut exp: FxHashSet<u32> = [t.root].into_iter().collect();
-        assert_eq!(shown_row(&t, &exp, id("a\\a1\\a1x")), id("a"));
-        assert_eq!(shown_row(&t, &exp, id("b")), id("b"));
-        exp.insert(id("a"));
-        assert_eq!(shown_row(&t, &exp, id("a\\a1\\a1x")), id("a\\a1"));
-        exp.insert(id("a\\a1"));
-        assert_eq!(shown_row(&t, &exp, id("a\\a1\\a1x")), id("a\\a1\\a1x"));
-        assert_eq!(shown_row(&t, &FxHashSet::default(), id("b\\b1")), t.root);
+        let mut v = View { expanded: [t.root].into_iter().collect(), ..Default::default() };
+        assert_eq!(shown_row(&t, &v, id("a\\a1\\a1x")), id("a"));
+        assert_eq!(shown_row(&t, &v, id("b")), id("b"));
+        v.expanded.insert(id("a"));
+        assert_eq!(shown_row(&t, &v, id("a\\a1\\a1x")), id("a\\a1"));
+        v.expanded.insert(id("a\\a1"));
+        assert_eq!(shown_row(&t, &v, id("a\\a1\\a1x")), id("a\\a1\\a1x"));
+        // a and b, folders under 4 MB, fold into one row of the root: it shows them until it opens
+        v.fold = crate::fold::Fold { min_dir: 4 << 20, max_files: 0 };
+        v.expanded.insert(id("b"));
+        assert_eq!(shown_row(&t, &v, id("b\\b1")), t.root);
+        v.folds_open.insert(t.root);
+        assert_eq!(shown_row(&t, &v, id("b\\b1")), id("b\\b1"));
+        assert_eq!(shown_row(&t, &v, id("a\\a1\\a1x")), id("a\\a1\\a1x"));
+        v.expanded.clear();
+        assert_eq!(shown_row(&t, &v, id("b\\b1")), t.root);
     }
 
     #[test]
