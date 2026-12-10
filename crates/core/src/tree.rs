@@ -1280,9 +1280,7 @@ impl Tree {
             }
             let s = cn.first_child as usize;
             let e = s + cn.child_count as usize;
-            for k in s..e {
-                stack.push(self.children[k]);
-            }
+            stack.extend_from_slice(&self.children[s..e]);
         }
         // Subtract from ancestors, up to the virtual disk file holding a
         // grafted filesystem: the file keeps its size until it is compacted.

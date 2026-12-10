@@ -263,10 +263,11 @@ impl StrataApp {
             ui.set_width(460.0);
             ui.label(egui::RichText::new("Keyboard and mouse").font(font_semi(17.0)).color(pal.text));
             ui.add_space(8.0);
-            let rows: [(&str, &str); 20] = [
+            let rows: [(&str, &str); 21] = [
                 ("F5", "rescan the drive (and look inside WSL again)"),
                 ("Shift+F5", "rescan only the selected items"),
                 ("Ctrl+F", "search; Enter jumps to the first match"),
+                ("Ctrl+L", "edit or copy the path in the address bar"),
                 ("↑ ↓  PgUp PgDn  Home End", "move in the tree or search results"),
                 ("→ ←", "expand / collapse, go to parent"),
                 ("*", "expand all folders within the selected one"),

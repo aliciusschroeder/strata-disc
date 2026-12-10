@@ -148,6 +148,9 @@ pub struct View {
     pub keep_top: Option<(u32, f32)>,
     /// What the last tree change could not put back yet (see `carry::Restore`).
     pub restore: Option<Box<crate::carry::Restore>>,
+    /// The location changed after the selection (Back, Forward, Up, a zoom):
+    /// the address bar shows the location until the selection changes again.
+    pub addr_loc: bool,
 }
 
 pub struct WslSlot {
@@ -967,4 +970,23 @@ mod tests {
         assert!(!es[0].kept_copy());
         assert_eq!(every_copy_goes(&es), [(0, "set 0".to_string())]);
     }
+}
+
+/// The address bar while its path is typed in.
+#[derive(Default)]
+pub struct AddrEdit {
+    /// The path is being edited (the bar is a text field).
+    pub editing: bool,
+    /// Start editing at the next frame (Ctrl+L).
+    pub start: bool,
+    /// Volume the edit belongs to.
+    pub vol: usize,
+    pub text: String,
+    /// The path the edit started from: unchanged, leaving the field changes nothing.
+    pub orig: String,
+    /// The bar was drawn this frame; an edit it no longer shows ends.
+    pub drawn: bool,
+    /// A click elsewhere ended the edit by going to its path: the actions
+    /// queued after that one in the same frame come from the click and are dropped.
+    pub swallow: Option<usize>,
 }
