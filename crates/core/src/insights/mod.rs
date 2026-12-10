@@ -2368,7 +2368,14 @@ impl<'a> Ctx<'a> {
             for &g in t.children(dir) {
                 let nd = t.node(g);
                 let name = t.name(g);
-                if !nd.is_dir() || nd.alloc < (1 << 30) || name.eq_ignore_ascii_case("Launcher") || name.eq_ignore_ascii_case("DirectXRedist") || self.excluded(g) {
+                // claimed: an engine (UE_5.x) has a card of its own
+                if !nd.is_dir()
+                    || nd.alloc < (1 << 30)
+                    || name.eq_ignore_ascii_case("Launcher")
+                    || name.eq_ignore_ascii_case("DirectXRedist")
+                    || self.claimed.contains(&g)
+                    || self.excluded(g)
+                {
                     continue;
                 }
                 let note = format!("files last changed {} · uninstall it in {how}", fmt::age(nd.mtime, now));
@@ -3031,12 +3038,25 @@ mod tests {
     fn unreal_engine_caches_are_recognized() {
         let (mut b, r) = win_tree();
         let local = mkdirs(&mut b, r, "Users/me/AppData/Local");
-        let common = mkdirs(&mut b, local, "UnrealEngine/Common");
+        let ue = dir(&mut b, local, "UnrealEngine");
+        let common = dir(&mut b, ue, "Common");
         let ddc = dir(&mut b, common, "DerivedDataCache");
         let d1 = mkdirs(&mut b, ddc, "0/1");
         file(&mut b, d1, "a.udd", 3000 * MB);
         let zen = mkdirs(&mut b, common, "Zen/Data");
         file(&mut b, zen, "cas.ucas", 2000 * MB);
+        // an installed engine's own writable folders: Intermediate is a cache, Saved holds settings
+        let ver = dir(&mut b, ue, "5.8");
+        let d6 = dir(&mut b, ver, "Intermediate");
+        file(&mut b, d6, "ShaderAutogen.ush", 120 * MB);
+        let d7 = dir(&mut b, ver, "Saved");
+        file(&mut b, d7, "EditorSettings.ini", 100 * MB);
+        // the launcher's engine install is no game
+        let epic = mkdirs(&mut b, r, "Program Files/Epic Games");
+        let d8 = dir(&mut b, epic, "UE_5.8");
+        file(&mut b, d8, "UnrealEditor.exe", 2048 * MB);
+        let d9 = dir(&mut b, epic, "SomeGame");
+        file(&mut b, d9, "Game.pak", 2048 * MB);
         // an engine built from source
         let src = mkdirs(&mut b, r, "src/UnrealEngine");
         file(&mut b, src, "GenerateProjectFiles.bat", 1);
@@ -3063,7 +3083,21 @@ mod tests {
         assert!(at("src\\UnrealEngine\\Engine\\DerivedDataCache").is_some());
         assert!(at("src\\UnrealEngine\\Engine\\Source").is_none());
         assert!(at("Epic\\UE_5.4\\Engine\\Intermediate").is_none());
-        assert_eq!(card.items.len(), 4);
+        let it = at("Users\\me\\AppData\\Local\\UnrealEngine\\5.8\\Intermediate").expect("engine intermediate files");
+        assert_eq!((it.label.as_str(), it.bytes), ("Unreal 5.8 intermediate files", 120 * MB));
+        assert!(at("Users\\me\\AppData\\Local\\UnrealEngine\\5.8\\Saved").is_none());
+        assert_eq!(card.items.len(), 5);
+        // the engine install has a card of its own, removed in the launcher, and is not listed as a game
+        let ue58 = t.resolve("Program Files\\Epic Games\\UE_5.8").unwrap();
+        let eng = a.insights.iter().find(|i| i.id == "game-engines").expect("game-engines card");
+        assert_eq!(eng.items.len(), 1);
+        assert_eq!((eng.items[0].node, eng.items[0].label.as_str(), eng.items[0].clean.clone()), (ue58, "UE_5.8", Clean::None));
+        let games = a.insights.iter().find(|i| i.id == "games").expect("games card");
+        assert_eq!(games.items.iter().map(|i| i.label.as_str()).collect::<Vec<_>>(), ["SomeGame"]);
+        // Unreal's files have a type
+        assert_eq!(crate::kind::kind_of_ext("udd"), crate::kind::Kind::Data);
+        assert_eq!(crate::kind::kind_of_ext("uasset"), crate::kind::Kind::Data);
+        assert_eq!(crate::kind::kind_of_ext("pch"), crate::kind::Kind::Binary);
         // "What is this?" explains the shared cache itself
         let e = explain(&t, t.resolve("Users\\me\\AppData\\Local\\UnrealEngine\\Common\\DerivedDataCache").unwrap(), &a).unwrap();
         assert_eq!(e.title, "Unreal shared DerivedDataCache");

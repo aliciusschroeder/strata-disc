@@ -4,7 +4,9 @@
 
 ### Fixed
 
-- Unreal Engine's shared derived data caches are recognized under Game engine caches: `%LOCALAPPDATA%\UnrealEngine\Common\DerivedDataCache` and the Zen server's store of UE 5.4 and later (`Common\Zen\Data`), as are `Engine\Intermediate` and `Engine\DerivedDataCache` of an engine built from source. Installed engines, which ship libraries in Intermediate, are left alone.
+- Unreal Engine's shared derived data caches are recognized under Game engine caches: `%LOCALAPPDATA%\UnrealEngine\Common\DerivedDataCache` and the Zen server's store of UE 5.4 and later (`Common\Zen\Data`), together often tens of GB, as are an installed engine's intermediate files (`%LOCALAPPDATA%\UnrealEngine\5.x\Intermediate`) and `Engine\Intermediate` and `Engine\DerivedDataCache` of an engine built from source. Installed engines, which ship libraries in Intermediate, are left alone.
+- Unreal Engine versions installed through the Epic Games Launcher (`Program Files\Epic Games\UE_5.x`) have a card of their own instead of being listed as installed games.
+- Unreal Engine's file types count as data (`.uasset`, `.umap`, `.uexp`, `.ubulk`, `.ucas`, `.utoc`, `.udd`, `.ddp`) and precompiled headers (`.pch`) as programs & libraries, instead of Other.
 
 ## [1.2.0] - 2026-10-21
 

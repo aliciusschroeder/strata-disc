@@ -159,6 +159,10 @@ pub static GROUPS: &[Group] = &[
       "Imported asset caches, Unreal's shared derived data caches and intermediate build files. Regenerated when the project is opened, which can take a while for large projects.",
       "Delete with the editor closed. For an engine built from source, run GenerateProjectFiles.bat again afterwards and rebuild the engine, which takes a long while.",
       None, true),
+    g("game-engines", "Installed game engines (Unreal Engine)", Category::Games, Safety::Review,
+      "Unreal Engine versions installed through the Epic Games Launcher. One takes 30-60 GB, more with optional content such as MetaHuman, target platforms and debug symbols.",
+      "Remove versions no project uses in the Epic Games Launcher (Unreal Engine › Library); the Options of a version there drop optional content you do not need. Projects open in a newer version after a conversion.",
+      None, false),
     g("misc-build", "Other build outputs", Category::DevArtifacts, Safety::Rebuild,
       "Build trees of Zig, Dart/Flutter, Swift, Elixir, Haskell, Terraform and similar tools.",
       "Delete; recreated by the next build or `init`.",
@@ -459,6 +463,11 @@ pub static LOCATIONS: &[LocRule] = &[
     loc("game-engine", "{local}\\UnrealEngine\\Common\\Zen\\Data", W, "Unreal Zen cache", Rebuild, Delete).about(
       "The store of Unreal Engine's Zen server (UE 5.4 and later), which keeps the shared derived data cache instead of DerivedDataCache: compiled shaders and processed assets of every project.",
       "Close every Unreal Editor and end zenserver.exe in Task Manager first, then delete. The next time a project opens, the editor compiles shaders and rebuilds the data it needs again."),
+    // an installed engine writes its intermediate files here, as its own folder is read-only
+    loc("game-engine", "{local}\\UnrealEngine\\*.*\\Intermediate", W, "Unreal {star} intermediate files", Rebuild, Delete).about(
+      "Intermediate files an installed Unreal Engine version writes outside its read-only install folder, such as generated shader and build files.",
+      "Delete with every Unreal Editor closed; the engine writes what it needs again. The Saved folder next to it holds your editor settings and stays."),
+    loc("game-engines", "{pf}\\Epic Games\\UE_*", W, "", Review, Clean::None),
     // GPU
     loc("gpu-caches", "{local}\\NVIDIA\\DXCache", W, "NVIDIA DirectX cache", Safe, Contents),
     loc("gpu-caches", "{local}\\NVIDIA\\GLCache", W, "NVIDIA OpenGL cache", Safe, Contents),
