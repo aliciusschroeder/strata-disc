@@ -223,9 +223,10 @@ const DIR_FLAGS: u32 = flags::ERROR | flags::MOUNT | flags::REPARSE | flags::CLO
 const DIR_EXAMPLES: u32 = flags::ERROR | flags::MOUNT;
 
 /// Whether insights of this category say what content is; large, old,
-/// downloaded, duplicated or growing data is picked by size or age instead.
+/// downloaded (installers too), duplicated or growing data is picked by size
+/// or age instead.
 fn identifying(c: Category) -> bool {
-    !matches!(c, Category::LargeFiles | Category::ColdData | Category::Downloads | Category::Duplicates | Category::Growth)
+    !matches!(c, Category::LargeFiles | Category::ColdData | Category::Downloads | Category::Installers | Category::Duplicates | Category::Growth)
 }
 
 fn group_identifies(group: &str) -> bool {

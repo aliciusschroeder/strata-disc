@@ -9,6 +9,7 @@
 ### Changed
 
 - The address bar shows the path of the selection: a click in the tree or a double-click on the treemap changes it, and a click on one of its folders selects that folder in the tree and zooms the treemap to it. After Back, Forward, Up or a zoom it shows where the treemap is, until the selection changes.
+- Installers have an insight category of their own: setup programs and packages in Downloads (.exe, .msi, .msix and the like) are listed on an "Installers in Downloads" card, and the Downloads card lists only archives and disk images. Disk images no longer count as installers.
 
 ### Fixed
 

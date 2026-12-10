@@ -40,6 +40,7 @@ pub enum Icon {
     Package,
     Box,
     Download,
+    Installer,
     Sidebar,
 }
 
@@ -310,6 +311,12 @@ pub fn paint(p: &Painter, rect: Rect, icon: Icon, color: Color32) {
             g.line(&[(12.0, 4.0), (12.0, 15.0)]);
             g.line(&[(7.5, 10.5), (12.0, 15.0), (16.5, 10.5)]);
             g.line(&[(5.0, 19.5), (19.0, 19.5)]);
+        }
+        Icon::Installer => {
+            // an arrow into an open box
+            g.line(&[(12.0, 3.0), (12.0, 13.0)]);
+            g.line(&[(8.5, 9.5), (12.0, 13.0), (15.5, 9.5)]);
+            g.line(&[(7.5, 10.5), (4.0, 10.5), (4.0, 19.5), (5.0, 20.5), (19.0, 20.5), (20.0, 19.5), (20.0, 10.5), (16.5, 10.5)]);
         }
     }
 }

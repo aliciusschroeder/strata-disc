@@ -42,6 +42,7 @@ pub enum Category {
     System,
     Wsl,
     Downloads,
+    Installers,
     Duplicates,
     ColdData,
     Growth,
@@ -60,6 +61,7 @@ impl Category {
             Category::System => "Windows",
             Category::Wsl => "WSL & Docker",
             Category::Downloads => "Downloads",
+            Category::Installers => "Installers",
             Category::Duplicates => "Duplicates",
             Category::ColdData => "Cold data",
             Category::Growth => "Growth",
@@ -2116,20 +2118,16 @@ impl<'a> Ctx<'a> {
         }
     }
 
+    /// Installers in Downloads get a card of their own; archives and disk
+    /// images there share the Downloads card.
     fn downloads(&mut self) {
         let t = self.t;
         let dl: Vec<(u32, Option<String>)> = self.resolve_template("{home}\\Downloads", Scope::Windows);
         if dl.is_empty() {
             return;
         }
-        let mut ins = self.mk(
-            "downloads-old",
-            "Installers, archives and disk images in Downloads".into(),
-            Category::Downloads,
-            Safety::Review,
-            kb::DOWNLOADS_WHAT,
-            "Installers can be downloaded again; archives often have an extracted copy next to them.",
-        );
+        let mut setups = self.mk("installers", "Installers in Downloads".into(), Category::Installers, Safety::Review, kb::INSTALLERS_WHAT, kb::INSTALLERS_HOW);
+        let mut ins = self.mk("downloads-old", "Archives and disk images in Downloads".into(), Category::Downloads, Safety::Review, kb::DOWNLOADS_WHAT, kb::DOWNLOADS_HOW);
         let cutoff = self.env.now.saturating_sub(30 * DAY);
         for (d, _) in dl {
             let names: FxHashSet<String> = t.children(d).iter().filter(|&&c| t.is_dir(c)).map(|&c| lower(t.name(c))).collect();
@@ -2146,30 +2144,36 @@ impl<'a> Ctx<'a> {
                     let k = t.kind(c);
                     let nm = t.name(c);
                     let ln = lower(nm);
-                    let installer = matches!(k, Kind::Installer | Kind::DiskImage) || ln.ends_with(".exe") || ln.ends_with(".msi");
+                    // setup programs are .exe files (Programs & libraries elsewhere)
+                    let installer = k == Kind::Installer || ln.ends_with(".exe");
                     let archive = k == Kind::Archive;
-                    if !(installer || archive) || nd.alloc < (8 << 20) || self.excluded(c) {
+                    if !(installer || archive || k == Kind::DiskImage) || nd.alloc < (8 << 20) || self.excluded(c) {
                         continue;
                     }
                     let stem = ln.rsplit_once('.').map(|x| x.0).unwrap_or(&ln).trim_end_matches(".tar").to_string();
                     let extracted = archive && names.contains(&stem);
                     let note = if extracted { format!("extracted copy exists · {}", fmt::age(nd.mtime, self.env.now)) } else { fmt::age(nd.mtime, self.env.now) };
                     let it = self.item(c, Clean::Delete, nm.to_string(), note, false);
-                    let _ = cutoff;
-                    ins.items.push(it);
+                    if installer {
+                        setups.items.push(it);
+                    } else {
+                        ins.items.push(it);
+                    }
                 }
             }
         }
-        if ins.items.is_empty() {
-            return;
+        for (mut card, one, many) in [(setups, "installer", "installers"), (ins, "file", "files")] {
+            if card.items.is_empty() {
+                continue;
+            }
+            card.items.sort_by(|a, b| b.bytes.cmp(&a.bytes));
+            card.items.truncate(200);
+            self.push_split(card, move |_, ins| {
+                ins.bytes = ins.items.iter().map(|i| i.bytes).sum();
+                let old = ins.items.iter().filter(|i| i.mtime < cutoff).count();
+                ins.summary = format!("{} · {} older than 30 days", fmt::count_of(ins.items.len() as u64, one, many), old);
+            });
         }
-        ins.items.sort_by(|a, b| b.bytes.cmp(&a.bytes));
-        ins.items.truncate(200);
-        self.push_split(ins, move |_, ins| {
-            ins.bytes = ins.items.iter().map(|i| i.bytes).sum();
-            let old = ins.items.iter().filter(|i| i.mtime < cutoff).count();
-            ins.summary = format!("{} · {} older than 30 days", fmt::count_of(ins.items.len() as u64, "file", "files"), old);
-        });
     }
 
     fn large_files(&mut self) {
@@ -3531,6 +3535,48 @@ mod tests {
         }
     }
 
+    #[test]
+    fn installers_have_a_card_of_their_own() {
+        let (mut b, r) = win_tree();
+        let dl = mkdirs(&mut b, r, "Users/me/Downloads");
+        file(&mut b, dl, "setup.exe", 50 * MB);
+        file(&mut b, dl, "tool.msi", 40 * MB);
+        file(&mut b, dl, "App.msix", 30 * MB);
+        file(&mut b, dl, "ubuntu-24.04.iso", 900 * MB);
+        file(&mut b, dl, "data.zip", 100 * MB);
+        dir(&mut b, dl, "data");
+        let sub = dir(&mut b, dl, "old");
+        file(&mut b, sub, "src.tar.gz", 20 * MB);
+        file(&mut b, sub, "portable.exe", 9 * MB);
+        // neither: not an installer, archive or disk image, or too small
+        file(&mut b, dl, "report.pdf", 60 * MB);
+        file(&mut b, dl, "tiny.exe", MB);
+        let t = b.finalize(TreeInfo { root_path: "C:\\".into(), ..Default::default() });
+        let a = analyze(&t, &env());
+        let card = |id: &str| a.insights.iter().find(|i| i.id == id).unwrap_or_else(|| panic!("{id} missing in {:?}", ids(&a)));
+        let labels = |i: &Insight| i.items.iter().map(|x| x.label.clone()).collect::<Vec<_>>();
+        let setups = card("installers");
+        assert_eq!((setups.category, setups.safety, setups.title.as_str()), (Category::Installers, Safety::Review, "Installers in Downloads"));
+        assert_eq!(labels(setups), ["setup.exe", "tool.msi", "App.msix", "portable.exe"]);
+        assert_eq!(setups.bytes, 129 * MB);
+        assert_eq!(setups.summary, "4 installers · 4 older than 30 days");
+        let rest = card("downloads-old");
+        assert_eq!((rest.category, rest.title.as_str()), (Category::Downloads, "Archives and disk images in Downloads"));
+        assert_eq!(labels(rest), ["ubuntu-24.04.iso", "data.zip", "src.tar.gz"]);
+        assert_eq!(rest.bytes, 1020 * MB);
+        assert_eq!(rest.summary, "3 files · 3 older than 30 days");
+        assert!(rest.items[1].note.starts_with("extracted copy exists"), "{}", rest.items[1].note);
+        assert!(!rest.what.contains("nstaller") && !rest.how.contains("nstaller"), "{} {}", rest.what, rest.how);
+        // only archives and disk images: no installers card
+        let (mut b, r) = win_tree();
+        let dl = mkdirs(&mut b, r, "Users/me/Downloads");
+        file(&mut b, dl, "win11.iso", 900 * MB);
+        let t = b.finalize(TreeInfo { root_path: "C:\\".into(), ..Default::default() });
+        let a = analyze(&t, &env());
+        assert!(a.insights.iter().any(|i| i.id == "downloads-old"), "{:?}", ids(&a));
+        assert!(!a.insights.iter().any(|i| i.id == "installers" || i.category == Category::Installers), "{:?}", ids(&a));
+    }
+
     /// Big Windows groups with small items next to them and small WSL shares, an
     /// old IDE cache, Downloads and Docker's disk (the reported case: Gradle items of
     /// 9.5 MB and 7.75 MB of Xet chunks showed with "Hide insights smaller than" at 64 MB).
@@ -3597,10 +3643,12 @@ mod tests {
         assert_eq!(g.items.iter().map(|i| t.name(i.node)).collect::<Vec<_>>(), ["build"]);
         assert_eq!(g.bytes, 900 * MB);
         // a special card's figures are those of the items left
-        let d = card(&sep, "downloads-old");
+        let d = card(&sep, "installers");
         assert_eq!(d.items.iter().map(|i| i.label.as_str()).collect::<Vec<_>>(), ["vs_installer.exe"]);
         assert_eq!(d.bytes, 200 * MB);
-        assert!(d.summary.starts_with("1 file "), "{}", d.summary);
+        assert!(d.summary.starts_with("1 installer "), "{}", d.summary);
+        // Downloads holds only installers: no archives and disk images card
+        assert!(!has(&sep, "downloads-old"));
         // Docker's disk without `docker system df`: the yield is unknown, so it counts by size
         assert!(sep.insights.iter().any(|i| i.id.starts_with("docker-disk:")));
         assert!(has(&sep, "large-files"));
@@ -3624,9 +3672,9 @@ mod tests {
             assert_eq!(items(&merged, id), Some(if id == "gradle-build" { 3 } else { 2 }), "{id}");
         }
         assert_eq!(items(&sep, "gradle-build"), Some(2));
-        let d = card(&sep, "downloads-old");
+        let d = card(&sep, "installers");
         assert_eq!((d.items.len(), d.bytes), (2, 230 * MB));
-        assert!(d.summary.starts_with("2 files "), "{}", d.summary);
+        assert!(d.summary.starts_with("2 installers "), "{}", d.summary);
         assert!(sep.insights.iter().any(|i| i.id == "gradle-build@wsl:Ubuntu" && i.bytes == 19 * MB / 2));
         assert!(merged.insights.iter().any(|i| i.id == "gradle-build" && i.how.ends_with(kb::WSL_SPACE_NOTE)));
         assert!(has(&sep, "jetbrains-old") && has(&merged, "jetbrains-old"));
