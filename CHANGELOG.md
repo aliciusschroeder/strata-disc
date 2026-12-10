@@ -1,10 +1,21 @@
 # Changelog
 
-## Unreleased
+## [Unreleased]
+
+### Added
+
+- The address bar can be edited: a click in the empty space after the path, or Ctrl+L, shows the whole path as text to copy or change. Enter or leaving the field goes to the path typed (a folder or file in this or another scanned drive; a path without a drive is taken from the drive shown), Esc puts it back. Ctrl+L does nothing while a dialog is open.
 
 ### Changed
 
+- The address bar shows the path of the selection: a click in the tree or a double-click on the treemap changes it, and a click on one of its folders selects that folder in the tree and zooms the treemap to it. After Back, Forward, Up or a zoom it shows where the treemap is, until the selection changes.
 - Installers have an insight category of their own: setup programs and packages in Downloads (.exe, .msi, .msix and the like) are listed on an "Installers in Downloads" card, and the Downloads card lists only archives and disk images. Disk images no longer count as installers.
+
+### Fixed
+
+- Unreal Engine's shared derived data caches are recognized under Game engine caches: `%LOCALAPPDATA%\UnrealEngine\Common\DerivedDataCache` and the Zen server's store of UE 5.4 and later (`Common\Zen\Data`), together often tens of GB, as are an installed engine's intermediate files (`%LOCALAPPDATA%\UnrealEngine\5.x\Intermediate`) and `Engine\Intermediate` and `Engine\DerivedDataCache` of an engine built from source. Installed engines, which ship libraries in Intermediate, are left alone.
+- Unreal Engine versions installed through the Epic Games Launcher (`Program Files\Epic Games\UE_5.x`) have a card of their own instead of being listed as installed games.
+- Unreal Engine's file types count as data (`.uasset`, `.umap`, `.uexp`, `.ubulk`, `.ucas`, `.utoc`, `.udd`, `.ddp`) and precompiled headers (`.pch`) as programs & libraries, instead of Other.
 
 ## [1.2.0] - 2026-10-21
 

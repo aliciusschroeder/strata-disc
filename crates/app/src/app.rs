@@ -152,6 +152,7 @@ pub struct StrataApp {
     /// Insight card to scroll into view on the next frame ("Show card").
     pub(crate) scroll_card: Option<String>,
     pub(crate) show_keys: bool,
+    pub(crate) addr: AddrEdit,
     pub(crate) window_fixed: bool,
     /// Volumes waiting to be scanned after the current one.
     pub(crate) scan_queue: Vec<usize>,
@@ -252,6 +253,7 @@ impl StrataApp {
             side_forced: None,
             scroll_card: None,
             show_keys: false,
+            addr: AddrEdit::default(),
             window_fixed: false,
             scan_queue: Vec::new(),
             hwnd,
@@ -1312,6 +1314,7 @@ impl StrataApp {
                         continue;
                     }
                     let v = &mut self.vols[vi].view;
+                    v.addr_loc = false;
                     if v.multi.is_empty() {
                         if let Some(s) = v.selected {
                             v.multi.insert(s);
@@ -1335,6 +1338,7 @@ impl StrataApp {
                     }
                     let v = &mut self.vols[vi].view;
                     v.selected = Some(n);
+                    v.addr_loc = false;
                 }
                 Act::Mark(vi, nodes, anchor) => {
                     let Some(t) = self.vols[vi].tree.clone() else { continue };
@@ -1353,6 +1357,7 @@ impl StrataApp {
                     if let Some(t) = self.vols[vi].tree.clone() {
                         let v = &mut self.vols[vi].view;
                         v.selected = Some(n);
+                        v.addr_loc = false;
                         v.multi.clear();
                         v.anchor = Some(n);
                         if reveal {
@@ -1380,6 +1385,7 @@ impl StrataApp {
                             v.back.push(old);
                             v.fwd.clear();
                             v.location = n;
+                            v.addr_loc = true;
                             // show the new location in the tree too
                             if t.ancestors(n).fold(v.expanded.insert(n), |grew, a| v.expanded.insert(a) | grew) {
                                 v.expand_gen += 1;
@@ -1401,6 +1407,7 @@ impl StrataApp {
                             v.back.push(old);
                             v.fwd.clear();
                             v.location = p;
+                            v.addr_loc = true;
                             self.nav_anim(vi, &t, old, p);
                         }
                     }
@@ -1418,6 +1425,7 @@ impl StrataApp {
                             v.back.push(cur);
                         }
                         v.location = b;
+                        v.addr_loc = true;
                         if let Some(t) = self.vols[vi].tree.clone() {
                             self.nav_anim(vi, &t, cur, b);
                         }
@@ -2531,8 +2539,13 @@ impl StrataApp {
     }
 
     fn shortcuts(&mut self, ctx: &egui::Context) {
-        let typing = ctx.memory(|m| m.focused().is_some());
-        let (ctrl_b, f1) = ctx.input(|i| (i.modifiers.command && i.key_pressed(egui::Key::B), i.key_pressed(egui::Key::F1)));
+        // the address bar's edit counts as typing also in the frame Esc took its focus
+        let typing = ctx.memory(|m| m.focused().is_some()) || self.addr.editing;
+        let (ctrl_b, f1, ctrl_l) =
+            ctx.input(|i| (i.modifiers.command && i.key_pressed(egui::Key::B), i.key_pressed(egui::Key::F1), i.modifiers.command && i.key_pressed(egui::Key::L)));
+        if ctrl_l && !typing && !self.modal_open() {
+            self.addr.start = true;
+        }
         if ctrl_b {
             self.toggle_side();
         }
@@ -2584,6 +2597,11 @@ impl StrataApp {
         if !typing {
             self.tree_keys(ctx);
         }
+    }
+
+    /// A dialog is up (cleanup plan, settings, keys, cleanup history).
+    fn modal_open(&self) -> bool {
+        self.plan.is_some() || self.show_settings || self.show_keys || self.cleanlog.open
     }
 
     fn check_theme(&mut self, ctx: &egui::Context) {
@@ -2763,10 +2781,16 @@ impl eframe::App for StrataApp {
                 self.settings.sidebar_w = sw;
             }
         }
+        self.addr.drawn = false;
         egui::CentralPanel::no_frame().show(ui, |ui| {
             ui.painter().rect_filled(ui.max_rect(), CornerRadius::ZERO, pal.bg);
             self.center(ui);
         });
+        // an edit the address bar no longer shows (the volume closed, its scan started over) ends
+        if !self.addr.drawn {
+            self.addr.editing = false;
+            self.addr.start = false;
+        }
         self.modals(&ctx);
         self.toasts_ui(&ctx);
         // folder dragged over the window
@@ -2776,6 +2800,9 @@ impl eframe::App for StrataApp {
             p.rect_filled(r, CornerRadius::ZERO, with_alpha(pal.bg, 0.82));
             p.rect_stroke(r.shrink(12.0), CornerRadius::same(14), Stroke::new(2.0, pal.accent), StrokeKind::Inside);
             p.text(r.center(), Align2::CENTER_CENTER, "Drop a folder to scan it", font_semi(20.0), pal.text);
+        }
+        if let Some(i) = self.addr.swallow.take() {
+            self.acts.truncate(i);
         }
         self.apply_acts();
         let busy = self.vols.iter().any(|v| v.scan.busy() || v.rescan.is_some() || v.analyzing || v.mutating || v.wsl.iter().any(|s| s.state.busy()))
