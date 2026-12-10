@@ -1,5 +1,11 @@
 # Changelog
 
+## Unreleased
+
+### Changed
+
+- Installers have an insight category of their own: setup programs and packages in Downloads (.exe, .msi, .msix and the like) are listed on an "Installers in Downloads" card, and the Downloads card lists only archives and disk images. Disk images no longer count as installers.
+
 ## [1.2.0] - 2026-10-21
 
 ### Added

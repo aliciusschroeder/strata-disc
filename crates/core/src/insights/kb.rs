@@ -996,7 +996,11 @@ pub const RUSTUP_WHAT: &str = "Each toolchain (stable, beta, dated nightlies, cr
 pub const RUSTUP_HOW: &str = "`rustup toolchain list` then `rustup toolchain uninstall <name>`. Old dated nightlies are preselected.";
 pub const VSCODE_SERVER_WHAT: &str = "Remote server builds installed into WSL by VS Code, Cursor or Windsurf: one folder per editor version.";
 pub const JETBRAINS_WHAT: &str = "Per-version caches, indexes and logs of JetBrains IDEs.";
-pub const DOWNLOADS_WHAT: &str = "Installers, archives and disk images accumulate in Downloads long after they were used.";
+pub const DOWNLOADS_WHAT: &str = "Archives and disk images accumulate in Downloads long after they were used.";
+pub const DOWNLOADS_HOW: &str = "Archives often have an extracted copy next to them; disk images can usually be downloaded again.";
+pub const INSTALLERS_WHAT: &str = "Setup programs and packages (.exe, .msi, .msix and the like) stay in Downloads after the program is installed.";
+pub const INSTALLERS_HOW: &str =
+    "An installed program does not need its installer, and most can be downloaded again, often in a newer version. Keep the ones you could not get again.";
 pub const COLD_WHAT: &str = "Large folders in your personal and project directories with no file modified in over a year.";
 pub const MODEL_FILE_WHAT: &str =
     "Neural network weights (safetensors, GGUF, PyTorch checkpoints, ONNX). Usually re-downloadable from where they came from, unless you trained them.";

@@ -29,6 +29,7 @@ fn cat_icon(c: Category) -> Icon {
         Category::System => Icon::Shield,
         Category::Wsl => Icon::Penguin,
         Category::Downloads => Icon::Download,
+        Category::Installers => Icon::Installer,
         Category::Duplicates => Icon::Copy,
         Category::ColdData => Icon::Clock,
         Category::Growth => Icon::History,
@@ -1076,7 +1077,8 @@ impl StrataApp {
         }
         // these finders pick by content, age or name anywhere, not in a known
         // location: deleting what they found gets the checks of a delete by hand
-        let anywhere = clean != Clean::Command && matches!(ins.category, Category::Duplicates | Category::ColdData | Category::Downloads | Category::LargeFiles);
+        let anywhere =
+            clean != Clean::Command && matches!(ins.category, Category::Duplicates | Category::ColdData | Category::Downloads | Category::Installers | Category::LargeFiles);
         if anywhere {
             if let Some(why) = self.refuse_reason(t, it.node) {
                 return Err(Some(why));
