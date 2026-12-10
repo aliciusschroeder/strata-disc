@@ -2,6 +2,14 @@
 
 ## [Unreleased]
 
+### Added
+
+- The address bar can be edited: a click in the empty space after the path, or Ctrl+L, shows the whole path as text to copy or change. Enter or leaving the field goes to the path typed (a folder or file in this or another scanned drive; a path without a drive is taken from the drive shown), Esc puts it back. Ctrl+L does nothing while a dialog is open.
+
+### Changed
+
+- The address bar shows the path of the selection: a click in the tree or a double-click on the treemap changes it, and a click on one of its folders selects that folder in the tree and zooms the treemap to it. After Back, Forward, Up or a zoom it shows where the treemap is, until the selection changes.
+
 ### Fixed
 
 - Unreal Engine's shared derived data caches are recognized under Game engine caches: `%LOCALAPPDATA%\UnrealEngine\Common\DerivedDataCache` and the Zen server's store of UE 5.4 and later (`Common\Zen\Data`), together often tens of GB, as are an installed engine's intermediate files (`%LOCALAPPDATA%\UnrealEngine\5.x\Intermediate`) and `Engine\Intermediate` and `Engine\DerivedDataCache` of an engine built from source. Installed engines, which ship libraries in Intermediate, are left alone.

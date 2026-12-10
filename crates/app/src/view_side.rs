@@ -2733,6 +2733,46 @@ mod tests {
     }
 
     #[test]
+    fn the_address_follows_what_changed_last() {
+        use crate::view_center::address_node;
+        let (mut app, t, _) = demo_app();
+        let steam = t.resolve("C:\\Program Files (x86)\\Steam").unwrap();
+        let apps = t.parent(steam).unwrap();
+        let addr = |app: &StrataApp| address_node(&t, &app.vols[0].view);
+        // a tree click: the selection
+        app.acts.push(Act::Select(0, steam, false));
+        app.apply_acts();
+        assert_eq!(addr(&app), steam);
+        // zoom into it (Enter), then up one level: the bar follows the location
+        app.acts.push(Act::Zoom(0, steam, None));
+        app.apply_acts();
+        assert_eq!(addr(&app), steam);
+        app.acts.push(Act::ZoomOut);
+        app.apply_acts();
+        assert_eq!((addr(&app), app.vols[0].view.selected), (apps, Some(steam)));
+        // Back and Forward too
+        app.acts.push(Act::Back);
+        app.apply_acts();
+        assert_eq!(addr(&app), steam);
+        app.acts.push(Act::Back);
+        app.apply_acts();
+        assert_eq!(addr(&app), t.root);
+        app.acts.push(Act::Forward);
+        app.apply_acts();
+        assert_eq!(addr(&app), steam);
+        // the next selection takes it back, also a Ctrl+click
+        let c = t.children(steam)[0];
+        app.acts.push(Act::Select(0, c, false));
+        app.apply_acts();
+        assert_eq!(addr(&app), c);
+        app.acts.push(Act::ZoomOut);
+        app.apply_acts();
+        app.acts.push(Act::MultiToggle(0, steam));
+        app.apply_acts();
+        assert_eq!(addr(&app), steam);
+    }
+
+    #[test]
     fn marking_insight_rows_keeps_the_selection_and_marks_them() {
         let (mut app, t, a) = demo_app();
         let ins = a.insights.iter().find(|i| i.items.len() >= 3 && i.items.iter().all(|it| t.node(it.node).flags & flags::VIRTUAL == 0)).unwrap();
