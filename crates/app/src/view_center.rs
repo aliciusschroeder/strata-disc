@@ -622,7 +622,7 @@ impl StrataApp {
         st.cursor.set_char_range(Some(egui::text::CCursorRange::select_all_str(&path)));
         st.store(ui.ctx(), id);
         ui.memory_mut(|m| m.request_focus(id));
-        self.addr = AddrEdit { editing: true, start: false, vol: vi, text: path.clone(), orig: path, drawn: true };
+        self.addr = AddrEdit { editing: true, vol: vi, text: path.clone(), orig: path, drawn: true, ..Default::default() };
     }
 
     /// The bar as a text field: Enter or leaving it goes to the path typed
@@ -647,7 +647,15 @@ impl StrataApp {
                 return;
             }
             match resolve_address(&self.vols, vi, &text) {
-                Some((v, n)) => self.go_to(v, n),
+                Some((v, n)) => {
+                    self.go_to(v, n);
+                    // a click elsewhere took the focus: it ends the edit and does nothing
+                    // more, or the tree or map drawn after the bar would act on it too
+                    // and leave the three showing different places
+                    if ui.input(|i| i.pointer.any_click()) {
+                        self.addr.swallow = Some(self.acts.len());
+                    }
+                }
                 None => self.toast(format!("{} is not in this scan", text.trim()), false),
             }
         }
@@ -2191,20 +2199,32 @@ fn loc_name(t: &Tree, n: u32) -> String {
     }
 }
 
-/// The node the address bar shows: the selection, else the location.
-fn address_node(t: &Tree, v: &View) -> u32 {
+/// The node the address bar shows: the location after Back, Forward, Up or
+/// a zoom, else the selection, else the location.
+pub(crate) fn address_node(t: &Tree, v: &View) -> u32 {
+    if v.addr_loc {
+        return v.location;
+    }
     v.selected.filter(|&n| (n as usize) < t.nodes.len() && t.node(n).flags & flags::DELETED == 0).unwrap_or(v.location)
 }
 
-/// The node a path typed in the address bar names: in volume `cur`, else in
-/// another scanned one. Quotes around it and spaces are ignored.
+/// The node a path typed in the address bar names: in volume `cur`, else,
+/// for an absolute path, in another scanned one (a relative path is taken
+/// from `cur`'s root only). Quotes around it and spaces are ignored.
 fn resolve_address(vols: &[Volume], cur: usize, text: &str) -> Option<(usize, u32)> {
     let p = text.trim().trim_matches('"').trim();
     if p.is_empty() {
         return None;
     }
-    let order = std::iter::once(cur).chain((0..vols.len()).filter(|&i| i != cur));
+    let others = if is_absolute(p) { vols.len() } else { 0 };
+    let order = std::iter::once(cur).chain((0..others).filter(|&i| i != cur));
     order.filter_map(|i| Some((i, vols.get(i)?.tree.as_ref()?))).find_map(|(i, t)| t.resolve(p).filter(|&n| t.node(n).flags & flags::DELETED == 0).map(|n| (i, n)))
+}
+
+/// A path that names its drive or share: "C:\\…", "\\\\server\\…", "//…" or "/…".
+fn is_absolute(p: &str) -> bool {
+    let b = p.as_bytes();
+    (b.len() >= 2 && b[0].is_ascii_alphabetic() && b[1] == b':') || p.starts_with(['\\', '/'])
 }
 
 /// Size on disk and file count of a location; a virtual disk counts the
@@ -2836,6 +2856,16 @@ mod tests {
     }
 
     #[test]
+    fn absolute_paths_name_their_drive_or_share() {
+        for p in ["C:\\", "c:", "D:\\x", "\\\\wsl.localhost\\Ubuntu", "//wsl$/Ubuntu", "/home/u", "\\x"] {
+            assert!(is_absolute(p), "{p:?}");
+        }
+        for p in ["Games", "a\\b", "a/b", ".\\x", "1:", ":x", "C"] {
+            assert!(!is_absolute(p), "{p:?}");
+        }
+    }
+
+    #[test]
     fn a_typed_address_resolves_in_this_scan_then_the_others() {
         let t = tree();
         let a1x = t.resolve("C:\\a\\a1\\a1x").unwrap();
@@ -2854,6 +2884,11 @@ mod tests {
         // another drive's path goes to that drive
         assert_eq!(resolve_address(&vols, 0, "D:\\games"), Some((1, games)));
         assert_eq!(resolve_address(&vols, 1, "C:\\a\\a2"), Some((0, a2)));
+        // a relative path is looked up in this scan only, never on another drive
+        assert_eq!(resolve_address(&vols, 0, "a\\a2"), Some((0, a2)));
+        assert_eq!(resolve_address(&vols, 0, "Games"), None);
+        assert_eq!(resolve_address(&vols, 1, "Games"), Some((1, games)));
+        assert_eq!(resolve_address(&vols, 1, "a"), None);
         for bad in ["", "   ", "\"\"", "C:\\nope", "E:\\a", "C:\\a\\a2\\deeper"] {
             assert_eq!(resolve_address(&vols, 0, bad), None, "{bad:?}");
         }
