@@ -1033,6 +1033,20 @@ impl StrataApp {
                     }
                 });
                 widgets::check_row(ui, &pal, &mut s.show_free, "Show free space in the treemap", 13.0);
+                section(ui, &pal, "Tree");
+                ui.horizontal(|ui| {
+                    widgets::check_row(ui, &pal, &mut s.tree_fold_dirs, "Fold folders smaller than", 13.0);
+                    ui.add_enabled(s.tree_fold_dirs, egui::DragValue::new(&mut s.tree_fold_dir_mb).range(0.01..=1_000_000.0).speed(0.1).max_decimals(2).suffix(" MB"));
+                });
+                ui.horizontal(|ui| {
+                    widgets::check_row(ui, &pal, &mut s.tree_fold_files, "Fold the files of a folder holding more than", 13.0);
+                    ui.add_enabled(s.tree_fold_files, egui::DragValue::new(&mut s.tree_fold_files_over).range(1..=1_000_000).suffix(" files"));
+                });
+                ui.label(
+                    egui::RichText::new("Folded items share one row per folder, \"N items\" with their total size, which opens like a folder. A selection inside opens it.")
+                        .font(font(11.5))
+                        .color(pal.text3),
+                );
                 section(ui, &pal, "Scanning");
                 widgets::check_row(ui, &pal, &mut s.scan_on_start, "Scan all fixed drives on startup", 13.0);
                 widgets::check_row(ui, &pal, &mut s.ask_admin, "Ask for administrator rights at startup (raw MFT scan, ~10× faster)", 13.0);

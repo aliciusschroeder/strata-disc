@@ -63,6 +63,8 @@ pub enum Act {
     Back,
     Forward,
     Toggle(usize, u32),
+    /// Open or close the folded row of a folder.
+    ToggleFold(usize, u32),
     SetVolume(usize),
     Rescan(usize),
     /// Scan only these places of a volume again (by path).
@@ -683,6 +685,7 @@ impl StrataApp {
                 v.view.anchor = None;
                 v.view.multi.clear();
                 v.view.expanded.clear();
+                v.view.folds_open.clear();
                 v.view.expanded.insert(tree.root);
                 v.view.back.clear();
                 v.view.fwd.clear();
@@ -1329,12 +1332,12 @@ impl StrataApp {
                 Act::MultiRange(vi, n) => {
                     let v = &mut self.vols[vi].view;
                     let a = v.anchor.or(v.selected).unwrap_or(n);
-                    let ia = v.rows.iter().position(|r| r.0 == a);
-                    let ib = v.rows.iter().position(|r| r.0 == n);
+                    let ia = v.row_of(a);
+                    let ib = v.row_of(n);
                     if let (Some(ia), Some(ib), Some(t)) = (ia, ib, self.vols[vi].tree.clone()) {
                         let (lo, hi) = if ia <= ib { (ia, ib) } else { (ib, ia) };
                         let v = &mut self.vols[vi].view;
-                        v.multi = v.rows[lo..=hi].iter().map(|r| r.0).filter(|&x| t.node(x).flags & flags::VIRTUAL == 0).collect();
+                        v.multi = v.rows[lo..=hi].iter().filter(|r| !r.fold).map(|r| r.n).filter(|&x| t.node(x).flags & flags::VIRTUAL == 0).collect();
                     }
                     let v = &mut self.vols[vi].view;
                     v.selected = Some(n);
@@ -1362,7 +1365,8 @@ impl StrataApp {
                         v.anchor = Some(n);
                         if reveal {
                             // rows are rebuilt only when a folder actually opened
-                            if t.ancestors(n).fold(false, |grew, x| v.expanded.insert(x) | grew) {
+                            let opened = crate::fold::open_to(&t, &mut v.folds_open, crate::fold::Fold::of(&self.settings), n);
+                            if t.ancestors(n).fold(opened, |grew, x| v.expanded.insert(x) | grew) {
                                 v.expand_gen += 1;
                             }
                             v.scroll_to = Some(n);
@@ -1387,7 +1391,8 @@ impl StrataApp {
                             v.location = n;
                             v.addr_loc = true;
                             // show the new location in the tree too
-                            if t.ancestors(n).fold(v.expanded.insert(n), |grew, a| v.expanded.insert(a) | grew) {
+                            let opened = crate::fold::open_to(&t, &mut v.folds_open, crate::fold::Fold::of(&self.settings), n);
+                            if t.ancestors(n).fold(v.expanded.insert(n) | opened, |grew, a| v.expanded.insert(a) | grew) {
                                 v.expand_gen += 1;
                             }
                             v.scroll_to = Some(n);
@@ -1436,6 +1441,15 @@ impl StrataApp {
                     v.expand_gen += 1;
                     if !v.expanded.remove(&n) {
                         v.expanded.insert(n);
+                    } else {
+                        self.unhide_selection(vi);
+                    }
+                }
+                Act::ToggleFold(vi, n) => {
+                    let v = &mut self.vols[vi].view;
+                    v.expand_gen += 1;
+                    if !v.folds_open.remove(&n) {
+                        v.folds_open.insert(n);
                     } else {
                         self.unhide_selection(vi);
                     }

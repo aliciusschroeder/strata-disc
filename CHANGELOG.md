@@ -5,6 +5,7 @@
 ### Added
 
 - The address bar can be edited: a click in the empty space after the path, or Ctrl+L, shows the whole path as text to copy or change. Enter or leaving the field goes to the path typed (a folder or file in this or another scanned drive; a path without a drive is taken from the drive shown), Esc puts it back. Ctrl+L does nothing while a dialog is open.
+- Tree table: Settings › Tree can fold folders smaller than a size, and the files of a folder holding more than a number of them, into one row per folder, "N items" with their total size, file count and newest date. It sorts among the other rows by the column sorted on (last by name) and opens like a folder; selecting something inside, from the treemap, search or an insight, opens it. Both are off by default.
 
 ### Changed
 

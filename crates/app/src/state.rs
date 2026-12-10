@@ -49,6 +49,12 @@ pub struct Settings {
     pub wsl_cards: WslCards,
     /// Reports replace user names in the paths they list.
     pub anonymize_reports: bool,
+    /// The tree table folds folders smaller than `tree_fold_dir_mb` into one row.
+    pub tree_fold_dirs: bool,
+    pub tree_fold_dir_mb: f64,
+    /// The tree table folds the files of a folder holding more than `tree_fold_files_over`.
+    pub tree_fold_files: bool,
+    pub tree_fold_files_over: u32,
 }
 
 impl Default for Settings {
@@ -74,6 +80,10 @@ impl Default for Settings {
             maximized: false,
             wsl_cards: WslCards::Separate,
             anonymize_reports: true,
+            tree_fold_dirs: false,
+            tree_fold_dir_mb: 1.0,
+            tree_fold_files: false,
+            tree_fold_files_over: 50,
         }
     }
 }
@@ -93,6 +103,13 @@ impl Settings {
         if let Ok(s) = serde_json::to_string_pretty(self) {
             let _ = std::fs::write(p, s);
         }
+    }
+}
+
+impl View {
+    /// The row of node `n`, if it has one.
+    pub fn row_of(&self, n: u32) -> Option<usize> {
+        self.rows.iter().position(|r| !r.fold && r.n == n)
     }
 }
 
@@ -126,8 +143,13 @@ pub struct View {
     pub expanded: FxHashSet<u32>,
     pub back: Vec<u32>,
     pub fwd: Vec<u32>,
-    pub rows: Vec<(u32, u16)>,
-    pub rows_key: (u64, u64, Sort, bool),
+    pub rows: Vec<crate::fold::Row>,
+    pub rows_key: (u64, u64, Sort, bool, crate::fold::Fold),
+    /// What the rows fold (from the settings), and the folders whose folded row is open.
+    pub fold: crate::fold::Fold,
+    pub folds_open: FxHashSet<u32>,
+    /// The folded rows' sums, by folder.
+    pub fold_sums: FxHashMap<u32, crate::fold::Sum>,
     pub expand_gen: u64,
     pub scroll_to: Option<u32>,
     pub sort: Sort,
