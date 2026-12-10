@@ -42,6 +42,7 @@ pub enum Category {
     System,
     Wsl,
     Downloads,
+    Installers,
     Duplicates,
     ColdData,
     Growth,
@@ -60,6 +61,7 @@ impl Category {
             Category::System => "Windows",
             Category::Wsl => "WSL & Docker",
             Category::Downloads => "Downloads",
+            Category::Installers => "Installers",
             Category::Duplicates => "Duplicates",
             Category::ColdData => "Cold data",
             Category::Growth => "Growth",
@@ -851,6 +853,7 @@ impl<'a> Ctx<'a> {
             Marker::SiblingOrChild(s, c) => self.has_sibling(dir, s) || self.has_child(dir, c),
             Marker::SiblingAndChild(s, c) => self.has_sibling(dir, s) && self.has_child(dir, c),
             Marker::Parent(n) => self.t.parent(dir).map(|p| n.iter().any(|x| self.t.name(p).eq_ignore_ascii_case(x))).unwrap_or(false),
+            Marker::ParentWithSibling(n, s) => self.t.parent(dir).map(|p| n.iter().any(|x| self.t.name(p).eq_ignore_ascii_case(x)) && self.has_sibling(p, s)).unwrap_or(false),
         }
     }
 
@@ -2115,20 +2118,16 @@ impl<'a> Ctx<'a> {
         }
     }
 
+    /// Installers in Downloads get a card of their own; archives and disk
+    /// images there share the Downloads card.
     fn downloads(&mut self) {
         let t = self.t;
         let dl: Vec<(u32, Option<String>)> = self.resolve_template("{home}\\Downloads", Scope::Windows);
         if dl.is_empty() {
             return;
         }
-        let mut ins = self.mk(
-            "downloads-old",
-            "Installers, archives and disk images in Downloads".into(),
-            Category::Downloads,
-            Safety::Review,
-            kb::DOWNLOADS_WHAT,
-            "Installers can be downloaded again; archives often have an extracted copy next to them.",
-        );
+        let mut setups = self.mk("installers", "Installers in Downloads".into(), Category::Installers, Safety::Review, kb::INSTALLERS_WHAT, kb::INSTALLERS_HOW);
+        let mut ins = self.mk("downloads-old", "Archives and disk images in Downloads".into(), Category::Downloads, Safety::Review, kb::DOWNLOADS_WHAT, kb::DOWNLOADS_HOW);
         let cutoff = self.env.now.saturating_sub(30 * DAY);
         for (d, _) in dl {
             let names: FxHashSet<String> = t.children(d).iter().filter(|&&c| t.is_dir(c)).map(|&c| lower(t.name(c))).collect();
@@ -2145,30 +2144,36 @@ impl<'a> Ctx<'a> {
                     let k = t.kind(c);
                     let nm = t.name(c);
                     let ln = lower(nm);
-                    let installer = matches!(k, Kind::Installer | Kind::DiskImage) || ln.ends_with(".exe") || ln.ends_with(".msi");
+                    // setup programs are .exe files (Programs & libraries elsewhere)
+                    let installer = k == Kind::Installer || ln.ends_with(".exe");
                     let archive = k == Kind::Archive;
-                    if !(installer || archive) || nd.alloc < (8 << 20) || self.excluded(c) {
+                    if !(installer || archive || k == Kind::DiskImage) || nd.alloc < (8 << 20) || self.excluded(c) {
                         continue;
                     }
                     let stem = ln.rsplit_once('.').map(|x| x.0).unwrap_or(&ln).trim_end_matches(".tar").to_string();
                     let extracted = archive && names.contains(&stem);
                     let note = if extracted { format!("extracted copy exists · {}", fmt::age(nd.mtime, self.env.now)) } else { fmt::age(nd.mtime, self.env.now) };
                     let it = self.item(c, Clean::Delete, nm.to_string(), note, false);
-                    let _ = cutoff;
-                    ins.items.push(it);
+                    if installer {
+                        setups.items.push(it);
+                    } else {
+                        ins.items.push(it);
+                    }
                 }
             }
         }
-        if ins.items.is_empty() {
-            return;
+        for (mut card, one, many) in [(setups, "installer", "installers"), (ins, "file", "files")] {
+            if card.items.is_empty() {
+                continue;
+            }
+            card.items.sort_by(|a, b| b.bytes.cmp(&a.bytes));
+            card.items.truncate(200);
+            self.push_split(card, move |_, ins| {
+                ins.bytes = ins.items.iter().map(|i| i.bytes).sum();
+                let old = ins.items.iter().filter(|i| i.mtime < cutoff).count();
+                ins.summary = format!("{} · {} older than 30 days", fmt::count_of(ins.items.len() as u64, one, many), old);
+            });
         }
-        ins.items.sort_by(|a, b| b.bytes.cmp(&a.bytes));
-        ins.items.truncate(200);
-        self.push_split(ins, move |_, ins| {
-            ins.bytes = ins.items.iter().map(|i| i.bytes).sum();
-            let old = ins.items.iter().filter(|i| i.mtime < cutoff).count();
-            ins.summary = format!("{} · {} older than 30 days", fmt::count_of(ins.items.len() as u64, "file", "files"), old);
-        });
     }
 
     fn large_files(&mut self) {
@@ -2367,7 +2372,14 @@ impl<'a> Ctx<'a> {
             for &g in t.children(dir) {
                 let nd = t.node(g);
                 let name = t.name(g);
-                if !nd.is_dir() || nd.alloc < (1 << 30) || name.eq_ignore_ascii_case("Launcher") || name.eq_ignore_ascii_case("DirectXRedist") || self.excluded(g) {
+                // claimed: an engine (UE_5.x) has a card of its own
+                if !nd.is_dir()
+                    || nd.alloc < (1 << 30)
+                    || name.eq_ignore_ascii_case("Launcher")
+                    || name.eq_ignore_ascii_case("DirectXRedist")
+                    || self.claimed.contains(&g)
+                    || self.excluded(g)
+                {
                     continue;
                 }
                 let note = format!("files last changed {} · uninstall it in {how}", fmt::age(nd.mtime, now));
@@ -3027,6 +3039,76 @@ mod tests {
     }
 
     #[test]
+    fn unreal_engine_caches_are_recognized() {
+        let (mut b, r) = win_tree();
+        let local = mkdirs(&mut b, r, "Users/me/AppData/Local");
+        let ue = dir(&mut b, local, "UnrealEngine");
+        let common = dir(&mut b, ue, "Common");
+        let ddc = dir(&mut b, common, "DerivedDataCache");
+        let d1 = mkdirs(&mut b, ddc, "0/1");
+        file(&mut b, d1, "a.udd", 3000 * MB);
+        let zen = mkdirs(&mut b, common, "Zen/Data");
+        file(&mut b, zen, "cas.ucas", 2000 * MB);
+        // an installed engine's own writable folders: Intermediate is a cache, Saved holds settings
+        let ver = dir(&mut b, ue, "5.8");
+        let d6 = dir(&mut b, ver, "Intermediate");
+        file(&mut b, d6, "ShaderAutogen.ush", 120 * MB);
+        let d7 = dir(&mut b, ver, "Saved");
+        file(&mut b, d7, "EditorSettings.ini", 100 * MB);
+        // the launcher's engine install is no game
+        let epic = mkdirs(&mut b, r, "Program Files/Epic Games");
+        let d8 = dir(&mut b, epic, "UE_5.8");
+        file(&mut b, d8, "UnrealEditor.exe", 2048 * MB);
+        let d9 = dir(&mut b, epic, "SomeGame");
+        file(&mut b, d9, "Game.pak", 2048 * MB);
+        // an engine built from source
+        let src = mkdirs(&mut b, r, "src/UnrealEngine");
+        file(&mut b, src, "GenerateProjectFiles.bat", 1);
+        let eng = dir(&mut b, src, "Engine");
+        let d2 = dir(&mut b, eng, "Intermediate");
+        file(&mut b, d2, "x.obj", 900 * MB);
+        let d3 = dir(&mut b, eng, "DerivedDataCache");
+        file(&mut b, d3, "y.udd", 400 * MB);
+        let d4 = dir(&mut b, eng, "Source");
+        file(&mut b, d4, "z.cpp", 10 * MB);
+        // an installed engine outside Program Files ships libraries in Intermediate
+        let inst = mkdirs(&mut b, r, "Epic/UE_5.4/Engine");
+        let d5 = dir(&mut b, inst, "Intermediate");
+        file(&mut b, d5, "lib.lib", 900 * MB);
+        let t = b.finalize(TreeInfo { root_path: "C:\\".into(), ..Default::default() });
+        let a = analyze(&t, &env());
+        let card = a.insights.iter().find(|i| i.id == "game-engine").expect("game-engine card");
+        let at = |p: &str| card.items.iter().find(|i| i.node == t.resolve(p).unwrap());
+        let it = at("Users\\me\\AppData\\Local\\UnrealEngine\\Common\\DerivedDataCache").expect("shared DDC");
+        assert_eq!((it.label.as_str(), it.clean.clone(), it.bytes), ("Unreal shared DerivedDataCache", Clean::Delete, 3000 * MB));
+        let it = at("Users\\me\\AppData\\Local\\UnrealEngine\\Common\\Zen\\Data").expect("Zen store");
+        assert_eq!((it.label.as_str(), it.bytes), ("Unreal Zen cache", 2000 * MB));
+        assert!(at("src\\UnrealEngine\\Engine\\Intermediate").is_some());
+        assert!(at("src\\UnrealEngine\\Engine\\DerivedDataCache").is_some());
+        assert!(at("src\\UnrealEngine\\Engine\\Source").is_none());
+        assert!(at("Epic\\UE_5.4\\Engine\\Intermediate").is_none());
+        let it = at("Users\\me\\AppData\\Local\\UnrealEngine\\5.8\\Intermediate").expect("engine intermediate files");
+        assert_eq!((it.label.as_str(), it.bytes), ("Unreal 5.8 intermediate files", 120 * MB));
+        assert!(at("Users\\me\\AppData\\Local\\UnrealEngine\\5.8\\Saved").is_none());
+        assert_eq!(card.items.len(), 5);
+        // the engine install has a card of its own, removed in the launcher, and is not listed as a game
+        let ue58 = t.resolve("Program Files\\Epic Games\\UE_5.8").unwrap();
+        let eng = a.insights.iter().find(|i| i.id == "game-engines").expect("game-engines card");
+        assert_eq!(eng.items.len(), 1);
+        assert_eq!((eng.items[0].node, eng.items[0].label.as_str(), eng.items[0].clean.clone()), (ue58, "UE_5.8", Clean::None));
+        let games = a.insights.iter().find(|i| i.id == "games").expect("games card");
+        assert_eq!(games.items.iter().map(|i| i.label.as_str()).collect::<Vec<_>>(), ["SomeGame"]);
+        // Unreal's files have a type
+        assert_eq!(crate::kind::kind_of_ext("udd"), crate::kind::Kind::Data);
+        assert_eq!(crate::kind::kind_of_ext("uasset"), crate::kind::Kind::Data);
+        assert_eq!(crate::kind::kind_of_ext("pch"), crate::kind::Kind::Binary);
+        // "What is this?" explains the shared cache itself
+        let e = explain(&t, t.resolve("Users\\me\\AppData\\Local\\UnrealEngine\\Common\\DerivedDataCache").unwrap(), &a).unwrap();
+        assert_eq!(e.title, "Unreal shared DerivedDataCache");
+        assert!(e.how.contains("Unreal Editor"));
+    }
+
+    #[test]
     fn browser_cache_items_name_their_browser() {
         let (mut b, r) = win_tree();
         let u = dir(&mut b, r, "Users");
@@ -3453,6 +3535,48 @@ mod tests {
         }
     }
 
+    #[test]
+    fn installers_have_a_card_of_their_own() {
+        let (mut b, r) = win_tree();
+        let dl = mkdirs(&mut b, r, "Users/me/Downloads");
+        file(&mut b, dl, "setup.exe", 50 * MB);
+        file(&mut b, dl, "tool.msi", 40 * MB);
+        file(&mut b, dl, "App.msix", 30 * MB);
+        file(&mut b, dl, "ubuntu-24.04.iso", 900 * MB);
+        file(&mut b, dl, "data.zip", 100 * MB);
+        dir(&mut b, dl, "data");
+        let sub = dir(&mut b, dl, "old");
+        file(&mut b, sub, "src.tar.gz", 20 * MB);
+        file(&mut b, sub, "portable.exe", 9 * MB);
+        // neither: not an installer, archive or disk image, or too small
+        file(&mut b, dl, "report.pdf", 60 * MB);
+        file(&mut b, dl, "tiny.exe", MB);
+        let t = b.finalize(TreeInfo { root_path: "C:\\".into(), ..Default::default() });
+        let a = analyze(&t, &env());
+        let card = |id: &str| a.insights.iter().find(|i| i.id == id).unwrap_or_else(|| panic!("{id} missing in {:?}", ids(&a)));
+        let labels = |i: &Insight| i.items.iter().map(|x| x.label.clone()).collect::<Vec<_>>();
+        let setups = card("installers");
+        assert_eq!((setups.category, setups.safety, setups.title.as_str()), (Category::Installers, Safety::Review, "Installers in Downloads"));
+        assert_eq!(labels(setups), ["setup.exe", "tool.msi", "App.msix", "portable.exe"]);
+        assert_eq!(setups.bytes, 129 * MB);
+        assert_eq!(setups.summary, "4 installers · 4 older than 30 days");
+        let rest = card("downloads-old");
+        assert_eq!((rest.category, rest.title.as_str()), (Category::Downloads, "Archives and disk images in Downloads"));
+        assert_eq!(labels(rest), ["ubuntu-24.04.iso", "data.zip", "src.tar.gz"]);
+        assert_eq!(rest.bytes, 1020 * MB);
+        assert_eq!(rest.summary, "3 files · 3 older than 30 days");
+        assert!(rest.items[1].note.starts_with("extracted copy exists"), "{}", rest.items[1].note);
+        assert!(!rest.what.contains("nstaller") && !rest.how.contains("nstaller"), "{} {}", rest.what, rest.how);
+        // only archives and disk images: no installers card
+        let (mut b, r) = win_tree();
+        let dl = mkdirs(&mut b, r, "Users/me/Downloads");
+        file(&mut b, dl, "win11.iso", 900 * MB);
+        let t = b.finalize(TreeInfo { root_path: "C:\\".into(), ..Default::default() });
+        let a = analyze(&t, &env());
+        assert!(a.insights.iter().any(|i| i.id == "downloads-old"), "{:?}", ids(&a));
+        assert!(!a.insights.iter().any(|i| i.id == "installers" || i.category == Category::Installers), "{:?}", ids(&a));
+    }
+
     /// Big Windows groups with small items next to them and small WSL shares, an
     /// old IDE cache, Downloads and Docker's disk (the reported case: Gradle items of
     /// 9.5 MB and 7.75 MB of Xet chunks showed with "Hide insights smaller than" at 64 MB).
@@ -3519,10 +3643,12 @@ mod tests {
         assert_eq!(g.items.iter().map(|i| t.name(i.node)).collect::<Vec<_>>(), ["build"]);
         assert_eq!(g.bytes, 900 * MB);
         // a special card's figures are those of the items left
-        let d = card(&sep, "downloads-old");
+        let d = card(&sep, "installers");
         assert_eq!(d.items.iter().map(|i| i.label.as_str()).collect::<Vec<_>>(), ["vs_installer.exe"]);
         assert_eq!(d.bytes, 200 * MB);
-        assert!(d.summary.starts_with("1 file "), "{}", d.summary);
+        assert!(d.summary.starts_with("1 installer "), "{}", d.summary);
+        // Downloads holds only installers: no archives and disk images card
+        assert!(!has(&sep, "downloads-old"));
         // Docker's disk without `docker system df`: the yield is unknown, so it counts by size
         assert!(sep.insights.iter().any(|i| i.id.starts_with("docker-disk:")));
         assert!(has(&sep, "large-files"));
@@ -3546,9 +3672,9 @@ mod tests {
             assert_eq!(items(&merged, id), Some(if id == "gradle-build" { 3 } else { 2 }), "{id}");
         }
         assert_eq!(items(&sep, "gradle-build"), Some(2));
-        let d = card(&sep, "downloads-old");
+        let d = card(&sep, "installers");
         assert_eq!((d.items.len(), d.bytes), (2, 230 * MB));
-        assert!(d.summary.starts_with("2 files "), "{}", d.summary);
+        assert!(d.summary.starts_with("2 installers "), "{}", d.summary);
         assert!(sep.insights.iter().any(|i| i.id == "gradle-build@wsl:Ubuntu" && i.bytes == 19 * MB / 2));
         assert!(merged.insights.iter().any(|i| i.id == "gradle-build" && i.how.ends_with(kb::WSL_SPACE_NOTE)));
         assert!(has(&sep, "jetbrains-old") && has(&merged, "jetbrains-old"));

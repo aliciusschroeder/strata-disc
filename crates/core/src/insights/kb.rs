@@ -17,6 +17,8 @@ pub enum Marker {
     SiblingOrChild(&'static [&'static str], &'static [&'static str]),
     /// A sibling from the first list and a child from the second.
     SiblingAndChild(&'static [&'static str], &'static [&'static str]),
+    /// A parent named from the first list, next to a sibling from the second.
+    ParentWithSibling(&'static [&'static str], &'static [&'static str]),
     Parent(&'static [&'static str]),
 }
 
@@ -153,10 +155,14 @@ pub static GROUPS: &[Group] = &[
       "Compiled classes and packaged jars next to pom.xml.",
       "`mvn clean` or delete.",
       None, true),
-    g("game-engine", "Game engine caches (Unity Library, Unreal Intermediate/DerivedDataCache)", Category::DevArtifacts, Safety::Rebuild,
-      "Imported asset caches and intermediate build files. Regenerated when the project is opened, which can take a while for large projects.",
-      "Delete with the editor closed.",
+    g("game-engine", "Game engine caches (Unity Library, Unreal DerivedDataCache/Intermediate)", Category::DevArtifacts, Safety::Rebuild,
+      "Imported asset caches, Unreal's shared derived data caches and intermediate build files. Regenerated when the project is opened, which can take a while for large projects.",
+      "Delete with the editor closed. For an engine built from source, run GenerateProjectFiles.bat again afterwards and rebuild the engine, which takes a long while.",
       None, true),
+    g("game-engines", "Installed game engines (Unreal Engine)", Category::Games, Safety::Review,
+      "Unreal Engine versions installed through the Epic Games Launcher. One takes 30-60 GB, more with optional content such as MetaHuman, target platforms and debug symbols.",
+      "Remove versions no project uses in the Epic Games Launcher (Unreal Engine › Library); the Options of a version there drop optional content you do not need. Projects open in a newer version after a conversion.",
+      None, false),
     g("misc-build", "Other build outputs", Category::DevArtifacts, Safety::Rebuild,
       "Build trees of Zig, Dart/Flutter, Swift, Elixir, Haskell, Terraform and similar tools.",
       "Delete; recreated by the next build or `init`.",
@@ -450,6 +456,18 @@ pub static LOCATIONS: &[LocRule] = &[
     loc("browser-caches", "{roaming}\\Opera Software\\*\\Cache", W, "{star} › HTTP cache", Safe, Delete),
     loc("browser-caches", "{local}\\Mozilla\\Firefox\\Profiles\\*\\cache2", W, "Firefox › {star} › HTTP cache", Safe, Delete),
 
+    // Unreal Engine: the derived data (cooked shaders, textures, meshes) every project shares
+    loc("game-engine", "{local}\\UnrealEngine\\Common\\DerivedDataCache", W, "Unreal shared DerivedDataCache", Rebuild, Delete).about(
+      "Unreal Engine's local derived data cache, shared by every project and engine version: compiled shaders and processed textures, meshes and animations. It is never trimmed and easily grows to tens of GB.",
+      "Delete with every Unreal Editor closed. The next time a project opens, the editor compiles shaders and rebuilds the data it needs again, which can take a long while."),
+    loc("game-engine", "{local}\\UnrealEngine\\Common\\Zen\\Data", W, "Unreal Zen cache", Rebuild, Delete).about(
+      "The store of Unreal Engine's Zen server (UE 5.4 and later), which keeps the shared derived data cache instead of DerivedDataCache: compiled shaders and processed assets of every project.",
+      "Close every Unreal Editor and end zenserver.exe in Task Manager first, then delete. The next time a project opens, the editor compiles shaders and rebuilds the data it needs again."),
+    // an installed engine writes its intermediate files here, as its own folder is read-only
+    loc("game-engine", "{local}\\UnrealEngine\\*.*\\Intermediate", W, "Unreal {star} intermediate files", Rebuild, Delete).about(
+      "Intermediate files an installed Unreal Engine version writes outside its read-only install folder, such as generated shader and build files.",
+      "Delete with every Unreal Editor closed; the engine writes what it needs again. The Saved folder next to it holds your editor settings and stays."),
+    loc("game-engines", "{pf}\\Epic Games\\UE_*", W, "", Review, Clean::None),
     // GPU
     loc("gpu-caches", "{local}\\NVIDIA\\DXCache", W, "NVIDIA DirectX cache", Safe, Contents),
     loc("gpu-caches", "{local}\\NVIDIA\\GLCache", W, "NVIDIA OpenGL cache", Safe, Contents),
@@ -724,6 +742,17 @@ pub static NAMES: &[NameRule] = &[
         project: true,
         min_item: 16 << 20,
     },
+    // an engine built from source (UnrealEngine\Engine next to GenerateProjectFiles.bat);
+    // installed engines have no such file and ship libraries in Intermediate
+    NameRule {
+        group: "game-engine",
+        names: &["intermediate", "deriveddatacache"],
+        marker: Marker::ParentWithSibling(&["Engine"], &["GenerateProjectFiles.bat"]),
+        safety: Rebuild,
+        clean: Delete,
+        project: false,
+        min_item: 16 << 20,
+    },
     NameRule {
         group: "misc-build",
         names: &[".zig-cache", "zig-cache", "zig-out"],
@@ -996,7 +1025,11 @@ pub const RUSTUP_WHAT: &str = "Each toolchain (stable, beta, dated nightlies, cr
 pub const RUSTUP_HOW: &str = "`rustup toolchain list` then `rustup toolchain uninstall <name>`. Old dated nightlies are preselected.";
 pub const VSCODE_SERVER_WHAT: &str = "Remote server builds installed into WSL by VS Code, Cursor or Windsurf: one folder per editor version.";
 pub const JETBRAINS_WHAT: &str = "Per-version caches, indexes and logs of JetBrains IDEs.";
-pub const DOWNLOADS_WHAT: &str = "Installers, archives and disk images accumulate in Downloads long after they were used.";
+pub const DOWNLOADS_WHAT: &str = "Archives and disk images accumulate in Downloads long after they were used.";
+pub const DOWNLOADS_HOW: &str = "Archives often have an extracted copy next to them; disk images can usually be downloaded again.";
+pub const INSTALLERS_WHAT: &str = "Setup programs and packages (.exe, .msi, .msix and the like) stay in Downloads after the program is installed.";
+pub const INSTALLERS_HOW: &str =
+    "An installed program does not need its installer, and most can be downloaded again, often in a newer version. Keep the ones you could not get again.";
 pub const COLD_WHAT: &str = "Large folders in your personal and project directories with no file modified in over a year.";
 pub const MODEL_FILE_WHAT: &str =
     "Neural network weights (safetensors, GGUF, PyTorch checkpoints, ONNX). Usually re-downloadable from where they came from, unless you trained them.";
