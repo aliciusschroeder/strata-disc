@@ -2132,15 +2132,21 @@ impl StrataApp {
         let t_now = ui.input(|i| i.time);
         let limit = rect.max.x - (240.0 + 3.0 * 34.0 + 30.0) - 40.0;
         let mut overflow: Vec<(String, Act)> = Vec::new();
+        let chip = |ui: &Ui, v: &Volume| {
+            let name = if v.kind == VolKind::Drive { format!("{}  {}", v.name, v.title) } else { v.title.clone() };
+            let tw = ui.fonts_mut(|f| f.layout_no_wrap(name.clone(), font_semi(12.5), Color32::PLACEHOLDER).size().x);
+            (name, (tw + 64.0).clamp(120.0, 200.0))
+        };
+        // the tab on screen always shows: the ones before it leave it room
+        let cur_w = self.vols.get(self.cur).map(|v| chip(ui, v).1 + 6.0).unwrap_or(0.0);
         for i in 0..self.vols.len() {
             if self.vols[i].hidden {
                 continue;
             }
             let v = &self.vols[i];
-            let name = if v.kind == VolKind::Drive { format!("{}  {}", v.name, v.title) } else { v.title.clone() };
-            let tw = ui.fonts_mut(|f| f.layout_no_wrap(name.clone(), font_semi(12.5), Color32::PLACEHOLDER).size().x);
-            let chip_w = (tw + 64.0).clamp(120.0, 200.0);
-            if x + chip_w > limit && i != self.cur {
+            let (name, chip_w) = chip(ui, v);
+            let room = if i < self.cur { cur_w } else { 0.0 };
+            if x + chip_w + room > limit && i != self.cur {
                 overflow.push((name, Act::SetVolume(i)));
                 continue;
             }
