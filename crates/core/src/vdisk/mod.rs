@@ -85,16 +85,16 @@ impl Source for FileSource {
     fn read_at(&self, offset: u64, buf: &mut [u8]) -> io::Result<()> {
         let mut done = 0;
         while done < buf.len() {
+            // an offset no file reaches (a damaged image names any) is past the end
+            let Some(at) = offset.checked_add(done as u64).filter(|&at| at < self.len) else { break };
             #[cfg(unix)]
-            let n = std::os::unix::fs::FileExt::read_at(&self.file, &mut buf[done..], offset + done as u64);
+            let n = std::os::unix::fs::FileExt::read_at(&self.file, &mut buf[done..], at);
             #[cfg(windows)]
-            let n = std::os::windows::fs::FileExt::seek_read(&self.file, &mut buf[done..], offset + done as u64);
+            let n = std::os::windows::fs::FileExt::seek_read(&self.file, &mut buf[done..], at);
             match n {
                 Ok(0) => break,
                 Ok(n) => done += n,
                 Err(e) if e.kind() == io::ErrorKind::Interrupted => {}
-                // reading at or past the end of a file is an error on Windows
-                Err(_) if offset + done as u64 >= self.len => break,
                 Err(e) => return Err(e),
             }
         }
@@ -109,7 +109,7 @@ impl Source for FileSource {
 
 impl Source for Vec<u8> {
     fn read_at(&self, offset: u64, buf: &mut [u8]) -> io::Result<()> {
-        let have = (self.len() as u64).saturating_sub(offset).min(buf.len() as u64) as usize;
+        let have = (Vec::len(self) as u64).saturating_sub(offset).min(buf.len() as u64) as usize;
         if have > 0 {
             buf[..have].copy_from_slice(&self[offset as usize..offset as usize + have]);
         }
@@ -159,7 +159,7 @@ impl Disk for Raw {
     fn read_at(&self, offset: u64, buf: &mut [u8]) -> io::Result<()> {
         let have = self.size.saturating_sub(offset).min(buf.len() as u64) as usize;
         if have > 0 {
-            self.src.read_at(self.start + offset, &mut buf[..have])?;
+            self.src.read_at(self.start.saturating_add(offset), &mut buf[..have])?;
         }
         buf[have..].fill(0);
         Ok(())
@@ -190,7 +190,12 @@ pub(crate) fn open_chained(path: &Path, depth: usize) -> Result<Image, Error> {
     if depth > MAX_CHAIN {
         return Err(invalid("the image's chain of parents does not end"));
     }
-    let src = FileSource::open(path)?;
+    open_source(path, Box::new(FileSource::open(path)?), depth)
+}
+
+/// Opens the image whose bytes `src` holds; `path` is where it is (its name
+/// says what it may be, and its folder is where its other files are).
+pub(crate) fn open_source(path: &Path, src: Box<dyn Source>, depth: usize) -> Result<Image, Error> {
     let mut head = [0u8; 512];
     src.read_at(0, &mut head).map_err(|e| Error::Io(path.to_path_buf(), e))?;
     let named = |ext: &str| path.extension().is_some_and(|e| e.eq_ignore_ascii_case(ext));
@@ -201,7 +206,7 @@ pub(crate) fn open_chained(path: &Path, depth: usize) -> Result<Image, Error> {
         return vmdk::open(path, src, depth);
     }
     let what = match &head {
-        h if &h[..8] == b"conectix" || footer_is(&src, b"conectix") => "a VHD image (the older format); only VHDX is read",
+        h if &h[..8] == b"conectix" || footer_is(&*src, b"conectix") => "a VHD image (the older format); only VHDX is read",
         h if &h[..4] == b"QFI\xfb" => "a QCOW image; only VHDX and VMDK are read",
         h if h[..40].starts_with(b"<<< ") && &h[64..68] == b"\x7f\x10\xda\xbe" => "a VirtualBox VDI image; only VHDX and VMDK are read",
         _ if named("vhdx") || named("avhdx") => "not a VHDX image: its signature is missing",
@@ -226,7 +231,7 @@ impl Slice<'_> {
     pub fn read(&self, offset: u64, buf: &mut [u8]) -> io::Result<()> {
         let have = self.len.saturating_sub(offset).min(buf.len() as u64) as usize;
         if have > 0 {
-            self.disk.read_at(self.start + offset, &mut buf[..have])?;
+            self.disk.read_at(self.start.saturating_add(offset), &mut buf[..have])?;
         }
         buf[have..].fill(0);
         Ok(())

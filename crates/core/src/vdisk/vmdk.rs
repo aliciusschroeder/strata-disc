@@ -173,7 +173,7 @@ impl Sparse {
             return Err(invalid("the VMDK image's header is damaged: its size cannot be"));
         }
         let mut raw = vec![0u8; tables as usize * 4];
-        src.read_at(head.gd * SECTOR, &mut raw).map_err(io_err)?;
+        src.read_at(head.gd.saturating_mul(SECTOR), &mut raw).map_err(io_err)?;
         let directory = raw.as_chunks::<4>().0.iter().map(|c| u32::from_le_bytes(*c)).collect();
         let s = Sparse {
             src,
@@ -295,7 +295,7 @@ impl Disk for Vmdk {
             let n = ((e.len - in_extent) as usize).min(buf.len() - done);
             let dst = &mut buf[done..done + n];
             match &e.data {
-                Data::Flat(src, at) => src.read_at(at + in_extent, dst)?,
+                Data::Flat(src, at) => src.read_at(at.saturating_add(in_extent), dst)?,
                 Data::Zero => dst.fill(0),
                 Data::Sparse(s) => {
                     let grain_bytes = s.grain * SECTOR;
@@ -343,17 +343,17 @@ fn descriptor_text(src: &dyn Source) -> Option<String> {
     is_descriptor(&raw).then(|| String::from_utf8_lossy(&raw).into_owned())
 }
 
-pub(crate) fn open(path: &Path, src: FileSource, depth: usize) -> Result<Image, Error> {
+pub(crate) fn open(path: &Path, src: Box<dyn Source>, depth: usize) -> Result<Image, Error> {
     let io_err = |e| Error::Io(path.to_path_buf(), e);
     let dir = path.parent().unwrap_or(Path::new("."));
     let name = base_name(&path.to_string_lossy()).to_string();
     let mut head = [0u8; 512];
     src.read_at(0, &mut head).map_err(io_err)?;
-    let text = descriptor_text(&src);
+    let text = descriptor_text(&*src);
     // the descriptor inside a sparse file (the pieces of a split disk have room for one, left empty)
     let inside = sparse_header(&head).filter(|h| h.desc_offset != 0).map(|h| {
         let mut text = vec![0u8; (h.desc_sectors.min(MAX_DESCRIPTOR / SECTOR) * SECTOR) as usize];
-        src.read_at(h.desc_offset * SECTOR, &mut text).map_err(io_err)?;
+        src.read_at(h.desc_offset.saturating_mul(SECTOR), &mut text).map_err(io_err)?;
         let end = text.iter().position(|&b| b == 0).unwrap_or(text.len());
         Ok(parse_descriptor(&String::from_utf8_lossy(&text[..end])))
     });
@@ -379,7 +379,7 @@ pub(crate) fn open(path: &Path, src: FileSource, depth: usize) -> Result<Image, 
             return Err(invalid(format!("{name} lists no extents: it is not a VMDK descriptor Strata can read")));
         }
         for line in &desc.extents {
-            let len = line.sectors * SECTOR;
+            let len = line.sectors.saturating_mul(SECTOR);
             let file = || line.file.as_deref().map(|f| join_path(dir, f)).ok_or_else(|| invalid(format!("{name} has an extent without a file")));
             let data = match line.kind.as_str() {
                 _ if !line.readable => Data::Zero,
@@ -388,7 +388,7 @@ pub(crate) fn open(path: &Path, src: FileSource, depth: usize) -> Result<Image, 
                     let p = file()?;
                     let s = FileSource::open(&p)?;
                     files.push(p);
-                    Data::Flat(Box::new(s), line.offset * SECTOR)
+                    Data::Flat(Box::new(s), line.offset.saturating_mul(SECTOR))
                 }
                 "SPARSE" => {
                     let p = file()?;
@@ -401,13 +401,13 @@ pub(crate) fn open(path: &Path, src: FileSource, depth: usize) -> Result<Image, 
                 other => return Err(unsupported(format!("a VMDK with an extent of type {other}, which is not read yet"))),
             };
             extents.push(Extent { start: size, len, data });
-            size += len;
+            size = size.checked_add(len).ok_or_else(|| invalid(format!("{name} describes a disk larger than a disk can be")))?;
         }
     } else if head.starts_with(SPARSE_MAGIC) {
         // a monolithic sparse file: the extent, with the descriptor inside
-        let (s, h) = Sparse::open(Box::new(src), path)?;
+        let (s, h) = Sparse::open(src, path)?;
         desc = inside.unwrap_or_default();
-        size = h.capacity * SECTOR;
+        size = h.capacity.saturating_mul(SECTOR);
         extents.push(Extent { start: 0, len: size, data: Data::Sparse(s) });
     } else if head.starts_with(COWD_MAGIC) || le64(&head, 0) == SESPARSE_MAGIC {
         return Err(unsupported("an ESXi snapshot (vmfsSparse, seSparse); these are not read yet"));
@@ -415,7 +415,7 @@ pub(crate) fn open(path: &Path, src: FileSource, depth: usize) -> Result<Image, 
         // the data file of an ESXi disk whose descriptor is gone: it is the disk
         desc = Descriptor { create_type: "vmfs".into(), ..Default::default() };
         size = src.len();
-        extents.push(Extent { start: 0, len: size, data: Data::Flat(Box::new(src), 0) });
+        extents.push(Extent { start: 0, len: size, data: Data::Flat(src, 0) });
     } else {
         return Err(invalid(format!("{name} is not a VMDK image: it is neither a descriptor nor a sparse extent")));
     }

@@ -934,8 +934,9 @@ impl Tree {
             if nd.flags & flags::LINK_DUP != 0 {
                 continue;
             }
-            pn.size += nd.size;
-            pn.alloc += nd.alloc;
+            // (a damaged volume can claim sizes no disk has: the totals stop at the top, they do not wrap)
+            pn.size = pn.size.saturating_add(nd.size);
+            pn.alloc = pn.alloc.saturating_add(nd.alloc);
         }
     }
 
@@ -1126,8 +1127,8 @@ impl Tree {
             let mut cur = Some(parent);
             while let Some(c) = cur {
                 let cn = &mut self.nodes[c as usize];
-                cn.size += size;
-                cn.alloc += alloc;
+                cn.size = cn.size.saturating_add(size);
+                cn.alloc = cn.alloc.saturating_add(alloc);
                 cur = self.parent(c);
             }
         }

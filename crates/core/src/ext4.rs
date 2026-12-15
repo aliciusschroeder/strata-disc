@@ -40,6 +40,10 @@ const S_IFREG: u16 = 0x8000;
 const S_IFLNK: u16 = 0xA000;
 
 const EXTENT_MAGIC: u16 = 0xF30A;
+/// No directory is larger than this; one that says so is damaged, and is read this far.
+const MAX_DIR_BYTES: u64 = 2 << 30;
+/// Blocks of an extent tree read for one file before it counts as damaged.
+const MAX_TREE_BLOCKS: u32 = 1 << 16;
 /// Inode tables are read this much at a time: entries of one directory mostly have inodes side by side.
 const TABLE_CHUNK: u64 = 64 << 10;
 
@@ -108,7 +112,9 @@ impl<'a> Ext<'a> {
         if blocks_per_group == 0 || inodes_per_group == 0 || !(128..=block as usize).contains(&inode_size) || blocks <= first_block || !(32..=1024).contains(&desc_size) {
             return Err(bad("ext volume with a damaged superblock"));
         }
-        let groups = (blocks - first_block).div_ceil(blocks_per_group);
+        // no more groups than start inside the volume, whatever the superblock says
+        let fit = (vol.len / block).div_ceil(blocks_per_group).max(1);
+        let groups = (blocks - first_block).div_ceil(blocks_per_group).min(fit);
         if groups > (1 << 24) {
             return Err(bad("ext volume with a damaged superblock"));
         }
@@ -143,7 +149,7 @@ impl<'a> Ext<'a> {
                 let g = n * per_block;
                 first_block + g * blocks_per_group + has_super(g) as u64
             };
-            vol.read(at * block, &mut buf)?;
+            vol.read(at.saturating_mul(block), &mut buf)?;
             for d in buf.chunks_exact(desc_size).take((groups - n * per_block).min(per_block) as usize) {
                 let big = desc_size >= 64;
                 tables.push(le32(d, 0x08) as u64 | if big { (le32(d, 0x28) as u64) << 32 } else { 0 });
@@ -163,8 +169,8 @@ impl<'a> Ext<'a> {
             tables,
             filetype: incompat & INCOMPAT_FILETYPE != 0,
             huge_file: ro & RO_HUGE_FILE != 0,
-            total_bytes: blocks * block,
-            free_bytes: (free * cluster).min(blocks * block),
+            total_bytes: blocks.saturating_mul(block),
+            free_bytes: free.saturating_mul(cluster).min(blocks.saturating_mul(block)),
             label,
             seen: Mutex::new(FxHashSet::default()),
         })
@@ -176,7 +182,7 @@ impl<'a> Ext<'a> {
         }
         let (group, index) = ((ino - 1) / self.inodes_per_group, (ino - 1) % self.inodes_per_group);
         let table = self.tables.get(group as usize).copied().filter(|&t| t != 0).ok_or_else(|| bad("inode in a group without a table"))?;
-        let at = table * self.block + index as u64 * self.inode_size as u64;
+        let at = table.saturating_mul(self.block).saturating_add(index as u64 * self.inode_size as u64);
         let chunk = at / TABLE_CHUNK * TABLE_CHUNK;
         let me = self.id;
         TABLE.with(|t| {
@@ -192,7 +198,7 @@ impl<'a> Ext<'a> {
             let flags = le32(i, 0x20);
             let units = le32(i, 0x1C) as u64 | (le16(i, 0x74) as u64) << 32;
             // counted in 512-byte units, or in blocks for the huge files of a volume that has them
-            let alloc = if self.huge_file && flags & FL_HUGE_FILE != 0 { units * self.block } else { units * 512 };
+            let alloc = if self.huge_file && flags & FL_HUGE_FILE != 0 { units.saturating_mul(self.block) } else { units * 512 };
             let extra = if self.inode_size > 128 { le16(i, 0x80) as usize } else { 0 };
             // seconds since 1970 in 34 bits: the two high ones are in the "extra" field
             let mut mtime = le32(i, 0x10) as i32 as i64;
@@ -220,7 +226,8 @@ impl<'a> Ext<'a> {
     fn runs(&self, ino: &Inode, want: u64) -> io::Result<Vec<(u64, u64)>> {
         let mut out = Vec::new();
         if ino.flags & FL_EXTENTS != 0 {
-            self.extents(&ino.block, None, want, &mut out)?;
+            let mut budget = MAX_TREE_BLOCKS;
+            self.extents(&ino.block, None, want, &mut out, &mut budget)?;
         } else {
             // twelve blocks, then a block of block numbers, one of such blocks, one of those
             let mut left = want;
@@ -234,7 +241,7 @@ impl<'a> Ext<'a> {
         Ok(out)
     }
 
-    fn extents(&self, node: &[u8], depth: Option<u16>, want: u64, out: &mut Vec<(u64, u64)>) -> io::Result<()> {
+    fn extents(&self, node: &[u8], depth: Option<u16>, want: u64, out: &mut Vec<(u64, u64)>, budget: &mut u32) -> io::Result<()> {
         let (entries, here) = (le16(node, 2) as usize, le16(node, 6));
         if le16(node, 0) != EXTENT_MAGIC || here > 5 || depth.is_some_and(|d| d != here) || 12 + 12 * entries > node.len() {
             return Err(bad("damaged extent tree"));
@@ -251,9 +258,10 @@ impl<'a> Ext<'a> {
                     out.push((le32(e, 8) as u64 | (le16(e, 6) as u64) << 32, len.min(want - first)));
                 }
             } else {
+                *budget = budget.checked_sub(1).ok_or_else(|| bad("damaged extent tree"))?;
                 let mut child = vec![0u8; self.block as usize];
-                self.vol.read((le32(e, 4) as u64 | (le16(e, 8) as u64) << 32) * self.block, &mut child)?;
-                self.extents(&child, Some(here - 1), want, out)?;
+                self.vol.read((le32(e, 4) as u64 | (le16(e, 8) as u64) << 32).saturating_mul(self.block), &mut child)?;
+                self.extents(&child, Some(here - 1), want, out, budget)?;
             }
         }
         Ok(())
@@ -279,7 +287,7 @@ impl<'a> Ext<'a> {
             return Ok(());
         }
         let mut table = vec![0u8; self.block as usize];
-        self.vol.read(at * self.block, &mut table)?;
+        self.vol.read(at.saturating_mul(self.block), &mut table)?;
         for e in table.as_chunks::<4>().0 {
             self.mapped(u32::from_le_bytes(*e) as u64, level - 1, left, out)?;
         }
@@ -306,7 +314,8 @@ impl<'a> Ext<'a> {
             if i.mode == 0 {
                 continue;
             }
-            let mut e = Entry { mtime: unix_to_minutes(i.mtime), alloc: i.alloc, id: ino as u64, ..Default::default() };
+            // (no file takes more than the volume has: a larger figure is a damaged inode's)
+            let mut e = Entry { mtime: unix_to_minutes(i.mtime), alloc: i.alloc.min(self.total_bytes), id: ino as u64, ..Default::default() };
             match i.mode & S_IFMT {
                 S_IFDIR => {
                     e.flags |= flags::DIR;
@@ -348,12 +357,12 @@ impl<'a> Ext<'a> {
         }
         let block = self.block as usize;
         let mut buf = Vec::new();
-        for (first, count) in self.runs(&i, i.size.div_ceil(self.block))? {
+        for (first, count) in self.runs(&i, i.size.min(MAX_DIR_BYTES).div_ceil(self.block))? {
             let mut done = 0;
             while done < count {
                 let n = (count - done).min(256);
                 buf.resize(n as usize * block, 0);
-                self.vol.read((first + done) * self.block, &mut buf)?;
+                self.vol.read(first.saturating_add(done).saturating_mul(self.block), &mut buf)?;
                 for b in buf.chunks_exact(block) {
                     self.entries(dir, b, entries, names);
                 }

@@ -107,6 +107,8 @@ pub fn scan_disk(disk: &dyn Disk, label: &str, root_path: &str, source: &str, pr
         prog.done.store(0, Ordering::Relaxed);
         let name = v.name();
         match fs {
+            // a file table larger than its volume is no file table: the boot sector or `$MFT` is damaged
+            Fs::Ntfs if !ntfs::read_layout(&vol).is_ok_and(|l| l.total_records < u32::MAX as u64 && l.mft_bytes() <= len) => v.damaged = true,
             Fs::Ntfs => match ntfs::scan(&vol, &name, prog, 4, threads) {
                 Ok(s) => {
                     let facts = ntfs::volume_facts(&vol).unwrap_or_default();
@@ -214,7 +216,7 @@ pub fn scan_disk(disk: &dyn Disk, label: &str, root_path: &str, source: &str, pr
         if free > 0 {
             tree.add_virtual_child(at, "Free space", flags::FREE, 0, free);
         }
-        tree.info.free_bytes += free;
+        tree.info.free_bytes = tree.info.free_bytes.saturating_add(free);
     }
     for (name, len) in unread {
         tree.add_virtual_child(tree.root, &name, flags::UNACCOUNTED, 0, len);
@@ -412,5 +414,75 @@ mod scan_tests {
 
     fn s_empty() -> u64 {
         (4 * MB / 512) as u64
+    }
+
+    /// Scans the image whose bytes are `bytes`, as the file `name` would be.
+    fn scan_bytes(name: &str, bytes: Vec<u8>) -> Result<Tree, Error> {
+        let prog = Progress::default();
+        if name.ends_with(".raw") {
+            return scan_disk(&raw(bytes), name, name, "raw", &prog);
+        }
+        let image = vdisk::open_source(Path::new(name), Box::new(bytes), 0)?;
+        scan_disk(&*image.disk, name, name, image.format, &prog)
+    }
+
+    /// Images with bytes overwritten at random: whatever a damaged image
+    /// holds, it is refused or read as far as it goes, and the reader neither
+    /// trips nor runs on. (A fixed sequence, so a failure can be found again.)
+    #[test]
+    fn damaged_images_never_trip_the_readers() {
+        let dir = temp_dir("image-damaged");
+        let mut images: Vec<(&str, Vec<u8>)> = Vec::new();
+        let s = |mb: usize| (mb * MB / 512) as u64;
+        let linux = [0xAF, 0x3D, 0xC6, 0x0F, 0x83, 0x84, 0x72, 0x47, 0x8E, 0x79, 0x3D, 0x69, 0xD8, 0x47, 0x7D, 0xE4];
+        let mut disk = gpt_disk(s(12), 512, &[(linux, s(1), s(9) - 1, "a"), (linux, s(9), s(11) - 1, "b")]);
+        if let Some(ext) = ext_volume(&dir, "vol", 8, &[("a/b/c.txt", 5000), ("big.bin", 200_000), ("d/e", 1)]) {
+            disk[MB..9 * MB].copy_from_slice(&ext);
+            images.push(("ext.raw", ext));
+        }
+        // an NTFS volume as mkntfs leaves it, where there is one
+        let ntfs = dir.join("ntfs.img");
+        std::fs::write(&ntfs, vec![0u8; 8 * MB]).unwrap();
+        if Command::new("mkntfs").args(["-F", "-Q", "-q"]).arg(&ntfs).output().is_ok_and(|o| o.status.success()) {
+            images.push(("ntfs.raw", std::fs::read(&ntfs).unwrap()));
+        }
+        let blocks: Vec<(u64, Vec<u8>, Option<Vec<bool>>)> = disk.chunks(MB).enumerate().map(|(i, c)| (i as u64, c.to_vec(), None)).collect();
+        images.push(("disk.vhdx", build(&Spec { size: disk.len() as u64, block: MB as u64, sector: 512, fixed: false, parent: &[], blocks: &blocks, zero: &[] })));
+        let grains: Vec<(u64, Option<Vec<u8>>)> = disk.chunks(64 << 10).enumerate().filter(|(_, c)| c.iter().any(|&b| b != 0)).map(|(i, c)| (i as u64, Some(c.to_vec()))).collect();
+        for (name, stream) in [("disk.vmdk", false), ("stream.vmdk", true)] {
+            images.push((name, crate::vdisk::vmdk::tests::sparse(s(12), "", &grains, stream)));
+        }
+        images.push(("disk.raw", disk));
+
+        // STRATA_DAMAGE_ROUNDS and STRATA_DAMAGE_SEED: more rounds, another sequence
+        let env = |k: &str| std::env::var(k).ok().and_then(|v| v.parse::<u64>().ok());
+        let rounds = env("STRATA_DAMAGE_ROUNDS").unwrap_or(120);
+        let mut state = env("STRATA_DAMAGE_SEED").filter(|&s| s != 0).unwrap_or(0x9E37_79B9_7F4A_7C15);
+        let mut next = move || {
+            state ^= state << 13;
+            state ^= state >> 7;
+            state ^= state << 17;
+            state
+        };
+        for (name, good) in &images {
+            assert!(scan_bytes(name, good.clone()).is_ok() || !name.contains("ext") && !name.contains("ntfs"), "{name} as made");
+            for round in 0..rounds {
+                let mut bad = good.clone();
+                // a few bytes or a run of them, mostly where the tables are: the start of the file and of each volume
+                for _ in 0..1 + next() % 6 {
+                    let near = [0, MB as u64, 2 * MB as u64, 3 * MB as u64, 9 * MB as u64][next() as usize % 5];
+                    let at = if next() % 4 == 0 { next() % bad.len() as u64 } else { (near + next() % (300 << 10)) % bad.len() as u64 } as usize;
+                    let len = (1 + next() as usize % if next() % 8 == 0 { 3000 } else { 9 }).min(bad.len() - at);
+                    let fill = [0x00, 0xFF, next() as u8][next() as usize % 3];
+                    for b in &mut bad[at..at + len] {
+                        *b = if fill == 0 || fill == 0xFF { fill } else { next() as u8 };
+                    }
+                }
+                let name = *name;
+                let done = std::panic::catch_unwind(move || scan_bytes(name, bad).is_ok());
+                assert!(done.is_ok(), "{name}, round {round}: the reader tripped");
+            }
+        }
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

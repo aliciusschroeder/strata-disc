@@ -61,10 +61,10 @@ struct Logged {
 impl Logged {
     fn read(&self, off: u64, buf: &mut [u8]) -> io::Result<()> {
         self.src.read_at(off, buf)?;
-        let end = off + buf.len() as u64;
+        let end = off.saturating_add(buf.len() as u64);
         // in the order they were logged: a later change covers an earlier one
         for p in &self.patches {
-            let (from, to) = (p.off.max(off), (p.off + p.len).min(end));
+            let (from, to) = (p.off.max(off), p.off.saturating_add(p.len).min(end));
             if from >= to {
                 continue;
             }
@@ -301,7 +301,7 @@ fn metadata(file: &Logged, (off, len): (u64, u64)) -> Result<Meta, Error> {
             }
             continue;
         }
-        if ioff < (64 << 10) || ioff + ilen as u64 > len.max(MB) || ilen > MB as usize {
+        if ioff < (64 << 10) || ioff + ilen as u64 > len.max(MB) || ilen > MB as usize || off.checked_add(ioff).is_none() {
             return Err(invalid("the VHDX image's metadata is damaged"));
         }
         let mut item = vec![0u8; ilen.max(8)];
@@ -365,12 +365,12 @@ fn parent_candidates(dir: &Path, locator: &[(String, String)]) -> Vec<PathBuf> {
     out
 }
 
-pub(crate) fn open(path: &Path, src: super::FileSource, depth: usize) -> Result<Image, Error> {
+pub(crate) fn open(path: &Path, src: Box<dyn Source>, depth: usize) -> Result<Image, Error> {
     let at = |e: Error| match e {
         Error::Io(p, e) if p.as_os_str().is_empty() => Error::Io(path.to_path_buf(), e),
         e => e,
     };
-    let (a, b) = (read_header(&src, HEADERS[0]).map_err(io_err).map_err(at)?, read_header(&src, HEADERS[1]).map_err(io_err).map_err(at)?);
+    let (a, b) = (read_header(&*src, HEADERS[0]).map_err(io_err).map_err(at)?, read_header(&*src, HEADERS[1]).map_err(io_err).map_err(at)?);
     let header = match (a, b) {
         (Some(a), Some(b)) => {
             if b.sequence > a.sequence {
@@ -382,8 +382,8 @@ pub(crate) fn open(path: &Path, src: super::FileSource, depth: usize) -> Result<
         (Some(h), None) | (None, Some(h)) => h,
         (None, None) => return Err(invalid("the VHDX image has no valid header: it is damaged, or a newer version of the format")),
     };
-    let patches = replay(&src, &header).map_err(at)?;
-    let file = Logged { src: Box::new(src), patches };
+    let patches = replay(&*src, &header).map_err(at)?;
+    let file = Logged { src, patches };
     let (bat_at, meta_at) = regions(&file).map_err(at)?;
     let meta = metadata(&file, meta_at).map_err(at)?;
 
@@ -483,7 +483,7 @@ impl Vhdx {
             let stop = stop.min(end);
             let dst = &mut buf[(pos - offset) as usize..(stop - offset) as usize];
             if mine {
-                self.file.read(at + in_block + (pos - offset), dst)?;
+                self.file.read(at.saturating_add(in_block + (pos - offset)), dst)?;
             } else {
                 self.read_parent(pos, dst)?;
             }
@@ -517,7 +517,7 @@ impl Disk for Vhdx {
             let entry = self.bat.get((block + block / self.chunk_ratio) as usize).copied().unwrap_or(0);
             let at = entry & !(MB - 1);
             match entry & 7 {
-                FULLY_PRESENT if at != 0 => self.file.read(at + in_block, dst)?,
+                FULLY_PRESENT if at != 0 => self.file.read(at.saturating_add(in_block), dst)?,
                 PARTIALLY_PRESENT if at != 0 && self.parent.is_some() => self.read_partial(at, pos, dst)?,
                 NOT_PRESENT => self.read_parent(pos, dst)?,
                 // zero, unmapped, undefined: nothing of this block is kept
@@ -730,7 +730,7 @@ pub(crate) mod tests {
     }
 
     fn open_file(p: &Path) -> Image {
-        open(p, FileSource::open(p).unwrap(), 0).unwrap()
+        open(p, Box::new(FileSource::open(p).unwrap()), 0).unwrap()
     }
 
     #[test]
@@ -771,7 +771,7 @@ pub(crate) mod tests {
         // both torn: not an image that can be read
         f[HEADERS[0] as usize + 100] ^= 0xFF;
         std::fs::write(&p, &f).unwrap();
-        assert!(matches!(open(&p, FileSource::open(&p).unwrap(), 0), Err(Error::Invalid(_))));
+        assert!(matches!(open(&p, Box::new(FileSource::open(&p).unwrap()), 0), Err(Error::Invalid(_))));
         let _ = std::fs::remove_dir_all(&dir);
     }
 
@@ -822,7 +822,7 @@ pub(crate) mod tests {
         assert_eq!(open_file(&cp).files[1], dir.join("snap/disk.vhdx"));
         // and gone: the place it was expected first is named
         std::fs::remove_file(dir.join("snap/disk.vhdx")).unwrap();
-        match open(&cp, FileSource::open(&cp).unwrap(), 0) {
+        match open(&cp, Box::new(FileSource::open(&cp).unwrap()), 0) {
             Err(Error::Missing(p)) => assert_eq!(p, dir.join("base/disk.vhdx")),
             other => panic!("{:?}", other.map(|i| i.kind)),
         }

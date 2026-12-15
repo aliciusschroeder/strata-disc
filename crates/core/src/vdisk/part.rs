@@ -95,7 +95,7 @@ struct GptHeader {
 
 fn gpt_header(disk: &dyn Disk, lba: u64, sector: u64) -> io::Result<Option<GptHeader>> {
     let mut h = vec![0u8; sector as usize];
-    disk.read_at(lba * sector, &mut h)?;
+    disk.read_at(lba.saturating_mul(sector), &mut h)?;
     let size = le32(&h, 12) as usize;
     if &h[..8] != b"EFI PART" || !(92..=h.len()).contains(&size) {
         return Ok(None);
@@ -120,7 +120,7 @@ fn gpt(disk: &dyn Disk, sector: u64) -> io::Result<Option<Vec<Part>>> {
         (None, None) => return Ok(None),
     };
     let mut raw = vec![0u8; h.count as usize * h.entry_size as usize];
-    disk.read_at(h.entries_lba * sector, &mut raw)?;
+    disk.read_at(h.entries_lba.saturating_mul(sector), &mut raw)?;
     let mut parts = Vec::new();
     for (i, e) in raw.chunks_exact(h.entry_size as usize).enumerate() {
         let (first, last) = (le64(e, 32), le64(e, 40));
@@ -130,7 +130,7 @@ fn gpt(disk: &dyn Disk, sector: u64) -> io::Result<Option<Vec<Part>>> {
         let name: Vec<u16> = e[56..128].as_chunks::<2>().0.iter().map(|c| u16::from_le_bytes(*c)).take_while(|&c| c != 0).collect();
         let purpose = GPT_TYPES.iter().find(|t| t.0 == e[..16]).map_or("", |t| t.1);
         let start = first * sector;
-        let len = ((last - first + 1).saturating_mul(sector)).min(disk.size() - start);
+        let len = (last - first).saturating_add(1).saturating_mul(sector).min(disk.size() - start);
         parts.push(Part { number: i as u32 + 1, start, len, purpose, name: String::from_utf16_lossy(&name) });
     }
     parts.sort_by_key(|p| p.start);
