@@ -9,9 +9,11 @@ mod cleanup;
 mod dialogs;
 mod fold;
 mod icons;
+mod instance;
 mod platform;
 mod report;
 mod rescan;
+mod shellmenu;
 mod state;
 mod theme;
 mod treemap;
@@ -23,23 +25,35 @@ mod widgets;
 use std::sync::Arc;
 
 fn main() -> eframe::Result {
-    let args: Vec<String> = std::env::args().collect();
+    let raw: Vec<String> = std::env::args().collect();
+    let has_raw = |f: &str| raw.iter().any(|a| a == f);
+    if has_raw("--bench") || has_raw("--bench-demo") || has_raw("--bench-delete") {
+        bench::run(&raw);
+        return Ok(());
+    }
+    // Explorer's `"C:\"` arrives as `C:"`
+    let args = strata_core::launch::repair_args(&raw[1.min(raw.len())..]);
     let has = |f: &str| args.iter().any(|a| a == f);
-    if has("--bench") || has("--bench-demo") || has("--bench-delete") {
-        bench::run(&args);
+    if has("--register-shell") || has("--unregister-shell") {
+        shellmenu::cli(has("--register-shell"));
         return Ok(());
     }
     let demo = has("--demo");
     let mut settings = state::Settings::load();
-    if cfg!(windows) && !demo && !has("--elevated") && !has("--no-elevate") && settings.ask_admin && !settings.admin_declined && !platform::is_elevated() {
-        if platform::relaunch_elevated() {
-            return Ok(());
+    let items = instance::items(&args);
+    // the demo is a window of its own: it scans nothing a start could ask for
+    let inst = if demo {
+        None
+    } else {
+        match instance::start(&args, &items, &mut settings) {
+            instance::Started::Exit => return Ok(()),
+            instance::Started::Run(i) => i,
         }
-        // declined: don't ask at every start; the status bar offers it again
-        settings.admin_declined = true;
-        settings.save();
+    };
+    if inst.as_ref().is_some_and(|i| !i.other_account()) {
+        shellmenu::repair();
     }
-    let scan_paths: Vec<String> = args.iter().skip(1).filter(|a| !a.starts_with("--")).cloned().collect();
+    let scan_paths: Vec<String> = items.iter().map(instance::place).collect();
     let icon = egui::IconData { rgba: include_bytes!("../assets/icon-64.rgba").to_vec(), width: 64, height: 64 };
     let mut vp = egui::ViewportBuilder::default()
         .with_title("Strata")
@@ -55,5 +69,6 @@ fn main() -> eframe::Result {
     }
     let opts = eframe::NativeOptions { viewport: vp, renderer: eframe::Renderer::Glow, ..Default::default() };
     let no_autoscan = has("--no-scan");
-    eframe::run_native("Strata", opts, Box::new(move |cc| Ok(Box::new(app::StrataApp::new(cc, app::Opts { demo, scan_paths, no_autoscan })))))
+    let flags: Vec<String> = args.iter().filter(|a| strata_core::launch::is_flag(a)).cloned().collect();
+    eframe::run_native("Strata", opts, Box::new(move |cc| Ok(Box::new(app::StrataApp::new(cc, app::Opts { demo, scan_paths, no_autoscan, instance: inst, flags })))))
 }

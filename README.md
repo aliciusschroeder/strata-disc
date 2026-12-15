@@ -11,6 +11,8 @@ Ships as one portable `strata.exe` with the WSL helper embedded. No installer.
 - Treemap: rendered on worker threads. Levels (1 to 4, or All) sets how many folder levels deep the map goes; all but the deepest are boxes with a header strip (name, size), a folder that is most of its box shares that box's strip, and one that is nearly all of it costs no level. Files are flat tiles, and items too small to read are grouped into a dotted "+N more" tile. Colored by file type, age or cleanup safety, a folder by most of the bytes in it; in the cleanup coloring, paths excluded from insights get their own color, and a folder tile shows each class where its subfolders are, or as stacked bands where that would hide one. A type picked in the Types tab or the legend lights every block holding files of that type. A hover card shows what a block mostly holds, its size and share, a composition bar, file count, age and safety. Legend chips show each color's share in one row (file types as the Types tab counts them), the smallest under "+N more": hover one to show only that color (a type: every block holding it), click to pin it. Grafted WSL file systems are framed and tagged with their distro.
 - Address bar: shows the path of the selection, so a click in the tree or a double-click on the treemap changes it; after Back, Forward, Up or a zoom it shows where the treemap is. A click on one of its folders goes there in the tree and the treemap. A click in the empty space after the path, or Ctrl+L, makes it a text field with the whole path to copy or edit; Enter or leaving the field goes to the path typed when it is in a scan (a path without a drive is taken from the drive shown), Esc puts it back.
 - Tree table: sortable by size, name, file count and modification time. "Collapse all" keeps the path to the selection open; a folder's context menu expands or collapses everything within it. Settings › Tree can fold folders smaller than a size, and the files of a folder holding more than a number of them, into one "N items" row per folder with their total; it opens like a folder.
+- Explorer: Settings › Explorer adds "Analyze with Strata" to the right-click menu of folders, of the background of an open folder and of drives, for the current user and without administrator rights. A drive opens in its drive tab, a folder in a tab of its own. Windows 11 lists the entry under "Show more options", which Shift + right-click opens directly. The entries follow the program when it is moved or replaced by a newer download, the next time it starts.
+- One window: a start while Strata is running hands its folders and drives to the open window, which shows each as a tab and comes to the front (also from minimized). Several folders selected in Explorer (it shows such entries for up to 15 items) become several tabs, scanned three at a time. With no window open, a start that names a folder or drive asks for administrator rights once, however many come together.
 - Rescans keep location, selection, expanded folders, scroll position, sidebar scope and insight choices, matched by path, including inside WSL. Previous insights stay visible, dimmed, until the new ones are ready.
 - Rescan one item: Shift+F5, "Rescan" in the right-click menu, an insight card's "Rescan these N locations" link or the offer after a cleanup's commands scans only those places again, also inside WSL. A toast shows the effect, e.g. "docker_data.vhdx: 64.3 GB → 29.7 GB (−34.6 GB)". No history snapshot is written.
 - Insights: ranked, hard-link-aware suggestions in 14 categories: dev artifacts, package caches, AI models, app caches, system, WSL, downloads, installers, duplicates, cold data, growth, large files, virtual machines, games. Each item states what the location is and how to clean it. Insights cover the selected folder or the whole drive. Where a tool offers several methods (prune the pnpm store or uv cache, or delete it), the item picks one and sizes and the cleanup plan follow. A setting shows WSL items per distro or merged with Windows items. Right-click excludes an item from insights; Ctrl+click or Shift+click several items in a card, or tick them yourself, to exclude them together. Exclusions apply to every card, and Settings lists them; a duplicate copy inside an excluded folder is kept while its other copies are still offered.
@@ -66,30 +68,34 @@ Space-separated terms; all must match.
 ## Command line
 
 ```
-strata [PATH...] [--demo] [--no-scan] [--no-elevate] [--bench [DRIVE]] [--bench-demo]
+strata [PATH...] [--demo] [--no-scan] [--no-elevate] [--register-shell | --unregister-shell]
+       [--bench [DRIVE]] [--bench-demo]
        [--bench-delete DIR [FILES] [--threads N] [--like SRC]]
 ```
 
 | Argument | Effect |
 |---|---|
-| `PATH...` | scan these folders instead of the drives |
-| `--demo` | synthetic Windows 11 + WSL 2 developer machine, deterministic; no elevation prompt |
+| `PATH...` | scan these folders and drives instead of all drives; a drive (`C:\`) is scanned as a drive. With Strata running, they open as tabs in its window |
+| `--demo` | synthetic Windows 11 + WSL 2 developer machine, deterministic; no elevation prompt; a window of its own |
 | `--no-scan` | start without scanning |
 | `--no-elevate` | skip the administrator prompt |
+| `--register-shell`, `--unregister-shell` | add or remove the "Analyze with Strata" entries in Explorer's right-click menu, then exit |
 | `--bench [DRIVE]` | scan fixed drives (or `DRIVE`, e.g. `C:`) and print timings to the console |
 | `--bench-demo` | build the demo tree and time the insights analysis and a drive report |
 | `--bench-delete DIR [FILES] [--threads N] [--like SRC]` | build a node_modules-like folder of FILES files (100,000) in DIR three times and time deleting it with std, the 1.1 way and the current way; deletes only what it built. `--threads` sets the delete threads (two per core, at most 32); `--like SRC` copies the shape of a real folder (names and nesting, sizes capped at 64 KB) instead |
 
-On start, Strata asks to relaunch as administrator for the MFT scan. Declining is remembered; the status bar offers elevation again. Settings live in `%LOCALAPPDATA%\Strata\settings.json`.
+On start, Strata asks to relaunch as administrator for the MFT scan. Declining is remembered; the status bar offers elevation again. A start that names a path always asks, unless Strata is running (its window keeps the rights it has) or `--no-elevate` is given. Settings live in `%LOCALAPPDATA%\Strata\settings.json`.
+
+Strata runs once per user and logon session. A second start passes its paths to the first through a named pipe (`\\.\pipe\Strata-<user SID>-<session>`, open to that user) and exits; without paths it brings the window to the front. "Restart as administrator" in the status bar reopens the scanned tabs in the elevated window.
 
 ## Layout
 
 | Path | Contents |
 |---|---|
-| `crates/core` | `strata-core`: tree, NTFS reader, directory walkers, tree deletion, tree codec, insights and knowledge base, duplicates, history, search, demo data |
+| `crates/core` | `strata-core`: tree, NTFS reader, directory walkers, tree deletion, tree codec, insights and knowledge base, duplicates, history, search, demo data, start arguments and the single-instance messages |
 | `crates/wslhelper` | `strata-wslhelper`: static musl binary with the commands `scan`, `info`, `hash` and `rm` |
 | `crates/app` | `strata`: egui/eframe application |
-| `tools/` | Wine screenshot and interaction scripts, NTFS test image builder |
+| `tools/` | Wine screenshot and interaction scripts, a Wine check of the single instance and Explorer's menu entries, NTFS test image builder |
 
 The tree stores 48-byte nodes in one vector with children in CSR form, sorted by allocated size, and names in one UTF-8 arena. The WSL helper sends its scan as a compact binary stream (`core/src/codec.rs`).
 
@@ -113,6 +119,14 @@ Tests and lints:
 cargo fmt --all --check
 cargo clippy -p strata-core -p strata-wslhelper --all-targets -- -D warnings
 cargo test -p strata-core -p strata-wslhelper
+```
+
+The app's tests are built for Windows and run there or under Wine:
+
+```sh
+cargo test -p strata --target x86_64-pc-windows-gnu --no-run   # prints the test executable
+wine target/x86_64-pc-windows-gnu/debug/deps/strata-<hash>.exe
+bash tools/instance.sh target/x86_64-pc-windows-gnu/debug/strata.exe   # single instance and Explorer's menu entries, end to end
 ```
 
 Core examples (Linux):

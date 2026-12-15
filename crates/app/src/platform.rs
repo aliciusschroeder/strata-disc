@@ -126,7 +126,7 @@ mod win {
     use windows::core::{HSTRING, PCWSTR};
     use windows::Win32::Foundation::HWND;
     use windows::Win32::System::Registry::{RegCloseKey, RegEnumKeyExW, RegGetValueW, RegOpenKeyExW, HKEY, HKEY_CURRENT_USER, KEY_READ, RRF_RT_REG_DWORD, RRF_RT_REG_SZ};
-    use windows::Win32::UI::Shell::{ShellExecuteExW, ShellExecuteW, SEE_MASK_INVOKEIDLIST, SHELLEXECUTEINFOW};
+    use windows::Win32::UI::Shell::{ShellExecuteExW, ShellExecuteW, SEE_MASK_INVOKEIDLIST, SEE_MASK_NOASYNC, SEE_MASK_NOCLOSEPROCESS, SHELLEXECUTEINFOW};
     use windows::Win32::UI::WindowsAndMessaging::SW_SHOWNORMAL;
 
     pub const CREATE_NO_WINDOW: u32 = 0x0800_0000;
@@ -199,6 +199,24 @@ mod win {
         unsafe { ShellExecuteExW(&mut info).is_ok() }
     }
 
+    /// `shell_exec` that keeps the handle of the process started (null where the shell gives none).
+    pub fn shell_exec_process(verb: &str, file: &str, params: &str) -> Option<windows::Win32::Foundation::HANDLE> {
+        let v = HSTRING::from(verb);
+        let f = HSTRING::from(file);
+        let p = HSTRING::from(params);
+        let mut info = SHELLEXECUTEINFOW {
+            cbSize: std::mem::size_of::<SHELLEXECUTEINFOW>() as u32,
+            fMask: SEE_MASK_NOCLOSEPROCESS | SEE_MASK_NOASYNC,
+            hwnd: HWND::default(),
+            lpVerb: PCWSTR(v.as_ptr()),
+            lpFile: PCWSTR(f.as_ptr()),
+            lpParameters: PCWSTR(p.as_ptr()),
+            nShow: SW_SHOWNORMAL.0,
+            ..Default::default()
+        };
+        unsafe { ShellExecuteExW(&mut info) }.ok().map(|()| info.hProcess)
+    }
+
     pub fn properties(path: &str) {
         shell_exec("properties", path, "", SEE_MASK_INVOKEIDLIST);
     }
@@ -269,20 +287,82 @@ unsafe fn libc_geteuid() -> u32 {
     unsafe { geteuid() }
 }
 
-/// Starts an elevated copy of this process. True if it launched.
-pub fn relaunch_elevated() -> bool {
+/// A process started by `relaunch_elevated`.
+pub struct Child {
+    #[cfg(windows)]
+    h: windows::Win32::Foundation::HANDLE,
+}
+
+impl Child {
+    /// Waits up to `ms` for the process to end. False where it cannot be told.
+    pub fn exited_within(&self, ms: u32) -> bool {
+        #[cfg(windows)]
+        if !self.h.is_invalid() {
+            use windows::Win32::Foundation::WAIT_OBJECT_0;
+            return unsafe { windows::Win32::System::Threading::WaitForSingleObject(self.h, ms) } == WAIT_OBJECT_0;
+        }
+        std::thread::sleep(std::time::Duration::from_millis(ms as u64));
+        false
+    }
+}
+
+impl Drop for Child {
+    fn drop(&mut self) {
+        #[cfg(windows)]
+        if !self.h.is_invalid() {
+            unsafe {
+                let _ = windows::Win32::Foundation::CloseHandle(self.h);
+            }
+        }
+    }
+}
+
+/// Starts an elevated copy of this program with `args`. None if the user
+/// refused or it could not start.
+pub fn relaunch_elevated(args: &[String]) -> Option<Child> {
     #[cfg(windows)]
     {
-        let Ok(exe) = std::env::current_exe() else {
-            return false;
-        };
-        let mut args: Vec<String> = std::env::args().skip(1).filter(|a| a != "--elevated").map(|a| win_quote(&a)).collect();
-        args.push("--elevated".into());
-        win::shell_exec("runas", &exe.to_string_lossy(), &args.join(" "), 0)
+        let exe = std::env::current_exe().ok()?;
+        let params: Vec<String> = args.iter().map(|a| win_quote(a)).collect();
+        win::shell_exec_process("runas", &exe.to_string_lossy(), &params.join(" ")).map(|h| Child { h })
     }
     #[cfg(not(windows))]
     {
-        false
+        let _ = args;
+        None
+    }
+}
+
+/// A path as the system completes it (against the working directory, `.` and
+/// `..` resolved), without looking at the disk. A bare `X:` is the drive.
+pub fn absolute(p: &str) -> String {
+    let t = p.trim_end_matches(['\\', '/']);
+    if t.len() == 2 && strata_core::launch::drive_letter(t).is_some() {
+        return format!("{t}\\");
+    }
+    std::path::absolute(p).map(|a| a.to_string_lossy().into_owned()).unwrap_or_else(|_| p.to_string())
+}
+
+/// `path` on a mapped network drive, written with its share (`\\server\share\…`).
+pub fn share_path(path: &str) -> Option<String> {
+    #[cfg(windows)]
+    {
+        use windows::Win32::Foundation::NO_ERROR;
+        use windows::Win32::NetworkManagement::WNet::WNetGetConnectionW;
+        let letter = strata_core::launch::drive_letter(path)?;
+        let mut buf = vec![0u16; 1024];
+        let mut len = buf.len() as u32;
+        let r = unsafe { WNetGetConnectionW(&windows::core::HSTRING::from(format!("{letter}:")), Some(windows::core::PWSTR(buf.as_mut_ptr())), &mut len) };
+        if r != NO_ERROR {
+            return None;
+        }
+        let n = buf.iter().position(|&c| c == 0).unwrap_or(buf.len());
+        strata_core::launch::on_share(path, &String::from_utf16_lossy(&buf[..n]))
+    }
+    #[cfg(not(windows))]
+    {
+        let _ = path;
+        None
     }
 }
 
