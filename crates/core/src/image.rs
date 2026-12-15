@@ -224,6 +224,43 @@ pub fn scan_disk(disk: &dyn Disk, label: &str, root_path: &str, source: &str, pr
     Ok(tree)
 }
 
+/// The tree of a WSL distro's disk read from inside the running distro (its
+/// file is in use then), in the shape `scan` gives a disk with one volume.
+/// `b` and `info` are what the helper sent, `path` is the image file.
+pub fn from_helper(mut b: TreeBuilder, info: &crate::codec::HelperInfo, path: &str, distro: &str) -> Tree {
+    let label = vdisk::base_name(path);
+    if (b.root as usize) < b.nodes.len() {
+        let (off, len) = b.push_name(label);
+        let root = &mut b.nodes[b.root as usize];
+        (root.name_off, root.name_len) = (off, len);
+        root.flags |= flags::FS_ROOT | flags::DIR;
+    }
+    let mut tree = b.finalize(TreeInfo {
+        label: label.to_string(),
+        root_path: path.to_string(),
+        fs: info.fs_type.clone(),
+        method: ScanMethod::Image,
+        source: format!("read inside WSL distro {distro}, which is running"),
+        total_bytes: info.total_bytes,
+        free_bytes: info.free_bytes,
+        scan_ms: info.scan_ms,
+        records: info.nodes,
+        errors: info.errors,
+        scanned_at: crate::fmt::now_secs(),
+        linux: true,
+        ..Default::default()
+    });
+    let used = info.used_bytes.max(tree.used());
+    let meta = used - tree.used();
+    if meta > 0 {
+        tree.add_virtual_child(tree.root, "Filesystem metadata & reserved", flags::META, 0, meta);
+    }
+    if info.free_bytes > 0 {
+        tree.add_virtual_child(tree.root, "Free space", flags::FREE, 0, info.free_bytes);
+    }
+    tree
+}
+
 /// Why none of the disk's volumes could be read, naming what is there.
 fn nothing_read(scheme: Scheme, volumes: &[Volume]) -> Error {
     let dynamic = volumes.iter().any(|v| v.part.as_ref().is_some_and(|p| p.purpose == part::DYNAMIC || p.purpose == part::POOL));
@@ -269,6 +306,24 @@ mod tests {
         for n in ["C:\\VMs\\win11.vhd", "vhdx", ".vhdx", "C:\\vmdk", "a.vhdx.bak", "C:\\a.vmdk\\inside.txt", ""] {
             assert!(!is_image_name(n), "{n}");
         }
+    }
+
+    #[test]
+    fn a_running_distro_read_from_inside_has_the_shape_of_an_image() {
+        let mut b = TreeBuilder::new(false);
+        let root = b.push(NONE, "/", flags::DIR, 0, 0, 0);
+        b.root = root;
+        let home = b.push(root, "home", flags::DIR, 0, 4096, 0);
+        b.push(home, "a.bin", 0, 1000, 4096, 5);
+        let info = crate::codec::HelperInfo { fs_type: "ext4".into(), total_bytes: 1 << 30, free_bytes: 900 << 20, used_bytes: 100 << 20, nodes: 3, ..Default::default() };
+        let t = from_helper(b, &info, "C:\\wsl\\ext4.vhdx", "Ubuntu");
+        assert_eq!((t.info.method, t.info.linux, t.info.label.as_str(), t.name(t.root)), (ScanMethod::Image, true, "ext4.vhdx", "ext4.vhdx"));
+        assert!(t.info.source.contains("Ubuntu"));
+        let names: Vec<&str> = t.children(t.root).iter().map(|&c| t.name(c)).collect();
+        assert_eq!(names, ["Free space", "Filesystem metadata & reserved", "home"]);
+        assert_eq!(t.used(), 100 << 20);
+        assert_eq!(t.path(t.resolve_from(t.root, &["home", "a.bin"]).unwrap()), "C:\\wsl\\ext4.vhdx/home/a.bin");
+        assert!(!t.rescannable(home));
     }
 
     fn vol(number: u32, purpose: &'static str, fs: Fs, read: bool, label: &str, damaged: bool) -> Volume {
