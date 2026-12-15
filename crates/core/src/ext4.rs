@@ -246,7 +246,7 @@ impl<'a> Ext<'a> {
         if le16(node, 0) != EXTENT_MAGIC || here > 5 || depth.is_some_and(|d| d != here) || 12 + 12 * entries > node.len() {
             return Err(bad("damaged extent tree"));
         }
-        for e in node[12..12 + 12 * entries].chunks_exact(12) {
+        for e in node[12..12 + 12 * entries].as_chunks::<12>().0 {
             let first = le32(e, 0) as u64;
             if first >= want || out.len() > (1 << 20) {
                 break;
