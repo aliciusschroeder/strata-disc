@@ -1,6 +1,7 @@
 pub mod codec;
 pub mod demo;
 pub mod dupes;
+pub mod ext4;
 pub mod fmt;
 pub mod hash;
 pub mod history;
