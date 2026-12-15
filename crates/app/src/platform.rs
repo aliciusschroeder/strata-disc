@@ -547,6 +547,61 @@ pub fn scan_folder(path: &str, prog: &Progress) -> Result<Tree, String> {
     Ok(t)
 }
 
+/// The registered WSL distro whose disk the image at `path` is.
+pub fn distro_of<'a>(path: &str, distros: &'a [WslDistro]) -> Option<&'a WslDistro> {
+    distros.iter().find(|d| !d.vhdx.is_empty() && same_path(&d.vhdx, path))
+}
+
+/// Looks inside the virtual disk image at `path`, in place: the file is only
+/// read. The disk of a WSL distro that is running cannot be read that way
+/// (WSL holds it), and what is on it changes under a reader; it is scanned
+/// from inside the distro instead. `distros` are the distros as last listed;
+/// when the file turns out to be in use they are listed again.
+pub fn scan_image(path: &str, distros: &[WslDistro], prog: &Progress) -> Result<Tree, String> {
+    use strata_core::vdisk::Error;
+    let t0 = Instant::now();
+    let inside = |d: &WslDistro| -> Result<Tree, String> {
+        let (b, info) = wsl_scan(&d.name, prog)?;
+        let mut t = strata_core::image::from_helper(b, &info, path, &d.name);
+        t.info.scan_ms = t0.elapsed().as_millis() as u64;
+        Ok(t)
+    };
+    // the data-only distros of Docker Desktop and Rancher Desktop run no programs: nothing can look from inside
+    let helped = |d: &&WslDistro| !crate::app::is_internal_distro(&d.name);
+    if let Some(d) = distro_of(path, distros).filter(|d| d.running).filter(helped) {
+        return inside(d);
+    }
+    // a reader that trips over a damaged image must not leave the tab scanning forever
+    let read = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| strata_core::image::scan(std::path::Path::new(path), prog)));
+    let Ok(read) = read else {
+        return Err("The image is damaged in a way Strata did not expect, and could not be read.".into());
+    };
+    match read {
+        Ok(s) => Ok(s.tree),
+        Err(_) if prog.cancelled() => Err("cancelled".into()),
+        Err(Error::InUse(p)) => {
+            // a distro started since it was listed, or the list is not here yet
+            let now = wsl_distros();
+            match distro_of(path, &now) {
+                Some(d) if helped(&d) => inside(d),
+                Some(d) => Err(format!(
+                    "{} is the disk of {}, which is running and holds it. Quit Docker Desktop (or Rancher Desktop) to look inside.",
+                    strata_core::vdisk::base_name(path),
+                    d.name
+                )),
+                None => Err(format!("{}. Shut it down first, or look inside a copy of the file.", Error::InUse(p))),
+            }
+        }
+        Err(e) => {
+            let mut msg = e.to_string();
+            if let Some(first) = msg.get(..1).map(str::to_uppercase) {
+                msg.replace_range(..1, &first);
+            }
+            Err(msg)
+        }
+    }
+}
+
 /// A network share, or the drive letter of a mapped one.
 #[cfg(windows)]
 fn is_remote(path: &str) -> bool {
@@ -2121,7 +2176,6 @@ use windows::Win32::Storage::FileSystem::GETFINALPATHNAMEBYHANDLE_FLAGS as GETFI
 /// may differ in trailing dots and spaces (wine reports "report." as
 /// "report"): it is the entry opened itself, never followed, so that cannot
 /// lead elsewhere.
-#[cfg_attr(not(windows), allow(dead_code))]
 fn same_path(a: &str, b: &str) -> bool {
     let norm = |s: &str| {
         let s = s.replace('/', "\\");
@@ -2227,6 +2281,26 @@ mod tests {
         assert!(r.len() == 4 && r.iter().all(|x| x.1.error.as_ref().is_some_and(|e| e.contains("did not start"))));
         // stopped before the helper said hello: nothing was handed over, nothing failed
         assert!(rm_results(false, &[], &paths, 0, true).is_empty());
+    }
+
+    #[test]
+    fn an_image_that_is_a_distros_disk_is_found_by_its_path() {
+        use super::{distro_of, scan_image, Progress, WslDistro};
+        let d = |name: &str, vhdx: &str, running: bool| WslDistro { name: name.into(), vhdx: vhdx.into(), version: 2, running, ..Default::default() };
+        let distros = [
+            d("Ubuntu", "C:\\Users\\sam\\AppData\\Local\\Packages\\Ubuntu\\LocalState\\ext4.vhdx", true),
+            d("legacy", "", false),
+            d("Debian", "D:\\wsl\\debian\\ext4.vhdx", false),
+        ];
+        // as Explorer hands it over, in other case, with the long-path prefix
+        assert_eq!(distro_of("c:\\users\\SAM\\appdata\\local\\packages\\ubuntu\\localstate\\EXT4.VHDX", &distros).map(|d| d.name.as_str()), Some("Ubuntu"));
+        assert_eq!(distro_of("\\\\?\\D:\\wsl\\debian\\ext4.vhdx", &distros).map(|d| d.name.as_str()), Some("Debian"));
+        // another disk of that name, and a WSL 1 distro (it has no disk) matches nothing
+        assert!(distro_of("D:\\wsl\\other\\ext4.vhdx", &distros).is_none());
+        assert!(distro_of("", &distros).is_none());
+        // an image that is not there says so, in a sentence
+        let e = scan_image("C:\\nowhere\\gone.vhdx", &distros, &Progress::default()).err().unwrap();
+        assert!(e.contains("gone.vhdx") && e.contains("is missing"), "{e}");
     }
 
     #[test]

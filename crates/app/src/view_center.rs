@@ -446,6 +446,7 @@ impl StrataApp {
         let c = r.center();
         let vi = self.cur;
         let name = self.vol().map(|v| v.name.clone()).unwrap_or_default();
+        let image = self.vol().is_some_and(|v| v.kind == VolKind::Image);
         match self.vol().map(|v| v.scan.clone()) {
             Some(ScanState::Scanning { prog, started }) => {
                 use std::sync::atomic::Ordering::Relaxed;
@@ -453,7 +454,8 @@ impl StrataApp {
                 let done = prog.done.load(Relaxed);
                 let secs = started.elapsed().as_secs_f64();
                 icons::spinner(ui.painter(), Rect::from_center_size(pos2(c.x, c.y - 70.0), vec2(36.0, 36.0)), pal.accent, secs);
-                ui.painter().text(pos2(c.x, c.y - 24.0), Align2::CENTER_CENTER, format!("Scanning {name}"), font_semi(20.0), pal.text);
+                let title = if image { format!("Looking inside {name}") } else { format!("Scanning {name}") };
+                ui.painter().text(pos2(c.x, c.y - 24.0), Align2::CENTER_CENTER, title, font_semi(20.0), pal.text);
                 let (line1, line2) = if total > 0 {
                     (
                         format!("Reading the master file table · {:.0}%", done as f64 * 100.0 / total.max(1) as f64),
@@ -466,7 +468,8 @@ impl StrataApp {
                             "{} found · {:.1} s{}",
                             fmt::size(prog.bytes.load(Relaxed)),
                             secs,
-                            if self.elevated { "" } else { " · running as administrator is about 10× faster" }
+                            // a disk image is read from its file: administrator rights change nothing
+                            if self.elevated || image { "" } else { " · running as administrator is about 10× faster" }
                         ),
                     )
                 };
@@ -481,9 +484,18 @@ impl StrataApp {
                 }
             }
             Some(ScanState::Failed(e)) => {
-                ui.painter().text(c, Align2::CENTER_CENTER, format!("Could not scan {name}"), font_semi(20.0), pal.text);
-                ui.painter().text(pos2(c.x, c.y + 28.0), Align2::CENTER_CENTER, e, font(13.0), pal.text3);
-                let br = Rect::from_center_size(pos2(c.x, c.y + 74.0), vec2(110.0, 32.0));
+                let title = if image { format!("Could not look inside {name}") } else { format!("Could not scan {name}") };
+                ui.painter().text(c, Align2::CENTER_CENTER, title, font_semi(20.0), pal.text);
+                // the reason may take more than a line (what an image holds, what is missing)
+                let job = egui::text::LayoutJob {
+                    halign: egui::Align::Center,
+                    wrap: egui::text::TextWrapping { max_width: (r.width() - 80.0).clamp(200.0, 620.0), ..Default::default() },
+                    ..egui::text::LayoutJob::simple_singleline(e, font(13.0), pal.text3)
+                };
+                let g = ui.fonts_mut(|f| f.layout_job(job));
+                let below = g.size().y;
+                ui.painter().galley(pos2(c.x, c.y + 20.0), g, pal.text3);
+                let br = Rect::from_center_size(pos2(c.x, c.y + 58.0 + below), vec2(110.0, 32.0));
                 if ui.put(br, |ui: &mut Ui| widgets::button(ui, &pal, Some(Icon::Refresh), "Try again", 0, true)).clicked() {
                     self.acts.push(Act::Rescan(vi));
                 }
@@ -983,7 +995,10 @@ impl StrataApp {
     pub(crate) fn node_icon(&self, p: &egui::Painter, r: Rect, t: &Tree, n: u32) {
         let pal = self.pal;
         let nd = t.node(n);
-        if nd.flags & flags::FS_ROOT != 0 && nd.flags & flags::LINUX != 0 {
+        if n == t.root && t.info.method == strata_core::tree::ScanMethod::Image {
+            // a disk image looked inside, whatever file system it holds
+            icons::paint(p, r, Icon::Disk, pal.accent);
+        } else if nd.flags & flags::FS_ROOT != 0 && nd.flags & flags::LINUX != 0 {
             icons::paint(p, r.expand(1.0), Icon::Penguin, pal.text);
         } else if nd.flags & flags::CONTAINER != 0 || (n == t.root && !t.info.linux) {
             icons::paint(p, r, if n == t.root { Icon::Drive } else { Icon::Disk }, pal.accent);
@@ -1015,6 +1030,9 @@ impl StrataApp {
         let nd = *t.node(n);
         let path = t.path(n);
         let virt = nd.flags & flags::VIRTUAL != 0;
+        // inside a disk image nothing is a file on this PC; the root is the image file itself
+        let image = self.vols[vi].kind == VolKind::Image;
+        let on_pc = !image || n == t.root;
         ui.set_min_width(220.0);
         // what the menu acts on (the treemap can pick a file deep inside a folder)
         ui.add(egui::Label::new(egui::RichText::new(format!("{}  ·  {}", display_name(t, n), fmt::size(nd.alloc))).font(font_semi(12.5)).color(self.pal.text2)).truncate());
@@ -1037,12 +1055,18 @@ impl StrataApp {
                 }
             }
             self.rescan_entry(ui, vi, t, n);
-            if ui.button("Show in Explorer").clicked() {
+            if on_pc && ui.button("Show in Explorer").clicked() {
                 self.acts.push(Act::Explorer(path.clone()));
                 ui.close();
             }
-            if !nd.is_dir() && ui.button("Open").clicked() {
+            if !image && !nd.is_dir() && ui.button("Open").clicked() {
                 self.acts.push(Act::Open(path.clone()));
+                ui.close();
+            }
+            // a virtual disk file Strata can read (a WSL disk with its distro inside is shown already)
+            let disk = !image && !self.demo && !nd.is_dir() && nd.flags & flags::CONTAINER == 0 && t.graft_of(n).is_none() && strata_core::image::is_image_name(&path);
+            if disk && ui.button("Look inside this disk image").on_hover_text("Opens a tab with the files and folders on the virtual disk. The image is only read.").clicked() {
+                self.acts.push(Act::ScanPath(path.clone()));
                 ui.close();
             }
             if let Some(g) = t.graft_of(n) {
@@ -1056,7 +1080,7 @@ impl StrataApp {
                     self.acts.push(Act::Copy(lp));
                     ui.close();
                 }
-            } else if nd.is_dir() && ui.button("Open terminal here").clicked() {
+            } else if !image && nd.is_dir() && ui.button("Open terminal here").clicked() {
                 self.acts.push(Act::Terminal(path.clone()));
                 ui.close();
             }
@@ -1064,7 +1088,7 @@ impl StrataApp {
                 self.acts.push(Act::Copy(path.clone()));
                 ui.close();
             }
-            if t.graft_of(n).is_none() && ui.button("Properties").clicked() {
+            if on_pc && t.graft_of(n).is_none() && ui.button("Properties").clicked() {
                 self.acts.push(Act::Properties(path.clone()));
                 ui.close();
             }
@@ -1103,17 +1127,21 @@ impl StrataApp {
             }
             if nd.is_dir() || nd.flags & flags::CONTAINER != 0 {
                 use crate::report::{self, ReportScope};
-                // the root stands for the whole tab: a drive, or the folder it scanned
+                // the root stands for the whole tab: a drive, the folder it scanned, or a disk image
                 let root = n == t.root;
-                let drive = root && self.vols[vi].kind != VolKind::Folder;
+                let noun = if root { self.vols[vi].kind.noun() } else { "folder" };
                 let scope = if root { ReportScope::Drive(vi) } else { ReportScope::Folder(vi, n) };
-                let label = if drive { "Export drive report" } else { "Export folder report" };
-                if ui.add_enabled(!self.report_busy, egui::Button::new(label)).on_hover_text(report::tip(drive)).on_disabled_hover_text("A report is being written").clicked() {
+                if ui
+                    .add_enabled(!self.report_busy, egui::Button::new(format!("Export {noun} report")))
+                    .on_hover_text(report::tip(noun))
+                    .on_disabled_hover_text("A report is being written")
+                    .clicked()
+                {
                     self.acts.push(Act::Report(scope));
                     ui.close();
                 }
             }
-            if n != t.root && nd.flags & (flags::FS_ROOT | flags::CONTAINER) == 0 {
+            if !image && n != t.root && nd.flags & (flags::FS_ROOT | flags::CONTAINER) == 0 {
                 ui.separator();
                 let linux = t.graft_of(n).is_some();
                 let multi = &self.vols[vi].view.multi;
@@ -1149,7 +1177,7 @@ impl StrataApp {
         let (label, tip) = if nodes.len() > 1 {
             (format!("Rescan {} items", nodes.len()), "Scan only these again and show what changed".to_string())
         } else if n == t.root {
-            let what = if self.vols[vi].kind == VolKind::Folder { "folder" } else { "drive" };
+            let what = self.vols[vi].kind.noun();
             (format!("Rescan the {what}"), format!("Scan the whole {what} again"))
         } else if let Some(g) = graft {
             (format!("Look inside {} again", g.distro), format!("Scan everything inside {} again", g.distro))

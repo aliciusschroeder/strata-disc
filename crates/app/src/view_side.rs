@@ -206,7 +206,7 @@ impl StrataApp {
     /// that part is, and a control back to the whole volume (true when clicked).
     fn scope_bar(&self, ui: &mut Ui, vi: usize, t: &Tree, scope: u32, prefix: &str) -> bool {
         let pal = self.pal;
-        let whole = if self.vols[vi].kind == VolKind::Folder { "Whole folder" } else { "Whole drive" };
+        let whole = format!("Whole {}", self.vols[vi].kind.noun());
         let mut reset = false;
         let frame = egui::Frame::new()
             .fill(with_alpha(pal.accent, 0.07))
@@ -221,7 +221,7 @@ impl StrataApp {
                 self.node_icon(ui.painter(), r, t, scope);
                 ui.add_space(2.0);
                 ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                    if widgets::link(ui, &pal, Some(Icon::Close), whole, 12.0).on_hover_text(format!("Back to the {}; the selection stays", whole.to_lowercase())).clicked() {
+                    if widgets::link(ui, &pal, Some(Icon::Close), &whole, 12.0).on_hover_text(format!("Back to the {}; the selection stays", whole.to_lowercase())).clicked() {
                         reset = true;
                     }
                     ui.add_space(8.0);
@@ -293,8 +293,8 @@ impl StrataApp {
                 let msg = if tree.is_dir(scope) { "No caches, build output, installers or leftovers in this folder." } else { "Not a cache, build output, installer or leftover." };
                 ui.add(egui::Label::new(egui::RichText::new(msg).font(font(12.0)).color(pal.text3)).wrap());
                 ui.add_space(10.0);
-                let whole = if self.vols[vi].kind == VolKind::Folder { "Show the whole folder" } else { "Show the whole drive" };
-                reset = widgets::button(ui, &pal, None, whole, 0, true).clicked();
+                let whole = format!("Show the whole {}", self.vols[vi].kind.noun());
+                reset = widgets::button(ui, &pal, None, &whole, 0, true).clicked();
             });
             if reset {
                 self.unscope(vi, tree.root);
@@ -309,7 +309,7 @@ impl StrataApp {
         // the headline is what deleting frees; commands only promise "up to"
         let del_now = sel_win + sel_wsl;
         if totals.iter().all(|&x| x == 0) && safe_now == 0 {
-            let folder = self.vols[vi].kind == VolKind::Folder;
+            let noun = self.vols[vi].kind.noun();
             egui::Frame::new().fill(pal.card).stroke(Stroke::new(1.0, pal.border_soft)).corner_radius(CornerRadius::same(12)).inner_margin(Margin::same(16)).show(ui, |ui| {
                 ui.set_width(ui.available_width());
                 ui.horizontal(|ui| {
@@ -321,7 +321,7 @@ impl StrataApp {
                 let none = if scoped && !tree.is_dir(scope) {
                     "Not a cache, build output, installer or leftover.".to_string()
                 } else {
-                    format!("No caches, build output, installers or leftovers in {}.", if folder || scoped { "this folder" } else { "this drive" })
+                    format!("No caches, build output, installers or leftovers in this {}.", if scoped { "folder" } else { noun })
                 };
                 ui.add(
                     egui::Label::new(egui::RichText::new(format!("{none} The treemap and Types tab still show where the space goes.")).font(font(12.0)).color(pal.text3)).wrap(),
@@ -331,8 +331,12 @@ impl StrataApp {
             egui::Frame::new().fill(pal.card).stroke(Stroke::new(1.0, pal.border_soft)).corner_radius(CornerRadius::same(12)).inner_margin(Margin::same(16)).show(ui, |ui| {
                 ui.set_width(ui.available_width());
                 let cleanable = totals[0] + totals[1];
+                // a disk image is looked inside, not cleaned: the cards say what is there
+                let image = self.vols[vi].kind == VolKind::Image;
                 ui.horizontal(|ui| {
-                    let (big, what) = if del_now > 0 {
+                    let (big, what) = if image {
+                        (fmt::size(cleanable + review), "of caches and leftovers inside")
+                    } else if del_now > 0 {
                         (fmt::size(del_now), "ready to clean")
                     } else if sel_cmd > 0 {
                         (format!("up to {}", fmt::size(sel_cmd)), "via commands")
@@ -362,7 +366,9 @@ impl StrataApp {
                     ui.add(egui::Label::new(egui::RichText::new(parts.join("  ·  ")).font(font(12.0)).color(pal.text3)).wrap());
                 }
                 if safe_now == 0 {
-                    let hint = if cleanable > 0 {
+                    let hint = if image {
+                        "Nothing in a disk image is cleaned from here. Start the machine it belongs to and clean up there; for a WSL distro, its drive's tab does it."
+                    } else if cleanable > 0 {
                         "Nothing is ticked yet; pick items in the cards below."
                     } else {
                         "Nothing here is safe to delete without a look; each card below explains its items."
@@ -405,7 +411,7 @@ impl StrataApp {
                 } else {
                     "Review & clean…".to_string()
                 };
-                if (enabled || cleanable > 0) && widgets::button(ui, &pal, Some(Icon::Broom), &label, 1, enabled).clicked() {
+                if !image && (enabled || cleanable > 0) && widgets::button(ui, &pal, Some(Icon::Broom), &label, 1, enabled).clicked() {
                     match self.plan_from_insights(vi, &tree, &a, None, &sc) {
                         Ok(p) => self.acts.push(Act::Clean(p)),
                         Err(e) => self.toast(e, false),
@@ -957,7 +963,8 @@ impl StrataApp {
             // its cards for the other sides (what a rescan really takes, the outermost places, is
             // sorted out on the click)
             let (mut places, more, side) = crate::rescan::card_places(t, a, ii, &sc.items);
-            if !places.is_empty() {
+            // (inside a disk image nothing is scanned again by itself)
+            if !places.is_empty() && self.vols[vi].kind != VolKind::Image {
                 let (label, tip) = crate::rescan::card_link(places.len(), more.len(), side);
                 if widgets::link(ui, &pal, Some(Icon::Refresh), &label, 12.0).on_hover_text(tip).clicked() {
                     places.extend(more);
@@ -1496,7 +1503,9 @@ impl StrataApp {
         ui.add_space(12.0);
         ui.horizontal_wrapped(|ui| {
             if nd.flags & flags::VIRTUAL == 0 {
-                if widgets::button(ui, &pal, Some(Icon::External), "Show in Explorer", 0, true).clicked() {
+                // inside a disk image nothing is a file on this PC; its root is the image file
+                let on_pc = self.vols[vi].kind != VolKind::Image || n == t.root;
+                if on_pc && widgets::button(ui, &pal, Some(Icon::External), "Show in Explorer", 0, true).clicked() {
                     self.acts.push(Act::Explorer(path.clone()));
                 }
                 if widgets::button(ui, &pal, Some(Icon::Copy), "Copy path", 0, true).clicked() {

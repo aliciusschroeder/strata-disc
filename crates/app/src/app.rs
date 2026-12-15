@@ -469,12 +469,14 @@ impl StrataApp {
         let drive = self.vols[i].drive.clone();
         let path = self.vols[i].root_path.clone();
         let elevated = self.elevated;
+        let image = (self.vols[i].kind == VolKind::Image).then(|| self.distros.clone());
         std::thread::Builder::new()
             .name(format!("scan-{i}"))
             .spawn(move || {
-                let r = match drive {
-                    Some(d) => platform::scan_drive(&d, elevated, &prog),
-                    None => platform::scan_folder(&path, &prog),
+                let r = match (drive, image) {
+                    (Some(d), _) => platform::scan_drive(&d, elevated, &prog),
+                    (None, Some(distros)) => platform::scan_image(&path, &distros, &prog),
+                    (None, None) => platform::scan_folder(&path, &prog),
                 };
                 let _ = tx.send(Msg::Scanned(i, r));
                 ctx.request_repaint();
@@ -535,6 +537,10 @@ impl StrataApp {
         let Some(tree) = self.vols[i].tree.clone() else {
             return;
         };
+        // an image tab is the inside of one disk already
+        if self.vols[i].kind == VolKind::Image {
+            return;
+        }
         let mut slots = Vec::new();
         for d in &self.distros {
             if d.vhdx.is_empty() {
@@ -618,11 +624,16 @@ impl StrataApp {
         let tx = self.tx.clone();
         let ctx = self.ctx.clone();
         let dupes = self.vols[i].dupes.clone();
+        let image = self.vols[i].kind == VolKind::Image;
         rayon::spawn(move || {
             let mut a = insights::analyze(&tree, &env);
             // duplicates are found after the first analysis; their cards join the next ones
             if let Some(d) = &dupes {
                 strata_core::dupes::add_cards(&tree, d, &env, &mut a);
+            }
+            // nothing inside a disk image can be cleaned from here
+            if image {
+                insights::inform_only(&mut a);
             }
             let _ = tx.send(Msg::Analyzed(i, gen, a));
             ctx.request_repaint();
@@ -633,7 +644,11 @@ impl StrataApp {
     /// demo's) and the user's settings.
     pub(crate) fn analysis_env(&self, i: usize) -> Env {
         let mut env = if self.vols[i].kind == VolKind::Demo { self.vols[i].env.clone() } else { Env::default() };
-        if self.vols[i].kind != VolKind::Demo {
+        if self.vols[i].kind == VolKind::Image {
+            // another machine's disk: this PC's user, distros, Docker and games say nothing about it
+            env.now = now_min();
+            env.large_file = 1 << 30;
+        } else if self.vols[i].kind != VolKind::Demo {
             env.now = now_min();
             env.ram_bytes = self.ram;
             env.wsl = self.distros.clone();
@@ -652,7 +667,15 @@ impl StrataApp {
     /// Whether volume `i` is idle with a tree whose duplicates were not looked for yet.
     fn dupes_due(&self, i: usize) -> bool {
         let v = &self.vols[i];
-        v.dupes_gen != v.gen && !v.dupes_running && !v.wsl.iter().any(|s| s.state.busy()) && !v.scan.busy() && !v.mutating && v.queue.is_empty() && !v.analysis_dirty
+        // files inside a disk image cannot be read to compare them
+        v.kind != VolKind::Image
+            && v.dupes_gen != v.gen
+            && !v.dupes_running
+            && !v.wsl.iter().any(|s| s.state.busy())
+            && !v.scan.busy()
+            && !v.mutating
+            && v.queue.is_empty()
+            && !v.analysis_dirty
     }
 
     fn start_dupes(&mut self, i: usize) {
@@ -708,6 +731,10 @@ impl StrataApp {
                 v.view.expanded.clear();
                 v.view.folds_open.clear();
                 v.view.expanded.insert(tree.root);
+                // an image with several volumes: each is a folder at the root, opened to show what it holds
+                if v.kind == VolKind::Image && tree.info.fs.is_empty() {
+                    v.view.expanded.extend(tree.children(tree.root).iter().copied().filter(|&c| tree.node(c).child_count > 0));
+                }
                 v.view.back.clear();
                 v.view.fwd.clear();
                 v.view.hold = None;
@@ -847,6 +874,7 @@ impl StrataApp {
         match (&v.kind, &v.drive) {
             (VolKind::Drive, Some(d)) => Some(format!("{}-{:08x}", d.letter, d.serial & 0xFFFF_FFFF)),
             (VolKind::Folder, _) => Some(format!("folder-{:016x}", xxh(&v.root_path.to_ascii_lowercase()))),
+            (VolKind::Image, _) => Some(format!("image-{:016x}", xxh(&v.root_path.to_ascii_lowercase()))),
             _ => None,
         }
     }
@@ -1329,9 +1357,27 @@ impl StrataApp {
         }
     }
 
+    /// Why `act` is not done: it would open, delete or clean something inside
+    /// the disk image a tab shows, which is no file on this PC.
+    fn image_refusal(&self, act: &Act) -> Option<String> {
+        let image = |vi: usize| self.vols.get(vi).is_some_and(|v| v.kind == VolKind::Image);
+        let what = match act {
+            Act::Explorer(p) | Act::Open(p) | Act::Terminal(p) | Act::Properties(p) if self.inside_image(p) => "opened",
+            Act::Delete(vi, ..) if image(*vi) => "deleted",
+            Act::Clean(plan) if plan.entries.iter().any(|e| image(e.vol)) => "cleaned",
+            Act::RunCmd(..) if image(self.cur) => "cleaned",
+            _ => return None,
+        };
+        Some(format!("This is a look inside a disk image: nothing in it can be {what} from here"))
+    }
+
     pub(crate) fn apply_acts(&mut self) {
         let acts = std::mem::take(&mut self.acts);
         for a in acts {
+            if let Some(why) = self.image_refusal(&a) {
+                self.toast(why, false);
+                continue;
+            }
             match a {
                 Act::MultiToggle(vi, n) => {
                     // free space and other virtual rows can't be picked
@@ -1651,22 +1697,38 @@ impl StrataApp {
         }
     }
 
-    /// The tab of a drive or folder, opened if it has none: a drive's own tab
-    /// for its root, a folder tab otherwise. None (and a toast) for anything else.
+    /// The tab of a drive, folder or disk image, opened if it has none: a
+    /// drive's own tab for its root, a folder tab for a folder, an image tab
+    /// for a VHDX or VMDK file. None (and a toast) for anything else.
     fn open_tab(&mut self, p: &str) -> Option<usize> {
         // "C:\\Data\\" and "C:\\Data" are one folder (one tab, one history)
         let p = normalize_folder(p);
-        if !std::path::Path::new(&p).is_dir() {
-            self.toast(format!("Folder not found: {p}"), false);
+        let at = std::path::Path::new(&p);
+        let kind = if at.is_dir() {
+            VolKind::Folder
+        } else if at.is_file() && strata_core::image::is_image_name(&p) {
+            VolKind::Image
+        } else {
+            self.toast(if at.is_file() { format!("Not a folder or a disk image (VHDX, VMDK): {p}") } else { format!("Not found: {p}") }, false);
             return None;
-        }
+        };
         if let Some(i) = self.vols.iter().position(|v| v.root_path.trim_end_matches(['\\', '/']).eq_ignore_ascii_case(p.trim_end_matches(['\\', '/']))) {
             self.vols[i].hidden = false;
             return Some(i);
         }
         let label = p.trim_end_matches(['\\', '/']).rsplit(['\\', '/']).next().unwrap_or(&p).to_string();
-        self.vols.push(Volume::new(label, p.clone(), None, VolKind::Folder, p));
+        // a folder tab is titled by its path, an image by its file: the name says what it is
+        let title = if kind == VolKind::Image { label.clone() } else { p.clone() };
+        self.vols.push(Volume::new(label, title, None, kind, p));
         Some(self.vols.len() - 1)
+    }
+
+    /// Whether `path` lies inside the image a tab shows: it names nothing on this PC.
+    pub(crate) fn inside_image(&self, path: &str) -> bool {
+        self.vols.iter().filter(|v| v.kind == VolKind::Image && !v.hidden).any(|v| {
+            let root = v.root_path.as_str();
+            path.len() > root.len() && path.get(..root.len()).is_some_and(|h| h.eq_ignore_ascii_case(root)) && path[root.len()..].starts_with(['\\', '/'])
+        })
     }
 
     /// Shows the tab of a drive or folder and scans it. `now`: the user is
@@ -2163,6 +2225,7 @@ impl StrataApp {
             p.rect(r, CornerRadius::same(8), fill, if active { Stroke::new(1.0, pal.border) } else { Stroke::NONE }, StrokeKind::Inside);
             let icon = match v.kind {
                 VolKind::Folder => Icon::Folder,
+                VolKind::Image => Icon::Disk,
                 _ => Icon::Drive,
             };
             icons::paint(&p, Rect::from_min_size(pos2(r.min.x + 9.0, r.min.y + 7.0), vec2(20.0, 20.0)), icon, if active { pal.accent } else { pal.text2 });
@@ -2222,18 +2285,18 @@ impl StrataApp {
                     self.acts.push(Act::CancelRescan(i));
                     ui.close();
                 }
-                let label = if self.vols[i].kind == VolKind::Folder { "Export folder report" } else { "Export drive report" };
+                let noun = self.vols[i].kind.noun();
                 let why = if self.report_busy { "A report is being written" } else { "Scan it first" };
                 if ui
-                    .add_enabled(self.vols[i].tree.is_some() && !self.report_busy, egui::Button::new(label))
-                    .on_hover_text(crate::report::tip(self.vols[i].kind != VolKind::Folder))
+                    .add_enabled(self.vols[i].tree.is_some() && !self.report_busy, egui::Button::new(format!("Export {noun} report")))
+                    .on_hover_text(crate::report::tip(noun))
                     .on_disabled_hover_text(why)
                     .clicked()
                 {
                     self.acts.push(Act::Report(crate::report::ReportScope::Drive(i)));
                     ui.close();
                 }
-                if self.vols[i].kind == VolKind::Folder && ui.button("Close").clicked() {
+                if matches!(self.vols[i].kind, VolKind::Folder | VolKind::Image) && ui.button("Close").clicked() {
                     self.acts.push(Act::CloseVolume(i));
                     ui.close();
                 }
@@ -2361,7 +2424,7 @@ impl StrataApp {
         }
         {
             let r = Rect::from_min_size(pos2(x, rect.min.y + 11.0), vec2(30.0, 30.0));
-            let tip = if self.elevated { "Scan a folder…" } else { "Scan a folder… (or drop one on the window)" };
+            let tip = if self.elevated { "Scan a folder…" } else { "Scan a folder… (or drop a folder or a disk image on the window)" };
             let resp = ui.put(r, |ui: &mut Ui| widgets::icon_button(ui, &pal, Icon::Plus, tip, 30.0));
             if resp.clicked() {
                 self.acts.push(Act::ScanFolder);
@@ -2496,7 +2559,8 @@ impl StrataApp {
                     let done = prog.done.load(Ordering::Relaxed);
                     if total > 0 {
                         let rate = done as f64 / started.elapsed().as_secs_f64().max(0.001);
-                        text = format!("Reading master file table {}  ·  {} of {}  ·  {}/s", v.name, fmt::size(done), fmt::size(total), fmt::size(rate as u64));
+                        let of = if v.kind == VolKind::Image { format!("inside {}", v.name) } else { v.name.clone() };
+                        text = format!("Reading master file table {of}  ·  {} of {}  ·  {}/s", fmt::size(done), fmt::size(total), fmt::size(rate as u64));
                     } else {
                         text = format!(
                             "Scanning {}  ·  {} files  ·  {} folders  ·  {}",
@@ -2519,6 +2583,7 @@ impl StrataApp {
                             format!("raw MFT, {} read", fmt::size(t.info.bytes_read))
                         }
                         strata_core::tree::ScanMethod::Walk => "directory walk".to_string(),
+                        strata_core::tree::ScanMethod::Image => format!("disk image read in place ({})", t.info.source),
                         _ => "snapshot".to_string(),
                     };
                     text = format!("{}  ·  scanned in {}  ·  {}", fmt::count_of(r.files as u64, "file", "files"), fmt::duration_ms(t.info.scan_ms), method);
@@ -2870,7 +2935,10 @@ impl eframe::App for StrataApp {
             ctx.request_repaint_after(std::time::Duration::from_millis(60));
         }
         self.shortcuts(&ctx);
-        let dropped: Vec<String> = ctx.input(|i| i.raw.dropped_files.iter().map(|f| f.path()).filter(|p| p.is_dir()).map(|p| p.to_string_lossy().into_owned()).collect());
+        let dropped: Vec<String> = ctx.input(|i| {
+            let paths = i.raw.dropped_files.iter().map(|f| f.path()).map(|p| (p.is_dir(), p.to_string_lossy().into_owned()));
+            paths.filter(|(dir, p)| *dir || strata_core::image::is_image_name(p)).map(|(_, p)| p).collect()
+        });
         for p in dropped {
             self.acts.push(Act::ScanPath(p));
         }
@@ -2909,7 +2977,7 @@ impl eframe::App for StrataApp {
             let p = ctx.layer_painter(egui::LayerId::new(egui::Order::Foreground, egui::Id::unique("drop")));
             p.rect_filled(r, CornerRadius::ZERO, with_alpha(pal.bg, 0.82));
             p.rect_stroke(r.shrink(12.0), CornerRadius::same(14), Stroke::new(2.0, pal.accent), StrokeKind::Inside);
-            p.text(r.center(), Align2::CENTER_CENTER, "Drop a folder to scan it", font_semi(20.0), pal.text);
+            p.text(r.center(), Align2::CENTER_CENTER, "Drop a folder or a disk image to scan it", font_semi(20.0), pal.text);
         }
         if let Some(i) = self.addr.swallow.take() {
             self.acts.truncate(i);
@@ -3064,5 +3132,97 @@ mod tests {
         assert_eq!(stale(&mut app, true), (true, false));
         // analyzed already: nothing else would, so the result that came too late starts it
         assert_eq!(stale(&mut app, false), (true, true));
+    }
+
+    /// A VMDK (a descriptor and its flat extent) holding a 1 MiB ext4 volume:
+    /// /etc/hostname, /home/sam with a dot file, a cache and a symlink, and
+    /// /var/log/syslog with a hard link. Made with `mkfs.ext4 -b 1024 -d`.
+    fn tiny_image(dir: &std::path::Path) -> String {
+        let raw = miniz_oxide::inflate::decompress_to_vec_zlib(include_bytes!(concat!(env!("CARGO_MANIFEST_DIR"), "/tests/data/tiny-ext4.img.zlib"))).unwrap();
+        std::fs::create_dir_all(dir).unwrap();
+        std::fs::write(dir.join("tiny-flat.vmdk"), &raw).unwrap();
+        let desc =
+            format!("# Disk DescriptorFile\nversion=1\nCID=fffffffe\nparentCID=ffffffff\ncreateType=\"monolithicFlat\"\n\nRW {} FLAT \"tiny-flat.vmdk\" 0\n", raw.len() / 512);
+        std::fs::write(dir.join("tiny.vmdk"), desc).unwrap();
+        dir.join("tiny.vmdk").to_string_lossy().into_owned()
+    }
+
+    /// Takes messages until volume `i` is done scanning and analyzing.
+    fn settle_scan(app: &mut StrataApp, i: usize) {
+        let t0 = Instant::now();
+        while (app.vols[i].scan.busy() || app.vols[i].analyzing) && t0.elapsed().as_secs() < 30 {
+            std::thread::sleep(std::time::Duration::from_millis(20));
+            app.process_msgs();
+        }
+    }
+
+    #[test]
+    fn a_disk_image_gets_a_tab_that_is_only_looked_at() {
+        let cc = eframe::CreationContext::_new_kittest(egui::Context::default());
+        let mut app = StrataApp::new(&cc, Opts { demo: true, no_autoscan: true, ..Default::default() });
+        let dir = std::env::temp_dir().join(format!("strata-image-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let path = tiny_image(&dir);
+        app.scan_path(path.clone(), true);
+        let i = app.cur;
+        assert_eq!((&app.vols[i].kind, app.vols[i].name.as_str(), app.vols[i].title.as_str()), (&VolKind::Image, "tiny.vmdk", "tiny.vmdk"));
+        assert!(app.vols[i].root_path.eq_ignore_ascii_case(&path));
+        settle_scan(&mut app, i);
+        let t = app.vols[i].tree.clone().unwrap_or_else(|| panic!("{:?}", matches!(&app.vols[i].scan, ScanState::Failed(e) if { eprintln!("{e}"); true })));
+        assert_eq!((t.info.method, t.info.source.as_str(), t.info.fs.as_str(), t.info.linux), (strata_core::tree::ScanMethod::Image, "VMDK, monolithicFlat", "ext4", true));
+        let names: FxHashSet<&str> = t.children(t.root).iter().map(|&c| t.name(c)).collect();
+        for n in ["etc", "home", "var", "lost+found", "Free space", "Filesystem metadata & reserved"] {
+            assert!(names.contains(n), "{n} in {names:?}");
+        }
+        let bashrc = t.resolve_from(t.root, &["home", "sam", ".bashrc"]).unwrap();
+        assert_eq!((t.node(bashrc).size, t.node(bashrc).flags & flags::HIDDEN != 0), (3771, true));
+        assert_eq!(t.node(t.root).files, 6);
+        // nothing of this PC is mixed in, nothing is compared or kept for cleaning
+        assert!(app.vols[i].wsl.is_empty() && !app.dupes_due(i));
+        assert!(app.vols[i].analysis.as_ref().is_some_and(|a| a.insights.iter().all(|ins| ins.cmds.is_empty() && ins.items.iter().all(|it| it.clean == Clean::None))));
+        assert!(app.history_key(i).is_some_and(|k| k.starts_with("image-")));
+
+        // what is inside is no file on this PC: nothing opens, deletes or cleans it
+        let inside = t.path(bashrc);
+        assert!(app.inside_image(&inside) && app.inside_image(&inside.to_ascii_uppercase()));
+        assert!(!app.inside_image(&path) && !app.inside_image(&format!("{path}2\\x")) && !app.inside_image(&dir.to_string_lossy()));
+        for act in [Act::Explorer(inside.clone()), Act::Open(inside.clone()), Act::Terminal(inside.clone()), Act::Properties(inside.clone()), Act::Delete(i, vec![bashrc], true)] {
+            assert!(app.image_refusal(&act).is_some());
+        }
+        let plan = CleanPlan::new("x".into(), PlanKind::Delete, vec![app.entry_for(i, &t, bashrc, 0, "x".into(), Clean::Delete, None, false)], true);
+        assert!(app.image_refusal(&Act::Clean(plan)).is_some());
+        // the image file itself is one, and so is what other tabs show
+        for act in [Act::Explorer(path.clone()), Act::Properties(path.clone()), Act::Open("ms-settings:storagesense".into()), Act::Delete(0, vec![1], true), Act::Rescan(i)] {
+            assert!(app.image_refusal(&act).is_none());
+        }
+        let toasts = app.toasts.len();
+        app.acts.push(Act::Delete(i, vec![bashrc], true));
+        app.apply_acts();
+        assert!(app.plan.is_none() && app.toasts.len() == toasts + 1);
+        assert!(!t.rescannable(bashrc));
+
+        // sent again: the same tab; a restart as administrator names it
+        app.cur = 0;
+        app.scan_path(format!("{path}\\"), false);
+        assert_eq!(app.cur, i);
+        settle_scan(&mut app, i);
+        assert!(app.takeover_args().iter().any(|a| a.eq_ignore_ascii_case(&path)));
+
+        // a file that is no image gets no tab; one that only has the name of one says why it is not read
+        let tabs = app.vols.len();
+        std::fs::write(dir.join("notes.txt"), b"x").unwrap();
+        assert!(app.open_tab(&dir.join("notes.txt").to_string_lossy()).is_none());
+        assert!(app.open_tab(&dir.join("missing.vhdx").to_string_lossy()).is_none());
+        assert_eq!(app.vols.len(), tabs);
+        std::fs::write(dir.join("broken.vhdx"), vec![0x42u8; 70_000]).unwrap();
+        app.scan_path(dir.join("broken.vhdx").to_string_lossy().into_owned(), true);
+        let b = app.cur;
+        settle_scan(&mut app, b);
+        assert!(matches!(&app.vols[b].scan, ScanState::Failed(e) if e.starts_with("Not a VHDX image")), "{}", app.vols[b].tree.is_some());
+        // a tab of an image closes like a folder's
+        app.acts.push(Act::CloseVolume(i));
+        app.apply_acts();
+        assert!(app.vols[i].hidden && app.vols[i].tree.is_none() && !app.inside_image(&inside));
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

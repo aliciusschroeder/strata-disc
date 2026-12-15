@@ -48,5 +48,9 @@ windows = { version = "0.62", features = [
     "Wdk_Storage_FileSystem",
 ] }
 
+[dev-dependencies]
+# unpacks the disk image the tests look inside
+miniz_oxide = "0.9"
+
 [build-dependencies]
 embed-resource = "3"

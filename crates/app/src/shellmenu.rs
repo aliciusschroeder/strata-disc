@@ -1,5 +1,6 @@
 //! Explorer's right-click entry "Analyze with Strata" on folders, the
-//! background of an open folder and drives. The entries are verbs below
+//! background of an open folder, drives and virtual disk files (VHDX, VMDK).
+//! The entries are verbs below
 //! HKEY_CURRENT_USER, which need no administrator rights; Windows 11 lists
 //! such entries under "Show more options". The registry says whether they
 //! are there, not a setting.
@@ -63,7 +64,7 @@ pub fn repair() {
 pub fn cli(on: bool) {
     crate::platform::attach_console();
     match if on { register() } else { unregister() } {
-        Ok(()) if on => println!("\"{}\" added to Explorer's right-click menu of folders and drives.", launch::MENU_TEXT),
+        Ok(()) if on => println!("\"{}\" added to Explorer's right-click menu of folders, drives and virtual disks.", launch::MENU_TEXT),
         Ok(()) => println!("\"{}\" removed from Explorer's right-click menu.", launch::MENU_TEXT),
         Err(e) => {
             eprintln!("Explorer's right-click menu was not changed: {e}");

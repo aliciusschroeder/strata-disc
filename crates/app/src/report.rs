@@ -26,11 +26,11 @@ pub enum ReportScope {
 }
 
 /// Hover text of the menu entries.
-pub fn tip(drive: bool) -> String {
+/// The hover text of "Export … report" for a drive, a folder or a disk image (`VolKind::noun`).
+pub fn tip(of: &str) -> String {
     format!(
-        "Saves a JSON inventory of this {} that helps Strata recognize more: file types, matched rules and the folders it cannot identify yet. \
-         Sizes, names and paths only.",
-        if drive { "drive" } else { "folder" }
+        "Saves a JSON inventory of this {of} that helps Strata recognize more: file types, matched rules and the folders it cannot identify yet. \
+         Sizes, names and paths only."
     )
 }
 
@@ -171,6 +171,7 @@ impl StrataApp {
                 ("Folder report", "folder", file_tag(last_segment(&anon.path(&t.path(*n))), 32))
             }
             ReportScope::Drive(vi) if self.vols[vi].kind == VolKind::Folder => ("Folder report", "folder", file_tag(last_segment(&anon.path(&self.vols[vi].root_path)), 32)),
+            ReportScope::Drive(vi) if self.vols[vi].kind == VolKind::Image => ("Disk image report", "image", file_tag(&self.vols[vi].name, 32)),
             ReportScope::Drive(vi) => ("Drive report", "drive", file_tag(&self.vols[vi].name, 32)),
             ReportScope::System => ("System report", "system", String::new()),
         };
