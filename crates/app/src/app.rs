@@ -185,6 +185,9 @@ pub struct StrataApp {
     flags: Vec<String>,
     /// Explorer's menu entry as the registry has it, read while Settings are open.
     pub(crate) shell_menu: Option<strata_core::launch::MenuState>,
+    /// Folder tabs waiting for the scan of their drive, to be taken from its
+    /// tree: (folder, drive).
+    pub(crate) on_drive: Vec<(usize, usize)>,
 }
 
 /// Scans that start by themselves run this many at a time; several folders
@@ -285,6 +288,7 @@ impl StrataApp {
             instance: opts.instance,
             flags: opts.flags,
             shell_menu: None,
+            on_drive: Vec::new(),
         };
         if let Some(i) = &app.instance {
             i.attach(&ctx);
@@ -457,7 +461,121 @@ impl StrataApp {
     // ------------------------------------------------------------------
     // Jobs
 
+    /// Scans volume `i`. A folder on a drive scanned already is taken from
+    /// the drive's tree; when the drive can be read from its MFT (NTFS, with
+    /// administrator rights) the drive is scanned and the folder taken from
+    /// it, which is faster than walking the folder.
     pub(crate) fn start_scan(&mut self, i: usize) {
+        if self.vols[i].scan.busy() || self.vols[i].kind == VolKind::Demo {
+            return;
+        }
+        if let Some(d) = self.drive_of(i) {
+            // a rescan of the folder (F5) wants it as it is now
+            if self.vols[d].tree.is_some() && self.vols[i].tree.is_none() {
+                self.take_from_drive(i, d, false);
+                return;
+            }
+            if self.reads_mft(d) {
+                self.wait_for_drive(i, d);
+                return;
+            }
+        }
+        self.spawn_scan(i);
+    }
+
+    /// The drive tab that holds folder tab `i`.
+    fn drive_of(&self, i: usize) -> Option<usize> {
+        let v = &self.vols[i];
+        if v.kind != VolKind::Folder {
+            return None;
+        }
+        let path = v.root_path.as_str();
+        self.vols.iter().position(|d| {
+            let root = d.root_path.trim_end_matches(['\\', '/']);
+            d.kind == VolKind::Drive
+                && d.drive.is_some()
+                && !root.is_empty()
+                && path.get(..root.len()).is_some_and(|h| h.eq_ignore_ascii_case(root))
+                && path[root.len()..].starts_with(['\\', '/'])
+        })
+    }
+
+    /// Whether a scan of drive tab `d` reads its MFT (see `platform::scan_drive`).
+    fn reads_mft(&self, d: usize) -> bool {
+        cfg!(windows) && self.elevated && self.vols[d].drive.as_ref().is_some_and(|dr| dr.fs.eq_ignore_ascii_case("NTFS") && dr.kind != DriveKind::Network)
+    }
+
+    /// Folder tab `i` waits for a scan of drive tab `d`, started now unless
+    /// one runs, and shows its progress.
+    fn wait_for_drive(&mut self, i: usize, d: usize) {
+        self.scan_queue.retain(|&q| q != i);
+        if !self.vols[d].scan.busy() {
+            self.spawn_scan(d);
+        }
+        let ScanState::Scanning { prog, .. } = &self.vols[d].scan else {
+            self.spawn_scan(i);
+            return;
+        };
+        self.vols[i].scan = ScanState::Scanning { prog: prog.clone(), started: Instant::now() };
+        self.on_drive.retain(|w| w.0 != i);
+        self.on_drive.push((i, d));
+    }
+
+    /// Folder tab `i` no longer waits for its drive. False if it did not.
+    fn stop_waiting(&mut self, i: usize) -> bool {
+        let before = self.on_drive.len();
+        self.on_drive.retain(|w| w.0 != i);
+        if self.on_drive.len() == before {
+            return false;
+        }
+        self.vols[i].scan = if self.vols[i].tree.is_some() { ScanState::Done } else { ScanState::Idle };
+        true
+    }
+
+    /// Folder tab `i` gets its part of drive tab `d`'s tree. `fresh`: the
+    /// drive was scanned for it; a folder the tree does not have is then
+    /// walked, otherwise the drive is scanned again when that is fast.
+    fn take_from_drive(&mut self, i: usize, d: usize, fresh: bool) {
+        let Some(t) = self.vols[d].tree.clone() else {
+            return self.spawn_scan(i);
+        };
+        let path = self.vols[i].root_path.clone();
+        let Some(n) = t.resolve(&path).filter(|&n| t.is_dir(n) && n != t.root) else {
+            self.vols[i].scan = ScanState::Idle;
+            return if !fresh && self.reads_mft(d) { self.wait_for_drive(i, d) } else { self.spawn_scan(i) };
+        };
+        self.scan_queue.retain(|&q| q != i);
+        // waiting for the drive counts in the time the scan took
+        let started = match &self.vols[i].scan {
+            ScanState::Scanning { started, .. } => *started,
+            _ => Instant::now(),
+        };
+        self.vols[i].scan = ScanState::Scanning { prog: Arc::new(Progress::default()), started };
+        let name = self.vols[i].name.clone();
+        let tx = self.tx.clone();
+        let ctx = self.ctx.clone();
+        std::thread::Builder::new()
+            .name(format!("scan-{i}"))
+            .spawn(move || {
+                let info = strata_core::tree::TreeInfo {
+                    label: name.clone(),
+                    root_path: path,
+                    fs: t.info.fs.clone(),
+                    method: t.info.method,
+                    scanned_at: t.info.scanned_at,
+                    linux: t.info.linux,
+                    ..Default::default()
+                };
+                let mut sub = t.subtree(n, &name, info);
+                sub.info.scan_ms = started.elapsed().as_millis() as u64;
+                let _ = tx.send(Msg::Scanned(i, Ok(sub)));
+                ctx.request_repaint();
+            })
+            .ok();
+    }
+
+    /// Scans volume `i` itself: a drive as `platform::scan_drive` does, a folder walked.
+    fn spawn_scan(&mut self, i: usize) {
         if self.vols[i].scan.busy() || self.vols[i].kind == VolKind::Demo {
             return;
         }
@@ -942,6 +1060,8 @@ impl StrataApp {
                             break;
                         }
                     }
+                    let ok = r.is_ok();
+                    let cancelled = r.as_ref().err().is_some_and(|e| e == "cancelled");
                     match r {
                         Ok(t) => {
                             let ms = t.info.scan_ms;
@@ -959,6 +1079,23 @@ impl StrataApp {
                         Err(e) => {
                             self.vols[i].scan = ScanState::Failed(e);
                             self.settle(i);
+                        }
+                    }
+                    // folders waiting for this drive: taken from its tree, walked if it failed
+                    let waiting: Vec<usize> = self.on_drive.iter().filter(|w| w.1 == i).map(|w| w.0).collect();
+                    self.on_drive.retain(|w| w.1 != i);
+                    for f in waiting {
+                        if self.vols[f].hidden {
+                            continue;
+                        }
+                        if ok {
+                            self.take_from_drive(f, i, true);
+                        } else if cancelled {
+                            self.vols[f].scan = if self.vols[f].tree.is_some() { ScanState::Done } else { ScanState::Idle };
+                            self.settle(f);
+                        } else {
+                            self.vols[f].scan = ScanState::Idle;
+                            self.spawn_scan(f);
                         }
                     }
                 }
@@ -1522,7 +1659,10 @@ impl StrataApp {
                 Act::RescanItems(i, paths) => self.rescan_items(i, paths),
                 Act::CancelRescan(i) => self.cancel_rescan(i),
                 Act::Cancel(i) => {
-                    if let ScanState::Scanning { prog, .. } = &self.vols[i].scan {
+                    // a folder waiting for its drive lets the drive's scan go on
+                    if self.stop_waiting(i) {
+                        self.toast(format!("Scan of {} cancelled", self.vols[i].name), false);
+                    } else if let ScanState::Scanning { prog, .. } = &self.vols[i].scan {
                         prog.cancel.store(true, Ordering::Relaxed);
                     }
                 }
@@ -1585,7 +1725,9 @@ impl StrataApp {
                 Act::ScanSent(p) => self.scan_path(p, false),
                 Act::CloseVolume(i) => {
                     if self.vols[i].kind != VolKind::Drive || self.vols.iter().filter(|v| !v.hidden).count() > 1 {
-                        if let ScanState::Scanning { prog, .. } = &self.vols[i].scan {
+                        if self.stop_waiting(i) {
+                            // the drive's scan goes on
+                        } else if let ScanState::Scanning { prog, .. } = &self.vols[i].scan {
                             prog.cancel.store(true, std::sync::atomic::Ordering::Relaxed);
                         }
                         // ticks wait by path for the folder to be opened again
@@ -3042,6 +3184,63 @@ mod tests {
         app.scan_path(dir.join("missing").to_string_lossy().into_owned(), false);
         assert_eq!(app.vols.len(), tabs);
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn a_folder_on_a_scanned_drive_is_taken_from_its_tree() {
+        use strata_core::tree::{TreeBuilder, TreeInfo, NONE};
+        let cc = eframe::CreationContext::_new_kittest(egui::Context::default());
+        let mut app = StrataApp::new(&cc, Opts { demo: true, no_autoscan: true, ..Default::default() });
+        let drive_tree = |big: u64| {
+            let mut b = TreeBuilder::new(true);
+            let root = b.push(NONE, "X:", flags::DIR | flags::FS_ROOT, 0, 0, 0);
+            b.root = root;
+            let data = b.push(root, "Data", flags::DIR, 0, 0, 0);
+            b.push(data, "big.iso", 0, big, big, 0);
+            b.push(root, "other.bin", 0, 7, 4096, 0);
+            b.finalize(TreeInfo { root_path: "X:\\".into(), fs: "NTFS".into(), method: strata_core::tree::ScanMethod::Mft, ..Default::default() })
+        };
+        let dr = platform::Drive { letter: 'X', root: "X:\\".into(), label: String::new(), fs: "NTFS".into(), total: 0, free: 0, kind: DriveKind::Fixed, serial: 0 };
+        app.vols.push(Volume::new("X:".into(), "Local Disk".into(), Some(dr), VolKind::Drive, "X:\\".into()));
+        let d = app.vols.len() - 1;
+        app.install_tree(d, drive_tree(1 << 20), false);
+        // as Explorer writes it, in another case
+        app.vols.push(Volume::new("data".into(), "x:\\data".into(), None, VolKind::Folder, "x:\\data".into()));
+        let f = app.vols.len() - 1;
+        // what arrives for the folder tab is handled, the demo's own messages are not
+        let take = |app: &mut StrataApp| loop {
+            match app.rx.recv_timeout(std::time::Duration::from_secs(60)) {
+                Ok(Msg::Scanned(i, r)) if i == f => {
+                    app.tx.send(Msg::Scanned(i, r)).unwrap();
+                    app.process_msgs();
+                    break app.vols[f].tree.clone().unwrap();
+                }
+                Ok(_) => {}
+                Err(e) => panic!("{e}"),
+            }
+        };
+        assert_eq!(app.drive_of(f), Some(d));
+        app.start_scan(f);
+        let t = take(&mut app);
+        assert_eq!((t.info.method, t.node(t.root).size, t.info.root_path.as_str()), (strata_core::tree::ScanMethod::Mft, 1 << 20, "x:\\data"));
+        assert!(t.resolve("x:\\data\\big.iso").is_some() && t.resolve("x:\\data\\other.bin").is_none());
+        // a folder waiting for its drive gets its part of the new scan
+        app.vols[f].scan = ScanState::Scanning { prog: Arc::new(Progress::default()), started: Instant::now() };
+        app.on_drive.push((f, d));
+        app.tx.send(Msg::Scanned(d, Ok(drive_tree(2 << 20)))).unwrap();
+        app.process_msgs();
+        assert!(app.on_drive.is_empty());
+        assert_eq!(take(&mut app).node(app.vols[f].tree.as_ref().unwrap().root).size, 2 << 20);
+        // cancelled while waiting: the drive's scan goes on
+        let prog = Arc::new(Progress::default());
+        app.vols[d].scan = ScanState::Scanning { prog: prog.clone(), started: Instant::now() };
+        app.vols[f].scan = ScanState::Scanning { prog: prog.clone(), started: Instant::now() };
+        app.on_drive.push((f, d));
+        app.acts.push(Act::Cancel(f));
+        app.apply_acts();
+        assert!(!prog.cancelled() && app.on_drive.is_empty() && !app.vols[f].scan.busy() && app.vols[d].scan.busy());
+        // a folder on no drive tab is walked
+        assert_eq!(app.drive_of(0), None);
     }
 
     #[test]
