@@ -2037,6 +2037,7 @@ dependencies = [
  "libc",
  "lz4_flex",
  "memchr",
+ "miniz_oxide 0.9.1",
  "parking_lot",
  "rayon",
  "rustc-hash",

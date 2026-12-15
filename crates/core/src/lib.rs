@@ -14,6 +14,7 @@ pub mod query;
 pub mod rmtree;
 pub mod tree;
 pub mod treemap;
+pub mod vdisk;
 pub mod walk;
 pub mod wsl;
 
