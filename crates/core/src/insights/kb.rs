@@ -1015,6 +1015,7 @@ pub const SLACK_WHAT: &str =
     "Space allocated by the virtual disk file on Windows that the Linux filesystem no longer uses: blocks freed inside Linux but never returned to the host.";
 pub const SLACK_HOW: &str = "Compact the disk to give the space back to Windows: trim inside Linux, `wsl --shutdown`, then diskpart compact (Strata's compact command does all three). Sparse disks only need the trim.";
 pub const META_WHAT: &str = "Space used by the Linux filesystem itself: inode tables, journal and reserved blocks.";
+pub const UNREAD_VOLUME_WHAT: &str = "A partition of the disk image that Strata does not look inside: its file system is not NTFS or ext4, it is encrypted, or it is damaged. It is listed with its full size, so the tree adds up to the disk.";
 pub const UNACCOUNTED_WHAT: &str = "Used space on the volume that no readable file accounts for. Without administrator rights this includes folders that could not be opened; with them it is mostly filesystem reservations.";
 pub const HF_WHAT: &str = "Models and datasets downloaded by transformers, diffusers and huggingface_hub, stored once per revision in the hub cache.";
 pub const HF_HOW: &str = "Remove a repo with `hf cache rm model/<org>/<name> -y` (or delete its models--org--name folder); `hf cache prune -y` drops revisions no branch points to any more. Ages are download dates: a model loaded every day can still show as months old.";

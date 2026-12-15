@@ -5,6 +5,7 @@ pub mod ext4;
 pub mod fmt;
 pub mod hash;
 pub mod history;
+pub mod image;
 pub mod insights;
 pub mod inventory;
 pub mod kind;

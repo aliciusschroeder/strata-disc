@@ -2806,6 +2806,9 @@ pub fn explain(t: &Tree, id: u32, a: &Analysis) -> Option<Explanation> {
     if nd.flags & flags::FREE != 0 {
         return Some(Explanation { title: "Free space".into(), what: "Unallocated space on this volume.".into(), how: String::new(), safety: None });
     }
+    if nd.flags & flags::UNACCOUNTED != 0 && t.info.method == crate::tree::ScanMethod::Image && t.name(id) != "Unaccounted space" {
+        return Some(Explanation { title: "Partition not read".into(), what: kb::UNREAD_VOLUME_WHAT.into(), how: String::new(), safety: Some(Safety::Info) });
+    }
     if nd.flags & flags::UNACCOUNTED != 0 {
         return Some(Explanation { title: "Not attributed to files".into(), what: kb::UNACCOUNTED_WHAT.into(), how: String::new(), safety: Some(Safety::Info) });
     }

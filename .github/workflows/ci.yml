@@ -35,6 +35,18 @@ jobs:
       - run: cargo clippy -p strata-core -p strata-wslhelper --all-targets -- -D warnings
       - run: cargo test -p strata-core -p strata-wslhelper
 
+  images:
+    name: disk images (qemu-img, ntfs-3g)
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v7
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
+      - run: sudo apt-get update && sudo apt-get install -y qemu-utils ntfs-3g gdisk fdisk
+      - run: cargo build --release -p strata-core --example image_check
+      # root: ntfs-3g mounts the volume it fills
+      - run: sudo env IMAGE_CHECK="$PWD/target/release/examples/image_check" bash tools/disk_images.sh
+
   windows-clippy:
     name: clippy (windows-gnu)
     runs-on: ubuntu-latest
