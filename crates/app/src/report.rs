@@ -6,6 +6,8 @@ use crate::cleanlog;
 use crate::platform;
 use crate::state::VolKind;
 use serde::Serialize;
+use serde_json::ser::{CompactFormatter, Formatter, PrettyFormatter};
+use std::io::{self, Write};
 use std::path::PathBuf;
 use std::sync::Arc;
 use std::time::Instant;
@@ -30,12 +32,12 @@ pub enum ReportScope {
 pub fn tip(of: &str) -> String {
     format!(
         "Saves a JSON inventory of this {of} that helps Strata recognize more: file types, matched rules and the folders it cannot identify yet. \
-         Sizes, names and paths only."
+         Sizes, folder names, file name patterns and paths only."
     )
 }
 
 /// Version of the report's layout, for the tools that read it.
-const SCHEMA: u32 = 1;
+const SCHEMA: u32 = 2;
 
 /// Environment variables that move tool caches away from where the rules
 /// look; the only variables a report names.
@@ -90,6 +92,57 @@ struct Doc {
     inventories: Vec<Part>,
 }
 
+/// Indented JSON with every row of an inventory's lists on a line of its own:
+/// a drive has hundreds, and indenting what is in them doubles the file.
+struct RowLines {
+    pretty: PrettyFormatter<'static>,
+    /// Lists and objects open.
+    depth: usize,
+}
+
+impl RowLines {
+    /// The document, its inventories, one of them, a list in it.
+    const INDENTED: usize = 4;
+
+    fn inline(&self) -> bool {
+        self.depth > Self::INDENTED
+    }
+}
+
+/// Passes each call to the formatter in charge at the current depth.
+macro_rules! by_depth {
+    ($($name:ident($($first:ident)?) $(open $open:literal)? $(close $close:literal)?;)*) => {$(
+        fn $name<W: ?Sized + Write>(&mut self, w: &mut W $(, $first: bool)?) -> io::Result<()> {
+            $(self.depth += $open;)?
+            let r = if self.inline() { CompactFormatter.$name(w $(, $first)?) } else { self.pretty.$name(w $(, $first)?) };
+            $(self.depth -= $close;)?
+            r
+        }
+    )*};
+}
+
+impl Formatter for RowLines {
+    by_depth! {
+        begin_array() open 1;
+        end_array() close 1;
+        begin_array_value(first);
+        end_array_value();
+        begin_object() open 1;
+        end_object() close 1;
+        begin_object_key(first);
+        begin_object_value();
+        end_object_value();
+    }
+}
+
+/// The text of the report file.
+fn to_json(doc: &Doc) -> Result<String, String> {
+    let mut out = Vec::new();
+    let rows = RowLines { pretty: PrettyFormatter::new(), depth: 0 };
+    doc.serialize(&mut serde_json::Serializer::with_formatter(&mut out, rows)).map_err(|e| e.to_string())?;
+    String::from_utf8(out).map_err(|e| e.to_string())
+}
+
 /// The part of a file name taken from a volume or folder name: letters,
 /// digits, `.`, `_` and `-`, at most `max` of them.
 fn file_tag(s: &str, max: usize) -> String {
@@ -117,7 +170,7 @@ fn build(mut doc: Doc, jobs: Vec<(String, Arc<Tree>, Env, u32)>, anon: &mut Anon
     for (volume, t, env, scope) in jobs {
         let a = insights::analyze(&t, &env);
         let t0 = Instant::now();
-        let inv = inventory(&t, scope, &a, &doc.limits, anon);
+        let inv = inventory(&t, scope, &a, &doc.limits, env.now, anon);
         doc.inventories.push(Part { volume, analysis_ms: a.ms, inventory_ms: t0.elapsed().as_millis() as u64, inventory: inv });
     }
     doc
@@ -193,7 +246,7 @@ impl StrataApp {
         let ctx = self.ctx.clone();
         let spawned = std::thread::Builder::new().name("report".into()).spawn(move || {
             platform::background_priority();
-            let work = std::panic::AssertUnwindSafe(move || cleanlog::save_json(&prefix, &build(head, jobs, &mut anon)));
+            let work = std::panic::AssertUnwindSafe(move || to_json(&build(head, jobs, &mut anon)).and_then(|j| cleanlog::save_text(&prefix, &j)));
             // a failure ends the spinner too
             let r = std::panic::catch_unwind(work).unwrap_or_else(|_| Err("internal error while building the report".into()));
             let _ = tx.send(Msg::Report(title, r));
@@ -306,15 +359,22 @@ mod tests {
         };
         let scope = t.resolve("C:\\Users\\sam\\code").unwrap();
         let jobs = vec![("C:".to_string(), t.clone(), Env { min_bytes: 1, ..env.clone() }, t.root), ("C:".to_string(), t.clone(), Env { min_bytes: 1, ..env }, scope)];
-        let doc = build(head, jobs, &mut anon);
-        let raw = serde_json::to_string_pretty(&doc).unwrap();
+        let mut doc = build(head, jobs, &mut anon);
+        let raw = to_json(&doc).unwrap();
         // the volume and the inventory's own fields side by side, in their order
         let v: serde_json::Value = serde_json::from_str(&raw).unwrap();
         let parts = v["inventories"].as_array().unwrap();
         assert_eq!(parts.len(), 2);
-        assert_eq!((v["schema"].as_u64(), v["limits"]["exts"].as_u64()), (Some(1), Some(150)));
+        assert_eq!((v["schema"].as_u64(), v["limits"]["exts"].as_u64()), (Some(2), Some(150)));
         assert_eq!(parts[0]["volume"], "C:");
         assert_eq!(parts[1]["path"], "C:\\Users\\<user1>\\code");
+        // laid out by row, the content is the plain one
+        assert_eq!(v, serde_json::to_value(&doc).unwrap());
+        let rows = raw.lines().filter(|l| l.starts_with("        {\"")).count();
+        let lists = parts.iter().flat_map(|p| p.as_object().unwrap().values()).filter_map(|x| x.as_array());
+        assert_eq!(rows, lists.map(Vec::len).sum::<usize>());
+        assert_eq!(parts[0]["folder"]["path"], "C:\\");
+        assert_eq!(parts[1]["folder"]["files"], parts[1]["files"]);
         for k in ["extensions", "unknown_extensions", "rules", "insights", "unmatched", "names", "kinds", "flags"] {
             assert!(parts[0][k].as_array().is_some_and(|a| !a.is_empty()), "{k}");
         }
@@ -323,6 +383,10 @@ mod tests {
         for needle in ["\\\\sam\\\\", "/sam/", "\"sam\""] {
             assert!(!raw.to_lowercase().contains(needle), "{needle}");
         }
+        // the demo drive alone, more than a million files
+        doc.inventories.truncate(1);
+        let size = to_json(&doc).unwrap().len();
+        assert!(size < 256 * 1024, "{size} bytes");
     }
 
     #[test]
