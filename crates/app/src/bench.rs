@@ -80,6 +80,7 @@ pub fn run(args: &[String]) {
                     ram_bytes: crate::platform::ram_bytes(),
                     user: crate::platform::user_name(),
                     wsl: crate::platform::wsl_distros(),
+                    windows: crate::platform::running_windows(),
                     large_file: 1 << 30,
                     ..Default::default()
                 };

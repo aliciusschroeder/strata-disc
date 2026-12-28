@@ -640,7 +640,7 @@ pub fn os_info() -> serde_json::Value {
     #[cfg(windows)]
     {
         use windows::core::HSTRING;
-        use windows::Win32::System::Registry::{RegGetValueW, HKEY_LOCAL_MACHINE, RRF_RT_REG_DWORD, RRF_RT_REG_SZ};
+        use windows::Win32::System::Registry::{RegGetValueW, HKEY_LOCAL_MACHINE, RRF_RT_REG_SZ};
         let key = HSTRING::from("SOFTWARE\\Microsoft\\Windows NT\\CurrentVersion");
         let s = |v: &str| -> Option<String> {
             let mut buf = vec![0u16; 256];
@@ -648,10 +648,7 @@ pub fn os_info() -> serde_json::Value {
             let r = unsafe { RegGetValueW(HKEY_LOCAL_MACHINE, &key, &HSTRING::from(v), RRF_RT_REG_SZ, None, Some(buf.as_mut_ptr() as *mut _), Some(&mut len)) };
             r.is_ok().then(|| String::from_utf16_lossy(&buf[..(len as usize / 2).saturating_sub(1).min(buf.len())]))
         };
-        let mut ubr = 0u32;
-        let mut len = 4u32;
-        let ubr_ok = unsafe { RegGetValueW(HKEY_LOCAL_MACHINE, &key, &HSTRING::from("UBR"), RRF_RT_REG_DWORD, None, Some(&mut ubr as *mut u32 as *mut _), Some(&mut len)) }.is_ok();
-        let build = s("CurrentBuild");
+        let (build, ubr) = crate::platform::os_build();
         serde_json::json!({
             "os": std::env::consts::OS,
             "arch": std::env::consts::ARCH,
@@ -659,7 +656,7 @@ pub fn os_info() -> serde_json::Value {
             "windows": windows_major(build.as_deref()),
             "display_version": s("DisplayVersion"),
             "build": build,
-            "ubr": ubr_ok.then_some(ubr),
+            "ubr": ubr,
         })
     }
     #[cfg(not(windows))]
