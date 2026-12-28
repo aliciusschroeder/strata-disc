@@ -2,6 +2,8 @@
 
 ## [Unreleased]
 
+## [1.4.0] - 2026-12-28
+
 ### Added
 
 - Disk images: a VHDX or VMDK file opens in a tab that shows the files and folders on the virtual disk, read in place: nothing is mounted, no administrator rights are needed and the file is never written. Read are VHDX (fixed, dynamic, differencing disks with their parents such as Hyper-V checkpoints, and images whose log was left behind) and VMDK (monolithic and split sparse, flat, stream-optimized, snapshots with their parents), with a GPT, an MBR or no partition table, holding NTFS or ext2/3/4 volumes. Several volumes show as one folder each; partitions that are not read (EFI, swap, BitLocker and others) are listed with their size. Nothing in an image tab can be opened, deleted or cleaned, and insights only list what is there. The disk of a running WSL distro is scanned from inside the distro; an image a running virtual machine holds open says so. An image opens from Explorer's menu, dropped on the window, from the command line, or with "Look inside this disk image" on a `.vhdx` or `.vmdk` file in a scanned tree.
@@ -177,6 +179,7 @@ Initial release.
 - Command line: scan given folders, `--demo`, `--no-scan`, `--no-elevate`, `--bench`, `--bench-demo`.
 - CI, build and release workflows.
 
+[1.4.0]: https://github.com/aliciusschroeder/strata-disc/compare/v1.3.0...v1.4.0
 [1.3.0]: https://github.com/aliciusschroeder/strata-disc/compare/v1.2.0...v1.3.0
 [1.2.0]: https://github.com/aliciusschroeder/strata-disc/compare/v1.1.0...v1.2.0
 [1.1.0]: https://github.com/aliciusschroeder/strata-disc/compare/v1.0.0...v1.1.0
