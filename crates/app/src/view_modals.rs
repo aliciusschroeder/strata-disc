@@ -1187,7 +1187,7 @@ impl StrataApp {
                 let why = if busy { "A report is being written" } else { "Scan it first" };
                 ui.horizontal(|ui| {
                     let tip = "Saves a JSON inventory of every scanned drive, with Windows, WSL and Docker details and the cache folders moved by environment variables. \
-                               Sizes, names and paths only.";
+                               Sizes, folder names, file name patterns and paths only.";
                     if widgets::button(ui, &pal, Some(Icon::Layers), "Export system report", 0, !busy).on_hover_text(if busy { why } else { tip }).clicked() {
                         report = Some(crate::report::ReportScope::System);
                     }
@@ -1206,7 +1206,7 @@ impl StrataApp {
                     egui::Label::new(
                         egui::RichText::new(
                             "Reports list file types by extension, which of Strata's rules matched, and the large folders and frequent folder names \
-                             Strata cannot identify yet. Sizes, names and paths only, never file contents. A folder's report is in its right-click menu.",
+                             Strata cannot identify yet, with file name patterns, ages and sizes. Sizes, folder names, file name patterns and paths only, never file contents. A folder's report is in its right-click menu.",
                         )
                         .font(font(11.5))
                         .color(pal.text3),
