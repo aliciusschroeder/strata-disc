@@ -1,6 +1,7 @@
 //! Executes a confirmed cleanup plan.
 
-use crate::cleanlog::{CmdRec, EntryRec, ErrRec, Run, Status};
+use crate::cleanlog::{CmdRec, DockerRec, EntryRec, ErrRec, PlaceRec, Run, Status, Ticked};
+use crate::cmdrun::{self, Window};
 use crate::platform::{self, Deleted};
 use crate::state::{CleanEntry, CleanReport, CompactOpt, Dest, Removed};
 use rayon::prelude::*;
@@ -8,6 +9,8 @@ use rustc_hash::{FxHashMap, FxHashSet};
 use std::sync::atomic::{AtomicBool, AtomicU64, AtomicU8, Ordering};
 use std::sync::{Arc, OnceLock};
 use std::time::{Duration, Instant};
+use strata_core::cmdscript::{self, Step};
+use strata_core::dupstats::{Hashed, Stats};
 use strata_core::insights::{self, Clean, Cmd};
 use strata_core::tree::{flags, Tree};
 
@@ -35,6 +38,8 @@ pub enum Phase {
     Deleting,
     Commands,
     Compacting,
+    /// Sizing up the places the commands work on, right before they start.
+    Measuring,
 }
 
 /// Live state of a running cleanup, shared by the worker and the dialog.
@@ -86,6 +91,7 @@ impl CleanProgress {
             1 => Phase::Deleting,
             2 => Phase::Commands,
             3 => Phase::Compacting,
+            4 => Phase::Measuring,
             _ => Phase::Preparing,
         }
     }
@@ -141,9 +147,32 @@ pub struct Job {
     pub now: u32,
     pub demo: bool,
     pub progress: Arc<CleanProgress>,
+    /// Places the plan's commands and compactions work on, measured around them.
+    pub places: Vec<CmdPlace>,
     /// The history record as far as the app knows it (title, kind, volumes);
     /// the run fills in the rest.
     pub log: Run,
+}
+
+/// A place commands of a plan work on (see `StrataApp::command_places`).
+#[derive(Clone, Debug, PartialEq)]
+pub struct CmdPlace {
+    pub vol: usize,
+    /// Its path in the volume's tree, and inside its distro: (distro, Linux path).
+    pub path: String,
+    pub linux: Option<(String, String)>,
+    pub name: String,
+    /// A virtual disk file, and Docker Desktop's.
+    pub disk: bool,
+    pub docker: bool,
+    pub by: Vec<By>,
+}
+
+/// What works on a place: a command by its text and shell, or the compaction of a distro's disk.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum By {
+    Cmd(String, String),
+    Compact(String),
 }
 
 /// Adds `n` to `out`, or, when something inside it must stay, everything
@@ -176,12 +205,20 @@ fn recycle_bin_of(t: &Tree, n: u32, user_sid: Option<&str>) -> Option<(u32, Opti
 
 /// The report and the history record being filled in.
 struct Out {
+    /// The run's id.
+    id: String,
     rep: CleanReport,
     /// Per plan entry (unticked ones stay empty).
     log: Vec<EntryRec>,
     /// Errors that belong to no entry.
     errors: Vec<ErrRec>,
     cmds: Vec<CmdRec>,
+    places: Vec<PlaceRec>,
+    docker: Option<DockerRec>,
+    /// Free space of the volumes the commands work on, right before the first one started.
+    cmd_free: FxHashMap<usize, u64>,
+    /// Lookups left of the programs that hold a file.
+    lookups: u32,
     t0: Instant,
     /// When each entry was worked on (ms into the run, first to last).
     spans: Vec<Option<(u64, u64)>>,
@@ -192,12 +229,24 @@ struct Out {
 impl Out {
     /// An error about `path`, from plan entry `e` when there is one.
     fn err(&mut self, e: Option<usize>, path: &str, msg: String) {
-        let rec = ErrRec::new(path, &msg);
+        self.push_err(e, ErrRec::new(path, &msg));
+    }
+    fn push_err(&mut self, e: Option<usize>, rec: ErrRec) {
+        self.rep.errors.push((rec.path.clone(), rec.text()));
         match e {
             Some(e) => self.log[e].add_error(rec),
             None => self.errors.push(rec),
         }
-        self.rep.errors.push((path.to_string(), msg));
+    }
+    /// An error deleting target `t` on Windows: when something in it is in
+    /// use, with the programs that hold it.
+    fn delete_err(&mut self, t: &Target, msg: String) {
+        let mut rec = ErrRec::new(&t.path, &msg);
+        if self.lookups > 0 && maybe_in_use(rec.code, &msg) {
+            self.lookups -= 1;
+            rec.programs = platform::programs_using(&files_in_question(&t.path, &msg));
+        }
+        self.push_err(Some(t.entry), rec);
     }
     fn removed(&mut self, t: &Target, dest: Dest, bytes: u64) {
         match dest {
@@ -251,6 +300,43 @@ impl Out {
     }
 }
 
+/// Whether a delete that failed may have hit a file another program holds:
+/// in use or locked, a program that runs (its file reports "access denied"),
+/// or the shell saying only that something was in the way.
+fn maybe_in_use(code: Option<i64>, msg: &str) -> bool {
+    // as Windows error, or as an HRESULT made of one
+    let win = code.map(|c| if c >> 16 == 0x8007 { c & 0xFFFF } else { c });
+    matches!(win, Some(5 | 32 | 33)) || (code.is_none() && msg.contains("in use"))
+}
+
+/// The files to ask Windows about when deleting `path` failed with `msg`:
+/// the one the message names below it, else `path` itself, or for a folder
+/// the first files left in it (Windows tells the users of files only).
+fn files_in_question(path: &str, msg: &str) -> Vec<String> {
+    const MAX: usize = 400;
+    let sep = std::path::MAIN_SEPARATOR;
+    let named = msg.split_once(": ").map(|(rel, _)| format!("{}{sep}{rel}", path.trim_end_matches(sep))).filter(|p| platform::exists_exact(p));
+    let start = named.unwrap_or_else(|| path.to_string());
+    let mut out = Vec::new();
+    let mut dirs = std::collections::VecDeque::from([start]);
+    let mut looked = 0;
+    while let Some(p) = dirs.pop_front() {
+        // (a link is never followed)
+        let Ok(m) = std::fs::symlink_metadata(platform::exact_path(&p)) else { continue };
+        if m.is_file() {
+            out.push(p);
+        } else if m.is_dir() && looked < MAX {
+            looked += 1;
+            let names = std::fs::read_dir(platform::exact_path(&p)).into_iter().flatten().flatten();
+            dirs.extend(names.take(MAX).map(|e| format!("{}{sep}{}", p.trim_end_matches(sep), e.file_name().to_string_lossy())));
+        }
+        if out.len() >= MAX {
+            break;
+        }
+    }
+    out
+}
+
 /// Runs a confirmed plan: deletions first, then commands, one terminal per
 /// shell. When a WSL disk is compacted, the commands and the compaction run
 /// in one window, in order, so nothing runs while WSL is shut down. Once
@@ -261,15 +347,21 @@ pub fn execute(job: &Job) -> CleanReport {
     prog.set_phase(Phase::Preparing);
     let n = job.entries.len();
     let mut out = Out {
+        id: crate::cleanlog::new_id(),
         rep: CleanReport::default(),
         log: vec![EntryRec::default(); n],
         errors: Vec::new(),
         cmds: Vec::new(),
+        places: Vec::new(),
+        docker: None,
+        cmd_free: Default::default(),
+        lookups: 20,
         t0: Instant::now(),
         spans: vec![None; n],
         freed: Default::default(),
     };
     let mut run = job.log.clone();
+    run.id = out.id.clone();
     run.started = strata_core::fmt::now_secs();
     #[cfg(windows)]
     for v in run.volumes.iter_mut().filter(|v| v.live && !job.demo) {
@@ -444,7 +536,8 @@ pub fn execute(job: &Job) -> CleanReport {
     // compaction only for disks something was deleted inside of
     let wsl_deleted: FxHashSet<&str> = job.entries.iter().filter(|e| e.on && e.mode != Clean::Command).filter_map(|e| e.linux.as_ref().map(|l| l.0.as_str())).collect();
     let disks: Vec<(String, String)> = job.compact.iter().filter(|c| c.on && wsl_deleted.contains(c.distro.as_str())).map(|c| (c.distro.clone(), c.vhdx.clone())).collect();
-    out.cmds = cmds.iter().map(|c| CmdRec { text: c.text.clone(), shell: c.shell.clone(), admin: c.admin, started: false }).collect();
+    out.cmds = cmds.iter().map(|c| CmdRec { text: c.text.clone(), shell: c.shell.clone(), admin: c.admin, ..Default::default() }).collect();
+    out.cmds.extend(disks.iter().map(|(d, vhdx)| CmdRec { text: vhdx.clone(), shell: "powershell".into(), admin: true, compact: Some(d.clone()), ..Default::default() }));
     let bin_of = |&(ei, f): &(usize, u32)| (&job.entries[ei], &job.snap[&job.entries[ei].vol].1, f);
     prog.items_total.store((targets.len() + bins.len()) as u64, Ordering::Relaxed);
     prog.bytes_total.store(targets.iter().map(|t| t.bytes).sum::<u64>() + bins.iter().map(|b| bin_of(b).1.exclusive_alloc(b.1)).sum::<u64>(), Ordering::Relaxed);
@@ -528,7 +621,11 @@ pub fn execute(job: &Job) -> CleanReport {
     } else {
         delete(job, &targets, &mut done, elevated, &mut out);
         if !prog.stopped() {
-            run_commands(cmds, disks.clone(), prog, &mut out);
+            out.places = place_recs(&job.places, &out.cmds);
+            run_commands(job, &cmds, &disks, &mut out);
+            // a place belongs to the commands that started (each stays where the windows know it)
+            let started: Vec<bool> = out.cmds.iter().map(|c| c.started).collect();
+            out.places.iter_mut().for_each(|p| p.commands.retain(|&c| started[c]));
         }
     }
     let stopped = prog.stopped();
@@ -553,7 +650,8 @@ pub fn execute(job: &Job) -> CleanReport {
         let l = &mut out.log[ei];
         let is_cmd = e.mode == Clean::Command;
         // a command not started: stopped before it, or it failed to start
-        let cmd_missed = is_cmd && !e.cmd.as_ref().is_some_and(|c| out.cmds.iter().any(|x| x.text == c.text && x.shell == c.shell && x.started));
+        l.command = e.cmd.as_ref().filter(|_| is_cmd).and_then(|c| out.cmds.iter().position(|x| x.compact.is_none() && x.text == c.text && x.shell == c.shell));
+        let cmd_missed = is_cmd && !l.command.is_some_and(|c| out.cmds[c].started);
         let none_went = l.removed == 0 && l.bytes == 0;
         l.status = if !prepared[ei] || (cmd_missed && stopped) || (l.targets.max(l.within.is_some() as usize) > 0 && pending[ei] >= l.targets.max(1) && none_went) {
             Status::NotRun
@@ -563,6 +661,9 @@ pub fn execute(job: &Job) -> CleanReport {
             Status::Failed
         } else if l.error_count() > 0 || l.gone > 0 {
             Status::Partial
+        } else if is_cmd && !job.demo {
+            // how it ends comes later (see `Run::take`)
+            Status::Unknown
         } else {
             Status::Done
         };
@@ -571,6 +672,10 @@ pub fn execute(job: &Job) -> CleanReport {
         }
         l.label = e.label.clone();
         l.group = e.group.clone();
+        l.insight = e.origin.insight.clone();
+        l.rule = e.origin.rule.clone();
+        l.safety = e.origin.safety;
+        l.ticked = Some(if e.origin.suggested { Ticked::Default } else { Ticked::User });
         l.path = e.path.clone();
         (l.distro, l.linux) = e.linux.clone().unzip();
         l.mode = match &e.mode {
@@ -603,12 +708,15 @@ pub fn execute(job: &Job) -> CleanReport {
     run.entries = job.entries.iter().zip(out.log).filter(|x| x.0.on).map(|x| x.1).collect();
     run.unticked = job.entries.iter().filter(|e| !e.on).count();
     run.commands = out.cmds;
+    run.places = out.places;
+    run.docker = out.docker;
     run.compact_asked = disks.into_iter().map(|d| d.0).collect();
     run.compacting = rep.compacting.clone();
     run.errors = out.errors;
     (run.freed, run.recycled, run.wsl) = (rep.freed, rep.recycled, rep.wsl.iter().map(|x| x.1).sum());
     (run.items, run.items_removed) = (rep.items, rep.items_removed);
     for v in &mut run.volumes {
+        v.commands_free_before = out.cmd_free.get(&v.vol).copied();
         if job.demo {
             v.free_after = v.free_before.map(|f| f + out.freed.get(&v.vol).copied().unwrap_or(0));
         } else if v.live {
@@ -892,7 +1000,7 @@ fn delete(job: &Job, targets: &[Target], done: &mut [bool], elevated: bool, out:
                     None if finished => out.removed(t, if permanent { Dest::Freed } else { Dest::Recycled }, t.bytes),
                     e => {
                         if let Some(e) = e {
-                            out.err(Some(t.entry), &t.path, e);
+                            out.delete_err(t, e);
                         }
                         // what did go of a folder leaves the tree all the same
                         if let Some(gone) = walk {
@@ -936,107 +1044,239 @@ fn check(t: &Target) -> Option<Deleted> {
     }
 }
 
-/// Starts the plan's commands and the compaction, until a stop.
-fn run_commands(mut cmds: Vec<Cmd>, disks: Vec<(String, String)>, prog: &CleanProgress, out: &mut Out) {
-    prog.set_phase(Phase::Commands);
-    let started = |out: &mut Out, texts: &[String]| {
-        for c in out.cmds.iter_mut().filter(|c| texts.contains(&c.text)) {
-            c.started = true;
-        }
+/// The places of `cmds` as the history keeps them.
+fn place_recs(places: &[CmdPlace], cmds: &[CmdRec]) -> Vec<PlaceRec> {
+    let of = |by: &By| {
+        cmds.iter().position(|c| match by {
+            By::Cmd(text, shell) => c.compact.is_none() && &c.text == text && &c.shell == shell,
+            By::Compact(d) => c.compact.as_ref() == Some(d),
+        })
     };
+    let rec = |p: &CmdPlace| {
+        let mut commands: Vec<usize> = p.by.iter().filter_map(of).collect();
+        commands.sort_unstable();
+        commands.dedup();
+        let (distro, linux) = p.linux.clone().unzip();
+        PlaceRec { path: p.path.clone(), name: p.name.clone(), distro, disk: p.disk, commands, vol: p.vol, linux, docker: p.docker, ..Default::default() }
+    };
+    places.iter().map(rec).filter(|p| !p.commands.is_empty()).collect()
+}
+
+/// Commands that run in one shell, in the order they came.
+struct Group {
+    shell: String,
+    admin: bool,
+    steps: Vec<Step>,
+}
+
+/// Starts the plan's commands and the compaction, until a stop. The places
+/// they work on are measured right before (those inside WSL by the window).
+fn run_commands(job: &Job, cmds: &[Cmd], disks: &[(String, String)], out: &mut Out) {
+    let prog = &*job.progress;
+    prog.set_phase(Phase::Commands);
     // links (steam://uninstall/…) open one by one; the app behind them asks itself
-    for c in cmds.iter().filter(|c| c.shell == "url") {
+    for (i, c) in cmds.iter().enumerate().filter(|c| c.1.shell == "url") {
         if prog.stopped() {
             return;
         }
-        match platform::run_command(c) {
+        match platform::open_link(&c.text) {
             Ok(()) => {
                 out.rep.commands += 1;
-                started(out, std::slice::from_ref(&c.text));
+                out.cmds[i].started = true;
             }
             Err(e) => out.err(None, &c.text, e),
         }
     }
-    cmds.retain(|c| c.shell != "url");
-    // commands grouped per shell (and elevation level), in the order they came
-    let mut groups: Vec<((String, bool), Vec<String>)> = Vec::new();
     // compaction and anything else that shuts WSL down goes last
-    let (late, early): (Vec<&Cmd>, Vec<&Cmd>) = cmds.iter().partition(|c| c.text.contains("wsl --shutdown"));
-    for c in &early {
-        let key = (c.shell.clone(), c.admin);
-        match groups.iter_mut().find(|g| g.0 == key) {
-            Some(g) => g.1.push(c.text.clone()),
-            None => groups.push((key, vec![c.text.clone()])),
+    let (late, early): (Vec<(usize, &Cmd)>, Vec<(usize, &Cmd)>) = cmds.iter().enumerate().filter(|c| c.1.shell != "url").partition(|c| c.1.text.contains("wsl --shutdown"));
+    // commands grouped per shell (and elevation level)
+    let mut groups: Vec<Group> = Vec::new();
+    for (i, c) in &early {
+        let step = (*i, c.text.clone());
+        match groups.iter_mut().find(|g| g.shell == c.shell && g.admin == c.admin) {
+            Some(g) => g.steps.push(step),
+            None => groups.push(Group { shell: c.shell.clone(), admin: c.admin, steps: vec![step] }),
         }
     }
-    let wsl_body = |texts: &[String]| texts.iter().map(|t| format!("echo; echo '$ {}'; {}", t.replace('\'', ""), t)).collect::<Vec<_>>().join("\n");
-    let ps_body = |texts: &[String]| {
-        texts.iter().map(|t| format!("Write-Host ''; Write-Host {} -ForegroundColor Cyan\n{}", insights::ps_single_quoted(&format!("> {t}")), t)).collect::<Vec<_>>().join("\n")
-    };
+    let ps_steps = |steps: &[Step]| steps.iter().map(|(i, t)| cmdscript::ps_step(*i, "", t)).collect::<String>();
+    let texts = |steps: &[Step]| steps.iter().map(|s| s.1.as_str()).collect::<Vec<_>>().join("; ");
     if disks.is_empty() && late.is_empty() {
-        for ((shell, admin), texts) in groups {
-            if prog.stopped() {
-                return;
+        for (n, g) in groups.iter().enumerate() {
+            let ids: Vec<usize> = g.steps.iter().map(|s| s.0).collect();
+            let Some(mut w) = prepare(job, n, &ids, out) else { return };
+            let r = w.dir.clone().and_then(|dir| {
+                let at = dir.to_string_lossy().into_owned();
+                let child = match g.shell.strip_prefix("wsl:") {
+                    Some(d) => {
+                        let places = linux_places(&out.places, d, &ids);
+                        w.linux = places.iter().map(|p| p.0).collect();
+                        let name = cmdrun::write_script(&dir, 0, &cmdscript::bash_script(&g.steps, &places, true))?;
+                        platform::wsl_window(d, g.admin, &at, &name)?
+                    }
+                    None => platform::powershell_window(&cmdscript::ps_script(&at, &ps_steps(&g.steps)), g.admin)?,
+                };
+                Ok(w.opened(dir, child, ids.clone(), false))
+            });
+            match r {
+                Ok(w) => {
+                    out.rep.commands += ids.len();
+                    ids.iter().for_each(|&i| out.cmds[i].started = true);
+                    out.rep.windows.push(Arc::new(w));
+                }
+                Err(e) => out.err(None, &texts(&g.steps), e),
             }
-            let joined = if shell.starts_with("wsl:") { wsl_body(&texts) } else { ps_body(&texts) };
-            if let Err(err) = platform::run_command(&Cmd { text: joined, shell, admin }) {
-                out.err(None, &texts.join("; "), err);
-                continue;
-            }
-            out.rep.commands += texts.len();
-            started(out, &texts);
+            prog.set_phase(Phase::Commands);
         }
         return;
     }
     // WSL and Docker Desktop get shut down: everything runs in one window, in order,
     // so nothing is cut off and the disks are compacted after the space is freed
-    let mut ps = String::new();
-    let mut n = 0usize;
-    let mut all: Vec<String> = Vec::new();
-    for ((shell, admin), texts) in &groups {
-        match shell.strip_prefix("wsl:") {
-            Some(d) => match platform::write_wsl_script(&wsl_body(texts), false) {
-                Ok((dir, name)) => {
-                    ps.push_str(&format!("wsl -d {} {}--cd {} -- bash {name}\n", insights::ps_arg(d), if *admin { "-u root " } else { "" }, insights::ps_single_quoted(&dir)))
+    let compact: Vec<usize> = (0..disks.len()).map(|k| cmds.len() + k).collect();
+    let mut ids: Vec<usize> = early.iter().chain(&late).map(|c| c.0).chain(compact.iter().copied()).collect();
+    let Some(mut w) = prepare(job, 0, &ids, out) else { return };
+    let mut script = |dir: &std::path::Path, ids: &mut Vec<usize>, out: &mut Out| {
+        let at = dir.to_string_lossy().into_owned();
+        let mut ps = String::new();
+        for (n, g) in groups.iter().enumerate() {
+            let Some(d) = g.shell.strip_prefix("wsl:") else {
+                ps.push_str(&ps_steps(&g.steps));
+                continue;
+            };
+            let mine: Vec<usize> = g.steps.iter().map(|s| s.0).collect();
+            let places = linux_places(&out.places, d, &mine);
+            match cmdrun::write_script(dir, n, &cmdscript::bash_script(&g.steps, &places, false)) {
+                Ok(name) => {
+                    w.linux.extend(places.iter().map(|p| p.0));
+                    ps.push_str(&cmdscript::ps_wsl(d, g.admin, &at, &name, &g.steps));
                 }
-                Err(err) => {
-                    out.err(None, &texts.join("; "), err);
-                    continue;
+                Err(e) => {
+                    ids.retain(|i| !mine.contains(i));
+                    out.err(None, &texts(&g.steps), e);
                 }
-            },
-            None => {
-                ps.push_str(&ps_body(texts));
-                ps.push('\n');
             }
         }
-        n += texts.len();
-        all.extend(texts.iter().cloned());
-    }
-    let late_texts: Vec<String> = late.iter().map(|c| c.text.clone()).collect();
-    if !late_texts.is_empty() {
-        ps.push_str(&ps_body(&late_texts));
-        ps.push('\n');
-        n += late_texts.len();
-        all.extend(late_texts);
-    }
-    let names: Vec<String> = disks.iter().map(|d| d.0.clone()).collect();
+        if w.docker {
+            ps.push_str(cmdscript::PS_DOCKER);
+        }
+        ps.push_str(&ps_steps(&late.iter().map(|(i, c)| (*i, c.text.clone())).collect::<Vec<_>>()));
+        if !disks.is_empty() {
+            let names: Vec<&str> = disks.iter().map(|d| d.0.as_str()).collect();
+            ps.push_str(&format!("Write-Host ''; Write-Host {} -ForegroundColor Cyan\n", insights::ps_single_quoted(&format!("> compacting {}", names.join(", ")))));
+            ps.push_str(&format!("{}\n", insights::compact_prepare(disks)));
+            for (&i, (d, vhdx)) in compact.iter().zip(disks) {
+                ps.push_str(&cmdscript::ps_step(i, &format!("compact {d}"), &insights::compact_disk(vhdx)));
+            }
+        }
+        cmdscript::ps_script(&at, &ps)
+    };
     if !disks.is_empty() {
         prog.set_phase(Phase::Compacting);
-        ps.push_str(&format!("Write-Host ''; Write-Host {} -ForegroundColor Cyan\n", insights::ps_single_quoted(&format!("> compacting {}", names.join(", ")))));
-        ps.push_str(&insights::compact_script_all(&disks));
-    }
-    if prog.stopped() {
-        return;
     }
     let admin = !disks.is_empty() || cmds.iter().any(|c| c.admin);
-    match platform::run_command(&Cmd { text: ps, shell: "powershell".into(), admin }) {
-        Ok(()) => {
-            out.rep.commands += n;
-            out.rep.compacting = names;
-            started(out, &all);
+    let r = w.dir.clone().and_then(|dir| {
+        let ps = script(&dir, &mut ids, out);
+        let child = platform::powershell_window(&ps, admin)?;
+        Ok((dir, child))
+    });
+    match r {
+        Ok((dir, child)) => {
+            out.rep.commands += ids.iter().filter(|&&i| i < cmds.len()).count();
+            out.rep.compacting = disks.iter().map(|d| d.0.clone()).collect();
+            ids.iter().for_each(|&i| out.cmds[i].started = true);
+            out.rep.windows.push(Arc::new(w.opened(dir, child, ids, true)));
         }
         Err(e) => out.err(None, if disks.is_empty() { "commands" } else { "compacting the WSL disk" }, e),
     }
+}
+
+/// What `prepare` found out for a window not open yet.
+struct Prepared {
+    dir: Result<std::path::PathBuf, String>,
+    linux: Vec<usize>,
+    docker: bool,
+    drives: Vec<(usize, String)>,
+}
+
+impl Prepared {
+    fn opened(&self, dir: std::path::PathBuf, child: platform::Child, cmds: Vec<usize>, shutdown: bool) -> Window {
+        Window { dir, child, cmds, linux: self.linux.clone(), docker: self.docker, shutdown, drives: self.drives.clone() }
+    }
+}
+
+/// Looks at everything commands `ids` work on right before their window `n`
+/// opens: the size of their places on Windows not measured yet (another window
+/// may work on them too), Docker's figures, the free space of the drives. None
+/// when it was stopped meanwhile.
+fn prepare(job: &Job, n: usize, ids: &[usize], out: &mut Out) -> Option<Prepared> {
+    let prog = &*job.progress;
+    if prog.stopped() {
+        return None;
+    }
+    let mine = |p: &PlaceRec| p.commands.iter().any(|c| ids.contains(c));
+    prog.set_phase(Phase::Measuring);
+    let mut vols: Vec<usize> = out.places.iter().filter(|p| mine(p)).map(|p| p.vol).collect();
+    vols.sort_unstable();
+    vols.dedup();
+    for &v in &vols {
+        let todo: Vec<usize> =
+            (0..out.places.len()).filter(|&i| out.places[i].vol == v && out.places[i].distro.is_none() && out.places[i].before.is_none() && mine(&out.places[i])).collect();
+        let paths: Vec<String> = todo.iter().map(|&i| out.places[i].path.clone()).collect();
+        for (i, size) in todo.into_iter().zip(sizes(&paths, &job.disks, prog)) {
+            out.places[i].before = size;
+        }
+    }
+    // Docker's figures around its own commands; a compaction alone changes nothing in them
+    let docker =
+        out.places.iter().any(|p| p.docker && p.commands.iter().any(|&c| ids.contains(&c) && out.cmds[c].compact.is_none() && !out.cmds[c].text.contains("wsl --shutdown")));
+    if docker && out.docker.is_none() {
+        out.docker = Some(DockerRec { before: platform::docker_df(), after: None });
+    }
+    let drives: Vec<(usize, String)> = job.log.volumes.iter().filter(|v| v.live && vols.contains(&v.vol)).map(|v| (v.vol, v.root.clone())).collect();
+    for (v, root) in &drives {
+        if let Some(s) = platform::disk_space(root) {
+            out.cmd_free.entry(*v).or_insert(s.free);
+        }
+    }
+    if prog.stopped() {
+        return None;
+    }
+    prog.set_current("");
+    prog.set_phase(Phase::Commands);
+    Some(Prepared { dir: cmdrun::result_dir(&out.id, n), linux: Vec::new(), docker, drives })
+}
+
+/// Bytes `paths` (on one volume) take on disk now, as a rescan counts them: 0
+/// for one that is gone, None for one that cannot be read or after a stop.
+fn sizes(paths: &[String], disks: &[String], prog: &CleanProgress) -> Vec<Option<u64>> {
+    let Some(first) = paths.first() else { return Vec::new() };
+    prog.set_current(first);
+    let inside: Vec<String> = disks.iter().filter(|d| paths.iter().any(|p| strata_core::walk::below(d, p, true).is_some())).cloned().collect();
+    let walk = strata_core::walk::Progress::default();
+    let fresh = std::thread::scope(|s| {
+        let h = s.spawn(|| platform::rescan_paths(paths, &inside, &walk));
+        while !h.is_finished() {
+            if prog.stopped() {
+                walk.cancel.store(true, Ordering::Relaxed);
+            }
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        h.join().ok()
+    });
+    let Some(t) = fresh.filter(|_| !prog.stopped()) else { return vec![None; paths.len()] };
+    paths
+        .iter()
+        .map(|p| match t.find_child_exact(t.root, p) {
+            Some(c) => (t.node(c).flags & flags::ERROR == 0).then(|| t.node(c).alloc),
+            None => Some(0),
+        })
+        .collect()
+}
+
+/// The places inside distro `d` commands `ids` work on: (index, Linux path).
+/// One whose name the scan could not keep exactly is left out.
+fn linux_places(places: &[PlaceRec], d: &str, ids: &[usize]) -> Vec<(usize, String)> {
+    let here = |p: &PlaceRec| p.distro.as_deref() == Some(d) && p.commands.iter().any(|c| ids.contains(c));
+    places.iter().enumerate().filter(|(_, p)| here(p)).filter_map(|(i, p)| Some((i, p.linux.clone().filter(|l| !l.is_empty() && !l.contains('\u{FFFD}'))?))).collect()
 }
 
 /// Sampled then full hashing (within a read budget) of size-matched files,
@@ -1122,14 +1362,25 @@ fn hash_id(hex: &str) -> Option<u128> {
     u128::from_str_radix(hex.get(..32)?, 16).ok()
 }
 
+/// Bytes read in full at most to confirm the matches of one search.
+pub const READ_BUDGET: u64 = 24 << 30;
+
 /// Duplicate files among the size groups and duplicate folders among the
 /// folder candidates (`dupes::folder_groups`): (files, folders). Every file
 /// involved gets a sampled hash; the most wasteful matches get full hashes
-/// within a read budget, files first, folders from what is left.
-pub fn find_duplicates(t: &Tree, groups: &[Vec<u32>], folders: &[Vec<u32>], cancel: &AtomicBool) -> (Vec<strata_core::dupes::DupGroup>, Vec<strata_core::dupes::DupGroup>) {
-    use strata_core::dupes::{confirm_folders, DupGroup};
+/// within a read budget of `budget` bytes, files first, folders from what is
+/// left. `stats` counts what was read and what was not.
+pub fn find_duplicates(
+    t: &Tree,
+    groups: &[Vec<u32>],
+    folders: &[Vec<u32>],
+    budget: u64,
+    cancel: &AtomicBool,
+    stats: &mut Stats,
+) -> (Vec<strata_core::dupes::DupGroup>, Vec<strata_core::dupes::DupGroup>) {
+    use strata_core::dupes::{confirm_folders, folder_files, DupGroup};
     let stop = || cancel.load(Ordering::Relaxed);
-    let hash_nodes = |nodes: &[u32], full: bool| -> FxHashMap<u32, String> {
+    let hash_nodes = |nodes: &[u32], full: bool, stats: &mut Stats| -> FxHashMap<u32, String> {
         let mut out = FxHashMap::default();
         let mut local: Vec<(u32, String)> = Vec::new();
         let mut linux: FxHashMap<String, Vec<(u32, String)>> = FxHashMap::default();
@@ -1149,6 +1400,7 @@ pub fn find_duplicates(t: &Tree, groups: &[Vec<u32>], folders: &[Vec<u32>], canc
                     h
                 };
                 if let Some(h) = hit {
+                    stats.hashed(t, n, full, Hashed::Cached);
                     out.insert(n, h);
                     continue;
                 }
@@ -1181,6 +1433,7 @@ pub fn find_duplicates(t: &Tree, groups: &[Vec<u32>], folders: &[Vec<u32>], canc
                 s.small.clear();
             }
             for (n, h) in fresh {
+                stats.hashed(t, n, full, Hashed::Read);
                 let k = key(n, &t.path(n));
                 if small(n) {
                     s.small.insert(k, h.clone());
@@ -1192,32 +1445,16 @@ pub fn find_duplicates(t: &Tree, groups: &[Vec<u32>], folders: &[Vec<u32>], canc
                 out.insert(n, h);
             }
         });
+        for &n in nodes.iter().filter(|&n| !out.contains_key(n)) {
+            stats.hashed(t, n, full, Hashed::Unreadable);
+        }
         out
     };
-    // every file below the folder candidates, for their content check
-    let in_groups: FxHashSet<u32> = groups.iter().flatten().copied().collect();
-    let mut all: Vec<u32> = groups.iter().flatten().copied().collect();
-    let mut walked: FxHashSet<u32> = FxHashSet::default();
-    for &m in folders.iter().flatten() {
-        let mut stack = vec![m];
-        while let Some(d) = stack.pop() {
-            if !walked.insert(d) {
-                continue;
-            }
-            for &c in t.children(d) {
-                let nd = t.node(c);
-                if nd.flags & flags::DELETED != 0 {
-                    continue;
-                }
-                if nd.is_dir() || nd.child_count > 0 {
-                    stack.push(c);
-                } else if !in_groups.contains(&c) {
-                    all.push(c);
-                }
-            }
-        }
-    }
-    let partial = hash_nodes(&all, false);
+    // and every file below the folder candidates, for their content check
+    let extra = folder_files(t, groups, folders);
+    let all: Vec<u32> = groups.iter().flatten().chain(&extra).copied().collect();
+    let partial = hash_nodes(&all, false, stats);
+    stats.sampled(t, groups, &extra, |n| partial.contains_key(&n));
     let mut cands: Vec<Vec<u32>> = Vec::new();
     for g in groups {
         let mut by: FxHashMap<&str, Vec<u32>> = FxHashMap::default();
@@ -1234,20 +1471,22 @@ pub fn find_duplicates(t: &Tree, groups: &[Vec<u32>], folders: &[Vec<u32>], canc
     }
     // full hashes for the most wasteful groups within a read budget, in one batch
     // (one helper start per distro instead of one per group)
-    let mut budget: u64 = 24 << 30;
+    stats.figures.read_budget.limit = budget;
+    let mut left = budget;
     let mut chosen: Vec<Vec<u32>> = Vec::new();
     let mut files = Vec::new();
     for g in cands {
         let cost = t.node(g[0]).size * g.len() as u64;
-        if cost <= budget {
-            budget -= cost;
+        if cost <= left {
+            left -= cost;
             chosen.push(g);
         } else {
+            stats.figures.read_budget.unverified_groups.add(1, cost);
             files.push(DupGroup { size: t.node(g[0]).size, nodes: g, verified: false });
         }
     }
     let all: Vec<u32> = chosen.iter().flatten().copied().collect();
-    let mut full = hash_nodes(&all, true);
+    let mut full = hash_nodes(&all, true, stats);
     for g in chosen {
         let mut by: FxHashMap<&str, Vec<u32>> = FxHashMap::default();
         for n in &g {
@@ -1294,17 +1533,20 @@ pub fn find_duplicates(t: &Tree, groups: &[Vec<u32>], folders: &[Vec<u32>], canc
         .map(|(_, missing)| {
             let new: Vec<u32> = missing.iter().copied().filter(|n| !queued.contains(n)).collect();
             let cost: u64 = new.iter().map(|&n| t.node(n).size).sum();
-            let fits = cost <= budget;
+            let fits = cost <= left;
             if fits {
-                budget -= cost;
+                left -= cost;
                 queued.extend(&new);
                 read.extend(new);
+            } else {
+                stats.figures.read_budget.unverified_groups.add(1, cost);
             }
             fits
         })
         .collect();
+    stats.figures.read_budget.used = budget - left;
     if !read.is_empty() && !stop() {
-        full.extend(hash_nodes(&read, true));
+        full.extend(hash_nodes(&read, true, stats));
     }
     let content = |n: u32| if whole(n) { sample(n) } else { full.get(&n).and_then(|h| hash_id(h)).map(|id| (id, true)) };
     for ((g, missing), picked) in pending.into_iter().zip(picked) {
@@ -1343,6 +1585,7 @@ mod tests {
             cmd: None,
             admin: false,
             group: String::new(),
+            origin: Default::default(),
             on,
             danger: None,
             keep: Vec::new(),
@@ -1368,6 +1611,7 @@ mod tests {
             demo: true,
             progress: Default::default(),
             log: Run::default(),
+            places: vec![],
         }
     }
 
@@ -1532,13 +1776,70 @@ mod tests {
         assert_eq!(r.entries[3].within.as_deref(), Some("Work"));
         assert_eq!((r.entries[0].mode.as_str(), r.entries[0].files), ("older than 7 days", 1));
         assert_eq!(r.entries[4].mode, "command");
-        assert_eq!(r.commands, vec![CmdRec { text: "pnpm store prune".into(), shell: "powershell".into(), admin: false, started: true }]);
+        assert_eq!(r.commands, vec![CmdRec { text: "pnpm store prune".into(), shell: "powershell".into(), started: true, ..Default::default() }]);
         assert!(r.started > 0 && r.ended >= r.started && r.version == env!("CARGO_PKG_VERSION"));
         // stopped before the start: nothing went, every entry says so
         let j2 = job(&t, j.entries.clone(), &[], true, None);
         j2.progress.cancel.store(true, Ordering::Relaxed);
         let r2 = execute(&j2).run;
         assert!(r2.cancelled && r2.entries.iter().all(|e| e.status == Status::NotRun) && r2.commands.iter().all(|c| !c.started));
+    }
+
+    #[test]
+    fn what_holds_a_file_is_looked_for_where_it_can_be() {
+        assert!(maybe_in_use(Some(32), "") && maybe_in_use(Some(5), "") && maybe_in_use(Some(0x80070020), ""));
+        assert!(maybe_in_use(None, "not removed (in use, or cancelled)"));
+        assert!(!maybe_in_use(Some(2), "") && !maybe_in_use(None, "the path is too long"));
+        let d = std::env::temp_dir().join(format!("strata-inuse-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&d);
+        std::fs::create_dir_all(d.join("sub")).unwrap();
+        std::fs::write(d.join("a.txt"), "a").unwrap();
+        std::fs::write(d.join("sub").join("b.txt"), "b").unwrap();
+        let p = |x: &str| d.join(x).to_string_lossy().into_owned();
+        let root = d.to_string_lossy().into_owned();
+        let sub = format!("sub{}b.txt", std::path::MAIN_SEPARATOR);
+        // the file the message names, else every file in the folder, or the file itself
+        assert_eq!(files_in_question(&root, &format!("{sub}: The process cannot access the file (os error 32)")), [p(&sub)]);
+        let mut all = files_in_question(&root, "Access is denied. (os error 5)");
+        all.sort();
+        assert_eq!(all, [p("a.txt"), p(&sub)]);
+        assert_eq!(files_in_question(&p("a.txt"), "Access is denied. (os error 5)"), [p("a.txt")]);
+        assert!(files_in_question(&p("gone"), "x").is_empty());
+        // whoever holds them (nobody, or not known), asking is harmless
+        let _ = platform::programs_using(&all);
+        let _ = std::fs::remove_dir_all(&d);
+        let rec = ErrRec { programs: vec!["Code".into(), "node".into()], ..ErrRec::new("x", "in use (os error 32)") };
+        assert_eq!(rec.text(), "in use (os error 32) \u{2014} in use by Code, node");
+    }
+
+    #[test]
+    fn places_belong_to_the_commands_of_the_run() {
+        let c = |text: &str, compact: Option<&str>| CmdRec { text: text.into(), shell: "wsl:U".into(), compact: compact.map(String::from), ..Default::default() };
+        let cmds = [c("a", None), c("b", None), c("C:\\x.vhdx", Some("U"))];
+        let p = |path: &str, linux: Option<&str>, by: Vec<By>| CmdPlace {
+            vol: 0,
+            path: path.into(),
+            linux: linux.map(|l| ("U".to_string(), l.to_string())),
+            name: path.into(),
+            disk: false,
+            docker: false,
+            by,
+        };
+        let cmd = |t: &str| By::Cmd(t.into(), "wsl:U".into());
+        let places = place_recs(
+            &[
+                p("1", Some("/a"), vec![cmd("b"), cmd("a")]),
+                p("2", None, vec![By::Compact("U".into())]),
+                p("3", None, vec![cmd("other")]),
+                p("4", Some("/bad\u{FFFD}"), vec![cmd("a")]),
+            ],
+            &cmds,
+        );
+        assert_eq!(places.iter().map(|p| (p.path.as_str(), p.commands.clone())).collect::<Vec<_>>(), [("1", vec![0, 1]), ("2", vec![2]), ("4", vec![0])]);
+        // measured by the script: those of its distro and commands, whose names are known exactly
+        assert_eq!(linux_places(&places, "U", &[1]), [(0, "/a".to_string())]);
+        assert_eq!(linux_places(&places, "U", &[0]), [(0, "/a".to_string())]);
+        assert!(linux_places(&places, "V", &[0]).is_empty() && linux_places(&places, "U", &[2]).is_empty());
     }
 
     #[test]
@@ -1900,6 +2201,7 @@ mod tests {
             cmd: None,
             admin: false,
             group: String::new(),
+            origin: Default::default(),
             on: true,
             danger: None,
             keep: Vec::new(),
@@ -2281,6 +2583,7 @@ mod tests {
             cmd: None,
             admin: false,
             group: String::new(),
+            origin: Default::default(),
             on: true,
             danger: None,
             keep: Vec::new(),
@@ -2333,7 +2636,7 @@ mod tests {
     fn duplicate_folders_are_confirmed_by_their_content() {
         use strata_core::dupes::{folder_groups, DupGroup};
         let stop = AtomicBool::new(false);
-        let find = |t: &Tree| find_duplicates(t, &[], &folder_groups(t, 1, 100_000), &stop);
+        let find = |t: &Tree| find_duplicates(t, &[], &folder_groups(t, 1, 100_000), READ_BUDGET, &stop, &mut Stats::default());
         let sorted = |g: &DupGroup| {
             let mut v = g.nodes.clone();
             v.sort_unstable();
@@ -2367,6 +2670,51 @@ mod tests {
         let dirs = find(&t).1;
         let top = dirs.iter().find(|g| g.nodes.contains(&a)).expect("a likely match");
         assert!(top.nodes.contains(&b) && !top.verified, "{dirs:?}");
+        let _ = std::fs::remove_dir_all(&base);
+    }
+
+    /// The search says what it read, what it could not read and what the read
+    /// budget left unconfirmed.
+    #[cfg(windows)]
+    #[test]
+    fn a_search_counts_what_it_read() {
+        use strata_core::dupes::{folder_groups_counted, index, size_groups_counted};
+        use strata_core::dupstats::{Found, Reason, Tally};
+        const BIG: u64 = 600 * 1024;
+        let find = |t: &Tree, budget: u64| {
+            let mut s = Stats::default();
+            let groups = size_groups_counted(t, BIG, 6000, &mut s);
+            let folders = folder_groups_counted(t, 1, 100_000, &mut s);
+            let (files, dirs) = find_duplicates(t, &groups, &folders, budget, &AtomicBool::new(false), &mut s);
+            s.found(&index(t, &files, &dirs));
+            let mut sum = s.figures.files.left_out.total();
+            sum.add(s.figures.files.compared.count, s.figures.files.compared.logical);
+            assert_eq!(s.figures.files.considered, sum);
+            // every file compared or unreadable had its sample taken, on one side or the other
+            let sampled: u64 = s.figures.samples.iter().map(|r| r.cached.count + r.read.count).sum();
+            assert_eq!(s.figures.files.compared.count, sampled);
+            s
+        };
+        let big = |count: u64| Tally { count, logical: count * BIG };
+        // all read: the big file twice, and the four small ones with their folders
+        let (base, t) = dup_dirs("dupstats", &["A", "B"]);
+        let g = find(&t, 2 * BIG).figures;
+        assert_eq!((g.samples.len(), g.samples[0].place.as_str(), g.samples[0].read.count, g.samples[0].cached.count), (1, "Windows", 6, 0));
+        assert_eq!((g.full_reads[0].read, g.read_budget.used, g.read_budget.unverified_groups.count), (big(2), 2 * BIG, 0));
+        assert_eq!((g.confirmed.sets, g.likely), (1, Found::default()));
+        // one byte short: the file, the folders and their sub folders stay likely
+        let g = find(&t, 2 * BIG - 1).figures;
+        assert_eq!((g.samples[0].read.count, g.samples[0].cached.count), (0, 6));
+        assert_eq!((g.full_reads.len(), g.read_budget.used, g.read_budget.unverified_groups), (0, 0, Tally { count: 3, logical: 6 * BIG }));
+        assert_eq!((g.confirmed, g.likely.sets), (Found::default(), 1));
+        let _ = std::fs::remove_dir_all(&base);
+        // a file gone after the scan
+        let (base, t) = dup_dirs("dupstatsgone", &["A", "B"]);
+        std::fs::remove_file(base.join("B").join("sub").join("big.bin")).unwrap();
+        let s = find(&t, READ_BUDGET);
+        assert_eq!((s.figures.samples[0].unreadable, s.figures.files.left_out.get(Reason::Unreadable)), (big(1), big(1)));
+        assert_eq!(s.within(&t, t.resolve_from(t.root, &["B"]).unwrap()).left_out.get(Reason::Unreadable), big(1));
+        assert_eq!(s.within(&t, t.resolve_from(t.root, &["A"]).unwrap()).left_out.total(), Tally::default());
         let _ = std::fs::remove_dir_all(&base);
     }
 
@@ -2446,6 +2794,7 @@ mod tests {
             cmd: None,
             admin: false,
             group: String::new(),
+            origin: Default::default(),
             on: true,
             danger: None,
             keep: Vec::new(),

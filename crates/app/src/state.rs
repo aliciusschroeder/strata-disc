@@ -47,7 +47,7 @@ pub struct Settings {
     pub maximized: bool,
     /// WSL items in insights: cards of their own per distro, or together with Windows items.
     pub wsl_cards: WslCards,
-    /// Reports replace user names in the paths they list.
+    /// Reports and the diagnostics replace user names and account SIDs.
     pub anonymize_reports: bool,
     /// The tree table folds folders smaller than `tree_fold_dir_mb` into one row.
     pub tree_fold_dirs: bool,
@@ -124,6 +124,16 @@ pub enum ScanState {
 impl ScanState {
     pub fn busy(&self) -> bool {
         matches!(self, ScanState::Scanning { .. })
+    }
+
+    /// The state as the diagnostics name it, with the error of a failed scan.
+    pub fn told(&self) -> (&'static str, Option<&str>) {
+        match self {
+            ScanState::Idle => ("idle", None),
+            ScanState::Scanning { .. } => ("scanning", None),
+            ScanState::Done => ("done", None),
+            ScanState::Failed(e) => ("failed", Some(e)),
+        }
     }
 }
 
@@ -216,6 +226,8 @@ pub struct Volume {
     /// Bumped whenever a new analysis is installed (the cleanup colors follow it).
     pub analysis_seq: u64,
     pub analyzing: bool,
+    /// Why the latest analysis broke off, if it did.
+    pub analysis_error: Option<String>,
     pub cleanup: Arc<FxHashMap<u32, Safety>>,
     pub growth: Option<Growth>,
     /// The snapshot the growth card compares against, to redo it after a cleanup.
@@ -231,6 +243,10 @@ pub struct Volume {
     pub dupes: Option<Arc<strata_core::dupes::DupIndex>>,
     pub dupes_gen: u64,
     pub dupes_running: bool,
+    /// When the latest search for duplicates started.
+    pub dupes_started: Option<std::time::Instant>,
+    /// The latest search was stopped, after this many milliseconds, and none started since.
+    pub dupes_stopped: Option<u64>,
     pub dupes_cancel: Arc<std::sync::atomic::AtomicBool>,
     /// Closed folder tabs stay in the list so volume indices remain stable.
     pub hidden: bool,
@@ -248,6 +264,8 @@ pub struct Volume {
     /// Docker's data disk by name, and what Docker could reclaim before and
     /// after the rescan whose splice is on its way: its toast tells it.
     pub rescan_docker: Option<(String, u64, u64)>,
+    /// The latest rescan's effect was told already, measured around the commands.
+    pub rescan_told: bool,
     /// The insights shown before the tree was replaced, kept up (dimmed) until the new tree's arrive.
     pub stale: Option<Stale>,
 }
@@ -273,6 +291,8 @@ pub struct RescanJob {
     pub started: Instant,
     /// Docker Desktop's data disk is among the places (its name): Docker's figures follow.
     pub docker: Option<String>,
+    /// Started by itself for the commands of a cleanup: what it finds goes to their record.
+    pub measure: Option<crate::follow::Measure>,
 }
 
 /// What a rescan found at some places of one volume, in one fresh tree.
@@ -308,6 +328,17 @@ pub enum Mutation {
     },
 }
 
+impl Mutation {
+    /// Its name in crash reports.
+    pub fn label(&self) -> String {
+        match self {
+            Mutation::Graft { distro, .. } => format!("graft of WSL {distro}"),
+            Mutation::Clean { removed, .. } => format!("{} cleaned", removed.len()),
+            Mutation::Splice { .. } => "rescan".into(),
+        }
+    }
+}
+
 impl Volume {
     pub fn new(name: String, title: String, drive: Option<Drive>, kind: VolKind, root_path: String) -> Self {
         Volume {
@@ -323,6 +354,7 @@ impl Volume {
             analysis_gen: 0,
             analysis_seq: 0,
             analyzing: false,
+            analysis_error: None,
             cleanup: Arc::new(FxHashMap::default()),
             growth: None,
             baseline: None,
@@ -334,6 +366,8 @@ impl Volume {
             dupes: None,
             dupes_gen: 0,
             dupes_running: false,
+            dupes_started: None,
+            dupes_stopped: None,
             dupes_cancel: Default::default(),
             hidden: false,
             queue: Default::default(),
@@ -343,6 +377,7 @@ impl Volume {
             rescan_wsl: false,
             rescan: None,
             rescan_docker: None,
+            rescan_told: false,
             stale: None,
         }
     }
@@ -407,6 +442,8 @@ pub struct TreemapState {
     pub layout: Option<Arc<Layout>>,
     pub key: Option<TmKey>,
     pub pending: Option<TmKey>,
+    /// The picture whose rendering broke off: it is not tried again.
+    pub broke: Option<TmKey>,
     pub anim: Option<Anim>,
     /// Zoom-out animation waiting for the parent's texture: (volume, node zoomed out of).
     pub pending_zoom_out: Option<(usize, u32)>,
@@ -524,6 +561,7 @@ pub struct CleanEntry {
     pub admin: bool,
     /// Insight the entry came from (empty for manual deletes).
     pub group: String,
+    pub origin: Origin,
     /// Ticked in the confirmation dialog.
     pub on: bool,
     /// Why deleting this is dangerous (system folder, WSL disk…).
@@ -546,6 +584,18 @@ impl CleanEntry {
     pub fn tick(&mut self, on: bool) {
         self.on = on && !self.dup.as_ref().is_some_and(|d| d.keep);
     }
+}
+
+/// Why an entry is in a cleanup plan, for the history.
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct Origin {
+    /// Id and safety level of the insight, and the rule that found the item
+    /// (empty for what the analysis finds by itself, and for manual deletes).
+    pub insight: String,
+    pub safety: Option<strata_core::insights::Safety>,
+    pub rule: String,
+    /// The analysis suggests it: ticked without the user's doing.
+    pub suggested: bool,
 }
 
 /// One copy of a duplicate set in a cleanup plan.
@@ -667,6 +717,8 @@ pub struct CleanPlan {
     /// Places the plan's commands work on, by (volume, path): offered for a
     /// rescan once they ran (see `StrataApp::rescan_after`).
     pub rescan: Vec<(usize, String)>,
+    /// Its record in the history, once it ran.
+    pub run: String,
 }
 
 impl CleanPlan {
@@ -684,6 +736,7 @@ impl CleanPlan {
             keep: FxHashMap::default(),
             progress: None,
             rescan: Vec::new(),
+            run: String::new(),
         }
     }
 }
@@ -737,6 +790,8 @@ pub struct CleanReport {
     pub ms: u64,
     /// The full record for the cleanup history.
     pub run: crate::cleanlog::Run,
+    /// The windows its commands run in, to follow.
+    pub windows: Vec<Arc<crate::cmdrun::Window>>,
 }
 
 impl CleanReport {
@@ -944,6 +999,7 @@ mod tests {
             cmd: None,
             admin: false,
             group: String::new(),
+            origin: Default::default(),
             on,
             danger: None,
             keep: Vec::new(),

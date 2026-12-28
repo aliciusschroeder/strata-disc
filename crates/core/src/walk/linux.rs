@@ -117,10 +117,10 @@ thread_local! {
 impl Backend for LinuxFs {
     type Dir = DirPath;
 
-    fn read_dir(&self, dir: &DirPath, entries: &mut Vec<Entry>, names: &mut Vec<u8>) -> bool {
+    fn read_dir(&self, dir: &DirPath, entries: &mut Vec<Entry>, names: &mut Vec<u8>) -> std::io::Result<()> {
         let fd = unsafe { libc::open(dir.as_ptr() as *const libc::c_char, libc::O_RDONLY | libc::O_DIRECTORY | libc::O_CLOEXEC | libc::O_NOFOLLOW) };
         if fd < 0 {
-            return false;
+            return Err(std::io::Error::last_os_error());
         }
         DBUF.with(|b| {
             let mut buf = b.borrow_mut();
@@ -171,7 +171,7 @@ impl Backend for LinuxFs {
             }
         });
         unsafe { libc::close(fd) };
-        true
+        Ok(())
     }
 
     fn child(&self, parent: &DirPath, name: &[u8], _: &Entry) -> DirPath {

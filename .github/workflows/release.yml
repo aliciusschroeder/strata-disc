@@ -43,6 +43,11 @@ jobs:
           mv strata.exe "strata-${VERSION}-windows-x64.exe"
           sed -i "s/strata.exe/strata-${VERSION}-windows-x64.exe/" strata.exe.sha256
           mv strata.exe.sha256 "strata-${VERSION}-windows-x64.exe.sha256"
+      # kept with the release: a workflow's artifacts expire
+      - uses: actions/download-artifact@v8
+        with:
+          name: strata-${{ env.VERSION }}-symbols
+          path: dist
       - name: Write release notes
         run: |
           notes=".github/release-notes/v${VERSION}.md"

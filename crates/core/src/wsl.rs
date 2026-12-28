@@ -32,6 +32,7 @@ pub fn wrap_for_graft(mut b: TreeBuilder, info: &HelperInfo, vhdx_alloc: u64, di
         records: info.nodes,
         errors: info.errors,
         linux: true,
+        diag: crate::diag::ScanDiag { unread: info.unread.clone(), ..Default::default() },
         ..Default::default()
     });
     let files_alloc = t.children(t.root).first().map(|&c| t.node(c).alloc).unwrap_or(0);

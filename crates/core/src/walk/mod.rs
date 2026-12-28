@@ -2,6 +2,7 @@
 //! Linux (WSL) helper. Each directory is read by one task; entries get node
 //! ids reserved in bulk, subdirectories are spawned as new tasks.
 
+use crate::diag::{Cause, Unread, EXAMPLES};
 use crate::paged::PagedVec;
 use crate::tree::{flags, Node, TreeBuilder, NONE};
 use parking_lot::Mutex;
@@ -24,11 +25,28 @@ pub struct Progress {
     /// Scanner-specific: total units of work when known (bytes of MFT etc.).
     pub total: AtomicU64,
     pub done: AtomicU64,
+    /// The folders `errors` counts, by error; their paths start at the walk's root (see `take_unread`).
+    unread: Mutex<Vec<Unread>>,
 }
 
 impl Progress {
     pub fn cancelled(&self) -> bool {
         self.cancel.load(Ordering::Relaxed)
+    }
+
+    /// The folders that could not be opened since the last call, most frequent
+    /// error first, with their paths below `root`, the place walked.
+    pub fn take_unread(&self, root: &str) -> Vec<Unread> {
+        let mut out = std::mem::take(&mut *self.unread.lock());
+        for p in out.iter_mut().flat_map(|u| u.examples.iter_mut()).filter(|p| !p.is_empty()) {
+            p.insert_str(0, root.trim_end_matches(['\\', '/']));
+        }
+        // the root itself
+        for p in out.iter_mut().flat_map(|u| u.examples.iter_mut()).filter(|p| p.is_empty()) {
+            p.push_str(root);
+        }
+        out.sort_by_key(|u| (std::cmp::Reverse(u.count), u.cause.code));
+        out
     }
 }
 
@@ -50,8 +68,8 @@ pub struct Entry {
 pub trait Backend: Sync {
     type Dir: Send;
     /// Reads one directory. Names are appended to `names` as UTF-8.
-    /// Returns false if the directory could not be opened.
-    fn read_dir(&self, dir: &Self::Dir, entries: &mut Vec<Entry>, names: &mut Vec<u8>) -> bool;
+    /// Fails if the directory could not be opened.
+    fn read_dir(&self, dir: &Self::Dir, entries: &mut Vec<Entry>, names: &mut Vec<u8>) -> std::io::Result<()>;
     /// The folder `e` (named `name`) that `read_dir` listed in `parent`.
     fn child(&self, parent: &Self::Dir, name: &[u8], e: &Entry) -> Self::Dir;
 }
@@ -62,6 +80,35 @@ struct Shared {
     next: AtomicU32,
     arenas: Vec<Mutex<Vec<u8>>>,
     keys: Vec<Mutex<Vec<(u32, u64)>>>,
+    /// Folders that could not be opened, by error, with a few of their nodes.
+    unread: Mutex<Vec<(Unread, Vec<u32>)>>,
+}
+
+impl Shared {
+    fn failed(&self, id: u32, e: &std::io::Error) {
+        let mut all = self.unread.lock();
+        let at = all.iter().position(|(u, _)| u.same(e.raw_os_error(), || e.to_string())).unwrap_or_else(|| {
+            all.push((Unread { cause: Cause::from(e), ..Default::default() }, Vec::new()));
+            all.len() - 1
+        });
+        let (u, nodes) = &mut all[at];
+        u.count += 1;
+        if nodes.len() < EXAMPLES {
+            nodes.push(id);
+        }
+    }
+}
+
+/// The path of node `id` from the root of a finished walk, with a separator
+/// before each name; empty for the root.
+fn below_root(nodes: &[Node], names: &[u8], mut id: u32, sep: char) -> String {
+    let mut parts = Vec::new();
+    while nodes[id as usize].parent != NONE {
+        let n = &nodes[id as usize];
+        parts.push(String::from_utf8_lossy(&names[n.name_off as usize..n.name_off as usize + n.name_len as usize]));
+        id = n.parent;
+    }
+    parts.iter().rev().fold(String::new(), |p, n| p + sep.encode_utf8(&mut [0; 4]) + n)
 }
 
 thread_local! {
@@ -126,6 +173,7 @@ pub fn walk<B: Backend>(backend: &B, root: B::Dir, root_name: &str, windows: boo
         next: AtomicU32::new(1),
         arenas: (0..=threads).map(|_| Mutex::new(Vec::new())).collect(),
         keys: (0..=threads).map(|_| Mutex::new(Vec::new())).collect(),
+        unread: Mutex::new(Vec::new()),
     };
     {
         let mut a = sh.arenas[threads].lock();
@@ -150,6 +198,12 @@ pub fn walk<B: Backend>(backend: &B, root: B::Dir, root_name: &str, windows: boo
     nodes.par_iter_mut().zip(arena_of.par_iter()).for_each(|(n, &a)| {
         n.name_off += bases[a as usize];
     });
+    let mut unread = progress.unread.lock();
+    for (mut u, ids) in sh.unread.into_inner() {
+        u.examples = ids.into_iter().map(|id| below_root(&nodes, &names, id, if windows { '\\' } else { '/' })).collect();
+        unread.push(u);
+    }
+    drop(unread);
     let mut link_keys = Vec::new();
     for k in &sh.keys {
         link_keys.extend_from_slice(&k.lock());
@@ -168,7 +222,8 @@ fn visit<'s, B: Backend>(s: &rayon::Scope<'s>, sh: &'s Shared, be: &'s B, dir: B
         let (entries, names) = &mut *guard;
         entries.clear();
         names.clear();
-        if !be.read_dir(&dir, entries, names) {
+        if let Err(e) = be.read_dir(&dir, entries, names) {
+            sh.failed(id, &e);
             unsafe { (*sh.nodes.slot(id)).flags |= flags::ERROR };
             prog.errors.fetch_add(1, Ordering::Relaxed);
             return;
@@ -263,6 +318,51 @@ mod path_tests {
     }
 }
 
+#[cfg(test)]
+mod unread_tests {
+    use super::*;
+
+    /// Folders by number: 0 holds "a", "b" and "c"; "b" holds five more.
+    struct Locked;
+
+    impl Backend for Locked {
+        type Dir = u64;
+        fn read_dir(&self, dir: &u64, entries: &mut Vec<Entry>, names: &mut Vec<u8>) -> std::io::Result<()> {
+            let kids: Vec<(String, u64)> = match dir {
+                0 => vec![("a".into(), 1), ("b".into(), 2), ("c".into(), 3)],
+                2 => (0..5).map(|i| (format!("d{i}"), 10 + i)).collect(),
+                1 => return Err(std::io::Error::from_raw_os_error(32)),
+                3 => return Err(std::io::Error::other("damaged")),
+                _ => return Err(std::io::Error::from_raw_os_error(5)),
+            };
+            for (n, id) in kids {
+                entries.push(Entry { name_off: names.len() as u32, name_len: n.len() as u16, flags: flags::DIR, descend: true, id, ..Default::default() });
+                names.extend_from_slice(n.as_bytes());
+            }
+            Ok(())
+        }
+        fn child(&self, _: &u64, _: &[u8], e: &Entry) -> u64 {
+            e.id
+        }
+    }
+
+    #[test]
+    fn folders_that_cannot_be_opened_are_listed_by_error() {
+        let prog = Progress::default();
+        walk(&Locked, 0, "X:", true, &prog, 4);
+        assert_eq!(prog.errors.load(Ordering::Relaxed), 7);
+        let u = prog.take_unread("X:\\");
+        assert_eq!(u.iter().map(|u| (u.cause.code, u.count)).collect::<Vec<_>>(), [(Some(5), 5), (None, 1), (Some(32), 1)]);
+        assert!(u[0].examples.len() == EXAMPLES && u[0].examples.iter().all(|p| p.starts_with("X:\\b\\d")), "{u:?}");
+        assert_eq!((u[1].cause.message.as_str(), &u[1].examples[..]), ("damaged", &["X:\\c".to_string()][..]));
+        assert_eq!(u[2].examples, ["X:\\a"]);
+        assert!(prog.take_unread("X:\\").is_empty());
+        // the place walked itself
+        walk(&Locked, 1, "b", false, &prog, 1);
+        assert_eq!(prog.take_unread("/srv/b")[0].examples, ["/srv/b"]);
+    }
+}
+
 #[cfg(all(test, unix))]
 mod tests {
     use super::linux::{dir_path, stat_entry, LinuxFs};
@@ -280,7 +380,7 @@ mod tests {
         let s = |p: &str| base.join(p).to_string_lossy().into_owned();
         let be = LinuxFs { root_dev: 0, one_fs: false };
         let (mut entries, mut names) = (Vec::new(), Vec::new());
-        assert!(be.read_dir(&dir_path(&s("dir/sub")), &mut entries, &mut names));
+        be.read_dir(&dir_path(&s("dir/sub")), &mut entries, &mut names).unwrap();
         let listed = entries[0];
         let own = stat_entry(&s("dir/sub/a.bin")).unwrap();
         assert_eq!((own.size, own.alloc, own.flags, own.mtime, own.key), (listed.size, listed.alloc, listed.flags, listed.mtime, listed.key));
@@ -320,7 +420,7 @@ mod win_tests {
         let dir = base.join("sub").to_string_lossy().into_owned();
         let be = WinFs::new(true);
         let (mut entries, mut names) = (Vec::new(), Vec::new());
-        assert!(be.read_dir(&wide_path(&dir), &mut entries, &mut names));
+        be.read_dir(&wide_path(&dir), &mut entries, &mut names).unwrap();
         let listed = entries[0];
         let own = stat_entry(&wide_path(&format!("{dir}\\a.bin")), true).unwrap();
         assert_eq!((own.size, own.alloc, own.flags, own.mtime, own.key), (listed.size, listed.alloc, listed.flags, listed.mtime, listed.key));

@@ -1132,15 +1132,17 @@ impl Anon {
 
     /// `<sidN>` for an account SID, the same SID the same number.
     fn sid(&mut self, name: &str) -> Option<String> {
-        if !is_account_sid(name) {
-            return None;
-        }
-        let l = name.to_ascii_uppercase();
+        is_account_sid(name).then(|| self.sid_as(name))
+    }
+
+    /// The placeholder of a SID, whole or not.
+    fn sid_as(&mut self, sid: &str) -> String {
+        let l = sid.to_ascii_uppercase();
         let i = self.sids.iter().position(|s| *s == l).unwrap_or_else(|| {
             self.sids.push(l);
             self.sids.len() - 1
         });
-        Some(format!("<sid{}>", i + 1))
+        format!("<sid{}>", i + 1)
     }
 
     /// Learns a user name (the running user's first, so it becomes `<user1>`);
@@ -1174,6 +1176,13 @@ impl Anon {
         }
         for g in t.grafts.iter().filter(|g| (g.fs_root as usize) < t.len()) {
             homes.extend(t.find_child_exact(g.fs_root, "home"));
+        }
+        // an image with several volumes has a folder for each
+        if t.info.method == ScanMethod::Image {
+            for &v in t.children(t.root) {
+                homes.extend(t.find_child_ci(v, "Users"));
+                homes.extend(t.find_child_exact(v, "home"));
+            }
         }
         for h in homes {
             for &u in t.children(h) {
@@ -1228,6 +1237,137 @@ impl Anon {
             None => self.sid(n).unwrap_or_else(|| n.to_string()),
         }
     }
+
+    /// Learns the profile folders of the paths inside a text (an error, a
+    /// command). Where a name ends is certain only before a separator or at
+    /// the end of a text that is one path; `guess` takes the first word of the
+    /// others, for a Windows profile (which can hold spaces) all of it up to a
+    /// quote or comma as well, unless a name learned already is there.
+    fn learn_from(&mut self, s: &str, guess: bool) {
+        let sep = |c: char| matches!(c, '\\' | '/');
+        let mut start = 0;
+        while let Some(len) = s[start..].find(sep) {
+            let word = &s[start..start + len];
+            let at = start + len;
+            start = at + 1;
+            let home = word.eq_ignore_ascii_case("home");
+            let before = &s[..at - word.len()];
+            if !(home || word.eq_ignore_ascii_case("users")) || !profiles_at(before) {
+                continue;
+            }
+            let rest = s[at..].trim_start_matches(sep);
+            let end = rest.find(|c: char| sep(c) || c.is_control() || matches!(c, '"' | '<' | '>' | '|' | '?' | '*' | ':')).unwrap_or(rest.len());
+            let name = &rest[..end];
+            let closed = rest[end..].starts_with(sep);
+            let alone = end == rest.len() && !before.contains(char::is_whitespace);
+            // the separator may be that of the next path in a list ("/home/a,/home/b")
+            let listed = name.char_indices().any(|(i, c)| matches!(c, ',' | ';' | '`') || c == '\'' && !name[i + 1..].starts_with(char::is_alphanumeric));
+            // or of one later in the sentence: a Linux name has no spaces
+            let spaced = home && s[at..].starts_with('/') && name.contains(char::is_whitespace);
+            if (closed || alone) && name == name.trim() && !listed && !spaced {
+                self.learn(if closed { name } else { name.trim_end_matches('.') });
+            } else if closed && !home && name.ends_with(char::is_alphanumeric) {
+                // a Windows profile may hold such a character itself ("Berg, Mia")
+                self.learn(name);
+            } else if guess && !name.is_empty() && !Users::new(self).at(name, 0).is_some_and(|(_, end)| !name[end..].starts_with(char::is_alphanumeric)) {
+                let quote = |c: char| matches!(c, '\'' | '`' | ',' | ';' | '(' | ')');
+                let cut = |stop: &dyn Fn(char) -> bool| name.split(stop).next().unwrap_or("").trim_end_matches(['.', ' ']);
+                self.learn(cut(&|c| c.is_whitespace() || quote(c)));
+                if !home {
+                    self.learn(cut(&quote));
+                }
+            }
+        }
+    }
+
+    /// The account SID at the start of `s`, by its length; one that was cut
+    /// off as far as it goes.
+    fn sid_len(s: &str) -> Option<usize> {
+        let head = ["S-1-5-21-", "S-1-12-1-"].iter().find(|h| s.get(..h.len()).is_some_and(|p| p.eq_ignore_ascii_case(h)))?.len();
+        let end = s[head..].find(|c: char| !(c.is_ascii_digit() || c == '-')).map_or(s.len(), |e| e + head);
+        // it may end before any `-`: the longest that is one
+        let whole = std::iter::once(end).chain(s[..end].rmatch_indices('-').map(|m| m.0)).find(|&e| is_account_sid(&s[..e]));
+        whole.or(Some(s[..end].trim_end_matches('-').len()).filter(|&e| e > head))
+    }
+
+    /// Any text with every learned user name in it (see `Users`) and every
+    /// account SID replaced: `path` for texts that are more than a path.
+    pub fn text(&mut self, s: &str) -> String {
+        if !self.on {
+            return s.to_string();
+        }
+        self.learn_from(s, false);
+        self.learn_from(s, true);
+        let users = Users::new(self);
+        self.replace(s, &users)
+    }
+
+    fn replace(&mut self, s: &str, users: &Users) -> String {
+        let mut out = String::with_capacity(s.len() + 16);
+        let mut at = 0;
+        while let Some(c) = s[at..].chars().next() {
+            if let Some(n) = Self::sid_len(&s[at..]) {
+                out.push_str(&self.sid_as(&s[at..at + n]));
+                at += n;
+            } else if let Some((u, end)) = users.at(s, at) {
+                out.push_str(&Self::placeholder(u));
+                at = end;
+            } else {
+                out.push(c);
+                at += c.len_utf8();
+            }
+        }
+        out
+    }
+
+    /// `text` for every string of a JSON document but those under the keys in
+    /// `own`, which hold the program's own words. Names are learned from the
+    /// whole document first, so one is replaced before the path that tells it too.
+    pub fn json(&mut self, v: &mut serde_json::Value, own: &[&str]) {
+        fn each(v: &mut serde_json::Value, own: &[&str], f: &mut dyn FnMut(&mut String)) {
+            match v {
+                serde_json::Value::String(s) => f(s),
+                serde_json::Value::Array(a) => a.iter_mut().for_each(|v| each(v, own, f)),
+                serde_json::Value::Object(o) => o.iter_mut().filter(|(k, _)| !own.contains(&k.as_str())).for_each(|(_, v)| each(v, own, f)),
+                _ => {}
+            }
+        }
+        if self.on {
+            each(v, own, &mut |s| self.learn_from(s, false));
+            each(v, own, &mut |s| self.learn_from(s, true));
+            let users = Users::new(self);
+            each(v, own, &mut |s| *s = self.replace(s, &users));
+        }
+    }
+}
+
+/// Whether a `Users` or `home` folder that follows `before` in a text holds
+/// profiles: `before` ends with the top of a filesystem (see `top_of_fs`).
+fn profiles_at(before: &str) -> bool {
+    let sep = |c: char| matches!(c, '\\' | '/');
+    // where a path can start: at the text's start, after a space, a quote, `=`
+    let starts =
+        |s: &str| s.chars().next_back().is_none_or(|c| c.is_whitespace() || matches!(c, '"' | '\'' | '`' | '(' | '[' | '{' | '=' | ':' | ',' | ';' | '<' | '>' | '|' | '\u{201c}'));
+    if !before.ends_with(sep) {
+        return false;
+    }
+    let b = before.trim_end_matches(sep);
+    if starts(b) {
+        // `/`, or `C:` with nothing but a boundary before it
+        return true;
+    }
+    let Some((up, last)) = b.rsplit_once(sep) else { return false };
+    // a drive as Docker and MSYS write it (`/c/Users`)
+    if last.len() == 1 && last.starts_with(|c: char| c.is_ascii_alphabetic()) {
+        return true;
+    }
+    if up.strip_suffix("mnt").and_then(|u| u.strip_suffix(sep)).is_some_and(starts) {
+        return !last.is_empty();
+    }
+    // `\\host\share`, `\\?\UNC\host\share`; not `https://host/page`
+    let Some((up, host)) = up.rsplit_once(sep) else { return false };
+    let share = up.strip_suffix(sep).is_some_and(|u| starts(u) && !u.ends_with(':')) || up.to_ascii_uppercase().ends_with("\\\\?\\UNC");
+    share && !host.is_empty() && !last.is_empty()
 }
 
 /// Whether a user name may start or end between two characters: "sam_1",
@@ -1245,17 +1385,22 @@ fn word_edge(before: Option<char>, after: Option<char>) -> bool {
 /// word too ("aliceresume").
 const LONG_USER: usize = 5;
 
-/// The user names an `Anon` has learned, to be found inside other names.
+/// The user names an `Anon` has learned, to be found inside other names and texts.
 struct Users {
-    /// Lowercase; the index + 1 is the placeholder's number.
+    /// Lowercase (see `fold`); the index + 1 is the placeholder's number.
     names: Vec<Vec<char>>,
     /// Bytes a name can start with.
     first: [bool; 256],
 }
 
 impl Users {
+    /// The lowercase of `c`, the same wherever it stands in a word: a sigma has two.
+    fn fold(c: char) -> impl ExactSizeIterator<Item = char> {
+        c.to_lowercase().map(|c| if c == 'ς' { 'σ' } else { c })
+    }
+
     fn new(anon: &Anon) -> Users {
-        let names: Vec<Vec<char>> = if anon.on { anon.users.iter().map(|u| u.chars().collect()).collect() } else { Vec::new() };
+        let names: Vec<Vec<char>> = if anon.on { anon.users.iter().map(|u| u.chars().flat_map(Self::fold).collect()).collect() } else { Vec::new() };
         let mut first = [false; 256];
         for c in names.iter().filter_map(|n| n.first()) {
             if c.is_ascii() {
@@ -1279,7 +1424,7 @@ impl Users {
             let mut end = i;
             for c in name[i..].chars() {
                 // a character counts whole: "İ" is two in lowercase
-                let low = c.to_lowercase();
+                let low = Self::fold(c);
                 let n = low.len();
                 if left.is_empty() || left.len() < n || !low.eq(left[..n].iter().copied()) {
                     break;
@@ -1288,6 +1433,10 @@ impl Users {
                 end += c.len_utf8();
             }
             if !left.is_empty() || best.is_some_and(|b| b.1 >= end) {
+                continue;
+            }
+            // a one-letter name is no drive letter
+            if want.len() == 1 && (name[end..].starts_with(':') || name[..i].ends_with("/mnt/")) {
                 continue;
             }
             let edges = || word_edge(name[..i].chars().next_back(), name[i..].chars().next()) && word_edge(name[..end].chars().next_back(), name[end..].chars().next());
@@ -1634,6 +1783,43 @@ mod tests {
     }
 
     #[test]
+    fn names_inside_a_message_are_replaced() {
+        let mut an = Anon::new(true);
+        an.learn("Sam");
+        let sid = "S-1-5-21-1111111111-222222222-3333333333-1001";
+        for (raw, want) in [
+            ("cannot open C:\\Users\\sam\\x.txt: denied", "cannot open C:\\Users\\<user1>\\x.txt: denied"),
+            // as `{:?}` writes a path
+            ("Os { path: \"C:\\\\Users\\\\SAM\\\\a b\" }", "Os { path: \"C:\\\\Users\\\\<user1>\\\\a b\" }"),
+            // a word of its own, not a part of one
+            ("sam's samples, Sam_old", "<user1>'s samples, <user1>_old"),
+            // names not known yet, at the end of a path and before they show up behind one
+            ("bob: 'C:\\Users\\bob' is gone", "<user2>: 'C:\\Users\\<user2>' is gone"),
+            ("\\\\wsl.localhost\\Ubuntu\\home\\Jane Doe\\x", "\\\\wsl.localhost\\Ubuntu\\home\\<user3>\\x"),
+            ("D:\\Users\\O'Brien\\x", "D:\\Users\\<user4>\\x"),
+            ("C:\\Users\\Public\\x and /home", "C:\\Users\\Public\\x and /home"),
+            ("index out of bounds: the len is 3 but the index is 5", "index out of bounds: the len is 3 but the index is 5"),
+        ] {
+            assert_eq!(an.text(raw), want);
+        }
+        assert_eq!(an.text(&format!("HKU\\{sid}_Classes, {}", sid.to_lowercase())), "HKU\\<sid1>_Classes, <sid1>");
+        // well-known SIDs name no one, and a cut one is replaced as far as it goes
+        assert_eq!(an.text("S-1-5-18 S-1-5-21- S-1-5-21-77-"), "S-1-5-18 S-1-5-21- <sid2>-");
+        // a short name may be a word of the message: rather one too many replaced than a name left
+        let mut short = Anon::new(true);
+        short.learn("is");
+        assert_eq!(short.text("this is C:\\Users\\is\\x"), "this <user1> C:\\Users\\<user1>\\x");
+        // letters whose lowercase is longer, and text cut anywhere
+        let mut odd = Anon::new(true);
+        odd.learn("İpek");
+        assert_eq!(odd.text("/home/İPEK/ß"), "/home/<user1>/ß");
+        for t in ["\\users\\", "/home//", "é/users/é", "", "no such folder: C:\\Users\\", "cd /home/: denied"] {
+            an.text(t);
+        }
+        assert_eq!(Anon::new(false).text("C:\\Users\\sam"), "C:\\Users\\sam");
+    }
+
+    #[test]
     fn user_names_are_replaced() {
         let mut an = Anon::new(true);
         assert_eq!(an.path("C:\\Users\\sam\\AppData"), "C:\\Users\\<user1>\\AppData");
@@ -1873,5 +2059,113 @@ mod tests {
         for p in paths {
             assert!(t.resolve(p).map_or(p.contains('*'), |id| t.is_dir(id)), "{p}");
         }
+    }
+
+    #[test]
+    fn user_names_are_replaced_in_any_text() {
+        let mut an = Anon::new(true);
+        an.learn("sam");
+        for (raw, want) in [
+            ("Access to C:\\Users\\Sam\\x is denied. (os error 5)", "Access to C:\\Users\\<user1>\\x is denied. (os error 5)"),
+            ("Delete \u{201c}sam\u{201d}", "Delete \u{201c}<user1>\u{201d}"),
+            ("torchinductor_sam, sam.bak SAM", "torchinductor_<user1>, <user1>.bak <user1>"),
+            // part of another word it is no name
+            ("same samples in Samsung, flotsam", "same samples in Samsung, flotsam"),
+            ("D:\\SamBackup\\sam2.zip", "D:\\<user1>Backup\\<user1>2.zip"),
+            ("rm -rf '/home/kim/.cache'", "rm -rf '/home/<user2>/.cache'"),
+            ("cannot open /home/lee: denied", "cannot open /home/<user3>: denied"),
+            ("folder not found: D:\\Users\\Ann Lee\\x", "folder not found: D:\\Users\\<user4>\\x"),
+            ("Ann Lee, ann, Lee", "<user4>, ann, <user3>"),
+            ("\\\\?\\C:\\Users\\bob", "\\\\?\\C:\\Users\\<user5>"),
+            ("in \\\\nas\\my share\\Users\\eve\\x", "in \\\\nas\\my share\\Users\\<user6>\\x"),
+            ("\\\\?\\UNC\\nas\\d\\Users\\uwe\\x", "\\\\?\\UNC\\nas\\d\\Users\\<user7>\\x"),
+            ("/mnt/c/Users/ida/x", "/mnt/c/Users/<user8>/x"),
+            ("C:\\Users\\Public\\Desktop", "C:\\Users\\Public\\Desktop"),
+            // a project's folder, a web page
+            ("C:\\src\\app\\users\\list, /srv/www/home/page", "C:\\src\\app\\users\\list, /srv/www/home/page"),
+            ("https://example.com/docs/users/guide", "https://example.com/docs/users/guide"),
+            ("users/list home/page", "users/list home/page"),
+        ] {
+            assert_eq!(an.text(raw), want, "{raw}");
+        }
+        let sid = "S-1-5-21-3623811015-3361044348-30300820-1013";
+        assert_eq!(an.text(&format!("key {sid}_Classes, {sid}-7; S-1-5-18")), "key <sid1>_Classes, <sid1>-7; S-1-5-18");
+        // letters whose lower case is longer or depends on their place
+        an.learn("\u{130}pek");
+        an.learn("\u{393}\u{399}\u{3a9}\u{3a1}\u{393}\u{39f}\u{3a3}");
+        assert_eq!(an.text("x \u{130}PEK \u{393}\u{399}\u{3a9}\u{3a1}\u{393}\u{39f}\u{3a3} \u{3b3}\u{3b9}\u{3c9}\u{3c1}\u{3b3}\u{3bf}\u{3c2}"), "x <user9> <user10> <user10>");
+        // a one-letter name leaves drives alone
+        let mut one = Anon::new(true);
+        one.learn("c");
+        assert_eq!(one.text("C:\\Users\\c\\x on /mnt/c"), "C:\\Users\\<user1>\\x on /mnt/c");
+        assert_eq!(Anon::new(false).text("C:\\Users\\sam"), "C:\\Users\\sam");
+    }
+
+    #[test]
+    fn a_document_is_replaced_as_a_whole() {
+        // the bare name comes before the path that tells it is one
+        let raw = serde_json::json!({ "title": "Delete kim", "kind": "kim", "n": 3, "list": [{ "path": "C:\\Users\\kim\\x" }, null] });
+        let mut v = raw.clone();
+        Anon::new(true).json(&mut v, &["kind"]);
+        assert_eq!(v, serde_json::json!({ "title": "Delete <user1>", "kind": "kim", "n": 3, "list": [{ "path": "C:\\Users\\<user1>\\x" }, null] }));
+        let mut v = raw.clone();
+        Anon::new(false).json(&mut v, &[]);
+        assert_eq!(v, raw);
+    }
+
+    #[test]
+    fn an_image_with_several_volumes_tells_its_users() {
+        let mut b = TreeBuilder::new(true);
+        let r = b.push(NONE, "pc.vhdx", flags::DIR | flags::FS_ROOT, 0, 0, 0);
+        b.root = r;
+        mkdirs(&mut b, r, "Partition 1 (NTFS)\\Users\\kim");
+        mkdirs(&mut b, r, "Partition 2 (ext4)\\home\\lee");
+        let t = b.finalize(TreeInfo { root_path: "D:\\pc.vhdx".into(), method: ScanMethod::Image, ..Default::default() });
+        let mut an = Anon::new(true);
+        an.seed(&t);
+        assert_eq!((an.name("kim"), an.name("lee")), ("<user1>".into(), "<user2>".into()));
+    }
+
+    #[test]
+    fn user_names_are_replaced_in_texts() {
+        let mut an = Anon::new(true);
+        an.learn("sam");
+        // paths in messages, whatever stands around them
+        for (text, want) in [
+            (
+                "mktemp: failed to create file via template '/home/alec/tmp/.strata.XXXXXX': No space left on device",
+                "mktemp: failed to create file via template '/home/<user2>/tmp/.strata.XXXXXX': No space left on device",
+            ),
+            ("cannot open /home/kim: Permission denied (os error 13)", "cannot open /home/<user3>: Permission denied (os error 13)"),
+            ("rm -rf '/home/kim' \"/home/alec\"", "rm -rf '/home/<user3>' \"/home/<user2>\""),
+            ("sh: 1: cd: can't cd to /home/SAM", "sh: 1: cd: can't cd to /home/<user1>"),
+            ("chown: invalid user: 'sam:sam'", "chown: invalid user: '<user1>:<user1>'"),
+            ("open \\\\wsl.localhost\\Debian GNU\\home\\lee\\x failed", "open \\\\wsl.localhost\\Debian GNU\\home\\<user4>\\x failed"),
+            ("HOME=/home/lee, /mnt/c/Users/Mia Berg/x", "HOME=/home/<user4>, /mnt/c/Users/<user5>/x"),
+            ("bind /run/desktop/mnt/host/c/Users/noa/x", "bind /run/desktop/mnt/host/c/Users/<user6>/x"),
+            ("samples of sam2 in C:\\src\\views\\users\\components", "samples of <user1>2 in C:\\src\\views\\users\\components"),
+            ("C:\\Users\\Public\\x, /srv/www/home/index.tsx", "C:\\Users\\Public\\x, /srv/www/home/index.tsx"),
+            ("Delete \u{201c}Sam\u{201d}", "Delete \u{201c}<user1>\u{201d}"),
+            ("", ""),
+        ] {
+            assert_eq!(an.text(text), want);
+        }
+        assert_eq!(an.text("SID S-1-5-21-3623811015-3361044348-30300820-1013: denied; S-1-5-18"), "SID <sid1>: denied; S-1-5-18");
+        // lists of paths: the names that are certain come first, each alone is known afterwards
+        let mut list = Anon::new(true);
+        assert_eq!(list.text("/home/kim,/home/lee;/home/ann/x '/home/bo'/y"), "/home/<user2>,/home/<user3>;/home/<user1>/x '/home/<user4>'/y");
+        assert_eq!(list.text("kim lee ann bo"), "<user2> <user3> <user1> <user4>");
+        assert_eq!(list.text("C:\\Users\\zoe, /mnt/c"), "C:\\Users\\<user5>, /mnt/c");
+        for p in ["C:\\Users\\Berg, Mia\\x", "C:\\Users\\Pat O'Neil\\x"] {
+            let t = list.text(p);
+            assert!(["Berg", "Mia", "Pat", "Neil"].iter().all(|n| !t.contains(n)), "{t}");
+        }
+        // a name at the end of a message, with a space or a full stop
+        let t = an.text("access denied: C:\\Users\\Ida Holm.");
+        assert!(!t.contains("Ida") && !t.contains("Holm"), "{t}");
+        // characters whose lowercase is longer, and names that hold them
+        an.learn("J\u{fc}rgen");
+        assert_eq!(an.text("\u{130}x J\u{dc}RGEN \u{130}"), format!("\u{130}x {} \u{130}", an.name("j\u{fc}rgen")));
+        assert_eq!(Anon::new(false).text("/home/alec"), "/home/alec");
     }
 }
