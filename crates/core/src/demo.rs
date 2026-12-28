@@ -3,6 +3,7 @@
 
 use crate::codec::HelperInfo;
 use crate::insights::{DockerDf, Env, WslDistro};
+use crate::sizecheck::{self, Orphans, SizeCheck, Space};
 use crate::tree::{flags, Node, ScanMethod, Tree, TreeBuilder, TreeInfo, NONE};
 
 struct Rng(u64);
@@ -797,9 +798,23 @@ fn linux_tree(seed: u64) -> (TreeBuilder, HelperInfo) {
     (s.b, info)
 }
 
-/// Used space no file accounts for, as a real scan without full access shows it.
-fn add_unaccounted(t: &mut Tree) {
+/// Completes the drive as a real scan does (see `sizecheck::finish_volume`):
+/// used space no file accounts for, most of it reserved, and free space.
+fn finish_drive(t: &mut Tree) {
+    let counted = t.used();
     t.add_virtual_child(t.root, "Unaccounted space", flags::UNACCOUNTED, 0, 9 * GB);
+    t.info.free_bytes = t.info.total_bytes.saturating_sub(t.used());
+    t.add_virtual_child(t.root, "Free space", flags::FREE, 0, t.info.free_bytes);
+    let space = Some(Space { total: t.info.total_bytes, free: t.info.free_bytes });
+    t.info.check = Some(SizeCheck {
+        before: space,
+        after: space,
+        counted,
+        orphans: Some(Orphans { files: 0, bytes: 0 }),
+        shadow_copies: sizecheck::shadow_copies(t),
+        reserved: Some(7 * GB),
+        elevated: true,
+    });
 }
 
 /// Builds the demo C: drive with a grafted Ubuntu disk, and a matching Env.
@@ -809,10 +824,7 @@ pub fn build(seed: u64) -> (Tree, Env) {
     let vhdx_alloc = t.node(vhdx).alloc;
     let inner = crate::wsl::wrap_for_graft(lb, &info, vhdx_alloc, "Ubuntu-24.04");
     t.graft(vhdx, &inner, "Ubuntu-24.04");
-    add_unaccounted(&mut t);
-    let used = t.used();
-    t.info.free_bytes = t.info.total_bytes.saturating_sub(used);
-    t.add_virtual_child(t.root, "Free space", flags::FREE, 0, t.info.free_bytes);
+    finish_drive(&mut t);
     let env = Env {
         now: NOW,
         ram_bytes: 64 * GB,
@@ -869,9 +881,7 @@ pub fn scan_parts(seed: u64) -> (Tree, Tree) {
     let (mut t, vhdx, _) = win_tree(seed);
     let (lb, info) = linux_tree(seed);
     let inner = crate::wsl::wrap_for_graft(lb, &info, t.node(vhdx).alloc, "Ubuntu-24.04");
-    add_unaccounted(&mut t);
-    t.info.free_bytes = t.info.total_bytes.saturating_sub(t.used());
-    t.add_virtual_child(t.root, "Free space", flags::FREE, 0, t.info.free_bytes);
+    finish_drive(&mut t);
     (t, inner)
 }
 

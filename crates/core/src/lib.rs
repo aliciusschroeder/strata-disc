@@ -14,6 +14,7 @@ pub mod ntfs;
 pub mod paged;
 pub mod query;
 pub mod rmtree;
+pub mod sizecheck;
 pub mod tree;
 pub mod treemap;
 pub mod vdisk;
