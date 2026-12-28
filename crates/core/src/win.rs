@@ -2,6 +2,7 @@
 //! elevation and privileges.
 
 use crate::ntfs::VolumeReader;
+use crate::sizecheck::Space;
 use std::io;
 use windows_sys::Win32::Foundation::{CloseHandle, GetLastError, ERROR_IO_PENDING, GENERIC_READ, HANDLE, INVALID_HANDLE_VALUE};
 use windows_sys::Win32::Security::{
@@ -9,12 +10,13 @@ use windows_sys::Win32::Security::{
     TOKEN_PRIVILEGES, TOKEN_QUERY,
 };
 use windows_sys::Win32::Storage::FileSystem::{
-    CreateFileW, GetDiskFreeSpaceExW, GetDriveTypeW, GetLogicalDrives, GetVolumeInformationW, ReadFile, FILE_FLAG_NO_BUFFERING, FILE_FLAG_OVERLAPPED, FILE_SHARE_READ,
-    FILE_SHARE_WRITE, OPEN_EXISTING,
+    CreateFileW, GetDiskFreeSpaceExW, GetDriveTypeW, GetLogicalDrives, GetVolumeInformationW, ReadFile, DISK_SPACE_INFORMATION, FILE_FLAG_NO_BUFFERING, FILE_FLAG_OVERLAPPED,
+    FILE_SHARE_READ, FILE_SHARE_WRITE, OPEN_EXISTING,
 };
 use windows_sys::Win32::System::Ioctl::{
     PropertyStandardQuery, StorageDeviceSeekPenaltyProperty, DEVICE_SEEK_PENALTY_DESCRIPTOR, IOCTL_STORAGE_QUERY_PROPERTY, STORAGE_PROPERTY_QUERY,
 };
+use windows_sys::Win32::System::LibraryLoader::{GetModuleHandleW, GetProcAddress};
 use windows_sys::Win32::System::Threading::{CreateEventW, GetCurrentProcess, OpenProcessToken};
 use windows_sys::Win32::System::IO::{DeviceIoControl, GetOverlappedResult, OVERLAPPED};
 
@@ -172,6 +174,27 @@ pub fn volume_info(root: &str) -> Option<VolumeInfo> {
         free,
         drive_type: dt,
     })
+}
+
+/// Size and free space of the volume at `root` ("C:\\") now. None when it cannot be read.
+pub fn disk_space(root: &str) -> Option<Space> {
+    let (mut total, mut free) = (0u64, 0u64);
+    let ok = unsafe { GetDiskFreeSpaceExW(wide(root).as_ptr(), std::ptr::null_mut(), &mut total, &mut free) };
+    (ok != 0 && total > 0).then_some(Space { total, free })
+}
+
+/// Bytes of the volume at `root` the file system holds back, reserved storage
+/// of Windows among them: neither free nor in a file. None when it cannot be
+/// read (Windows before 10 1809).
+pub fn reserved_bytes(root: &str) -> Option<u64> {
+    type Query = unsafe extern "system" fn(*const u16, *mut DISK_SPACE_INFORMATION) -> i32;
+    // looked up, not linked: Strata would not start where Windows does not have it
+    let f = unsafe { GetProcAddress(GetModuleHandleW(wide("kernel32.dll").as_ptr()), c"GetDiskSpaceInformationW".as_ptr().cast()) }?;
+    let query: Query = unsafe { std::mem::transmute(f) };
+    let mut d = DISK_SPACE_INFORMATION::default();
+    let unit = |d: &DISK_SPACE_INFORMATION| d.SectorsPerAllocationUnit as u64 * d.BytesPerSector as u64;
+    let ok = unsafe { query(wide(root).as_ptr(), &mut d) } >= 0 && unit(&d) > 0;
+    ok.then(|| d.TotalReservedAllocationUnits.saturating_mul(unit(&d)))
 }
 
 /// Local volumes. Network, optical and unknown drives are skipped: querying
