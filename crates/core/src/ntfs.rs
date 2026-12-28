@@ -6,13 +6,15 @@
 //! allocations, reparse points). Extension records and extra hard-link names
 //! are merged afterwards, then the result is handed to `TreeBuilder`.
 
+use crate::diag::{Cause, MftCounts, Step};
 use crate::tree::{filetime_to_minutes, flags, Node, TreeBuilder, NONE};
 use crate::walk::Progress;
 use crossbeam_channel::{bounded, Receiver, Sender};
 use parking_lot::Mutex;
 use std::alloc::{alloc_zeroed, dealloc, Layout};
 use std::io;
-use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
+use std::time::Instant;
 
 pub const ROOT_RECORD: u32 = 5;
 const TASK_BYTES: usize = 2 << 20;
@@ -370,6 +372,10 @@ pub struct MftLayout {
     pub runs: Vec<Run>,
     pub total_records: u64,
     pub bitmap: Option<Vec<u8>>,
+    /// Why the bitmap, or the attribute list with the rest of the table's
+    /// runs, could not be read, if so.
+    pub bitmap_error: Option<Cause>,
+    pub list_error: Option<Cause>,
 }
 
 impl MftLayout {
@@ -473,6 +479,7 @@ pub fn read_layout(rdr: &dyn VolumeReader) -> io::Result<MftLayout> {
     let mut init_size = 0u64;
     let mut bitmap: Option<Vec<u8>> = None;
     let mut attr_list: Option<Vec<u8>> = None;
+    let (mut bitmap_error, mut list_error) = (None, None);
     for a in attrs(&rec0) {
         match a.ty {
             0x80 if a.name_len == 0 => {
@@ -483,10 +490,10 @@ pub fn read_layout(rdr: &dyn VolumeReader) -> io::Result<MftLayout> {
                 runs.extend(a.runs());
             }
             0xB0 if a.name_len == 0 => {
-                bitmap = read_attr_data(rdr, &boot, &a, 1 << 30).ok();
+                bitmap = read_attr_data(rdr, &boot, &a, 1 << 30).map_err(|e| bitmap_error = Some(Cause::from(&e))).ok();
             }
             0x20 => {
-                attr_list = read_attr_data(rdr, &boot, &a, 1 << 24).ok();
+                attr_list = read_attr_data(rdr, &boot, &a, 1 << 24).map_err(|e| list_error = Some(Cause::from(&e))).ok();
             }
             _ => {}
         }
@@ -510,10 +517,11 @@ pub fn read_layout(rdr: &dyn VolumeReader) -> io::Result<MftLayout> {
         }
         ext_records.sort();
         for (_, mref) in ext_records {
-            let tmp = MftLayout { boot: boot.clone(), record_size: rs as u32, runs: runs.clone(), total_records: 0, bitmap: None };
+            let tmp = MftLayout { boot: boot.clone(), record_size: rs as u32, runs: runs.clone(), total_records: 0, bitmap: None, bitmap_error: None, list_error: None };
             let mut rec = vec![0u8; rs];
             tmp.read_range(rdr, mref * rs as u64, rs as u64, &mut rec)?;
             if &rec[0..4] != b"FILE" || !apply_fixup(&mut rec) {
+                list_error = Some(Cause { code: None, message: format!("$MFT extension record {mref} is damaged") });
                 continue;
             }
             for a in attrs(&rec) {
@@ -529,7 +537,7 @@ pub fn read_layout(rdr: &dyn VolumeReader) -> io::Result<MftLayout> {
     }
     let valid = if init_size > 0 { init_size.min(data_size.max(init_size)) } else { data_size };
     let total_records = valid / rs as u64;
-    Ok(MftLayout { boot, record_size: rs as u32, runs, total_records, bitmap })
+    Ok(MftLayout { boot, record_size: rs as u32, runs, total_records, bitmap, bitmap_error, list_error })
 }
 
 /// What a volume says about itself besides its files.
@@ -610,6 +618,9 @@ struct ChunkOut {
     links: Vec<ExtraLink>,
     first_record: u32,
     count: u32,
+    /// See `MftCounts`.
+    bad_fixups: u64,
+    dropped_names: u64,
 }
 
 #[inline]
@@ -638,14 +649,18 @@ fn push_name_utf16(out: &mut Vec<u8>, raw: &[u8]) -> (u32, u16) {
 
 /// Parses one FILE record into `node` (base records) or `out.ext`.
 fn parse_record(rec: &mut [u8], rno: u32, node: &mut Node, seq: &mut u16, pseq: &mut u16, out: &mut ChunkOut) {
-    if rec.len() < 48 || &rec[0..4] != b"FILE" {
+    if rec.len() < 48 {
         return;
     }
-    if !apply_fixup(rec) {
-        return;
-    }
+    // before the first sector's end, so readable whatever the fixups say
     let rflags = u16le(rec, 0x16);
-    if rflags & 1 == 0 {
+    // "BAAD": NTFS itself found the fixups wrong and marked the record
+    if &rec[0..4] == b"BAAD" || (&rec[0..4] == b"FILE" && !apply_fixup(rec)) {
+        // a free record holds nothing to lose
+        out.bad_fixups += (rflags & 1) as u64;
+        return;
+    }
+    if &rec[0..4] != b"FILE" || rflags & 1 == 0 {
         return;
     }
     let base = u64le(rec, 0x20) & 0x0000_FFFF_FFFF_FFFF;
@@ -679,7 +694,11 @@ fn parse_record(rec: &mut [u8], rno: u32, node: &mut Node, seq: &mut u16, pseq: 
                         }
                         let nlen = v[0x40] as usize;
                         let ns = v[0x41];
-                        if ns != 2 && 0x42 + nlen * 2 <= v.len() && nnames < names.len() {
+                        if ns != 2 && 0x42 + nlen * 2 <= v.len() {
+                            if nnames == names.len() {
+                                out.dropped_names += 1;
+                                continue;
+                            }
                             // offset of the name inside the record
                             let vstart = v.as_ptr() as usize - rec_ro.as_ptr() as usize;
                             names[nnames] = (u64le(v, 0), vstart + 0x42, nlen * 2);
@@ -783,6 +802,24 @@ pub struct NtfsScan {
     pub serial: u64,
     pub cluster_size: u32,
     pub total_bytes: u64,
+    pub counts: MftCounts,
+    /// How long each reading and each parsing thread was busy, on average.
+    pub read_ms: u64,
+    pub parse_ms: u64,
+    pub assemble_ms: u64,
+}
+
+/// A scan that could not be done: the step that failed and why.
+#[derive(Debug)]
+pub struct ScanError {
+    pub step: Step,
+    pub error: io::Error,
+}
+
+impl ScanError {
+    pub fn cancelled(&self) -> bool {
+        self.error.kind() == io::ErrorKind::Interrupted
+    }
 }
 
 struct Task {
@@ -792,12 +829,13 @@ struct Task {
 
 /// Scans a whole NTFS volume through `rdr`. `io_threads` concurrent readers
 /// feed `parse_threads` parsers.
-pub fn scan(rdr: &dyn VolumeReader, label: &str, progress: &Progress, io_threads: usize, parse_threads: usize) -> io::Result<NtfsScan> {
-    let layout = read_layout(rdr)?;
+pub fn scan(rdr: &dyn VolumeReader, label: &str, progress: &Progress, io_threads: usize, parse_threads: usize) -> Result<NtfsScan, ScanError> {
+    let at = |step: Step| move |error: io::Error| ScanError { step, error };
+    let layout = read_layout(rdr).map_err(at(Step::ReadLayout))?;
     let rs = layout.record_size as usize;
     let n = layout.total_records as usize;
     if n <= ROOT_RECORD as usize {
-        return Err(io::Error::new(io::ErrorKind::InvalidData, "MFT too small"));
+        return Err(at(Step::ReadLayout)(io::Error::new(io::ErrorKind::InvalidData, "MFT too small")));
     }
     let per_task = (TASK_BYTES / rs).max(1);
     let mut tasks = Vec::new();
@@ -837,6 +875,8 @@ pub fn scan(rdr: &dyn VolumeReader, label: &str, progress: &Progress, io_threads
     let next = AtomicUsize::new(0);
     let results: Mutex<Vec<ChunkOut>> = Mutex::new(Vec::with_capacity(tasks.len()));
     let err: Mutex<Option<io::Error>> = Mutex::new(None);
+    let (read_ns, parse_ns) = (AtomicU64::new(0), AtomicU64::new(0));
+    let busy = |sum: &AtomicU64, t0: Instant| sum.fetch_add(t0.elapsed().as_nanos() as u64, Ordering::Relaxed);
 
     std::thread::scope(|s| {
         for _ in 0..io_threads {
@@ -846,6 +886,7 @@ pub fn scan(rdr: &dyn VolumeReader, label: &str, progress: &Progress, io_threads
             let layout = &layout;
             let next = &next;
             let err = &err;
+            let (read_ns, busy) = (&read_ns, &busy);
             s.spawn(move || loop {
                 if progress.cancelled() {
                     break;
@@ -861,8 +902,12 @@ pub fn scan(rdr: &dyn VolumeReader, label: &str, progress: &Progress, io_threads
                 };
                 let len = t.count as usize * rs;
                 let off = t.first as u64 * rs as u64;
-                if let Err(e) = layout.read_range(rdr, off, len as u64, &mut buf.as_mut_slice()[..len]) {
-                    *err.lock() = Some(e);
+                let t0 = Instant::now();
+                let read = layout.read_range(rdr, off, len as u64, &mut buf.as_mut_slice()[..len]);
+                busy(read_ns, t0);
+                if let Err(e) = read {
+                    // the first one: the others may only follow from it
+                    err.lock().get_or_insert(e);
                     progress.cancel.store(true, Ordering::Relaxed);
                     break;
                 }
@@ -878,8 +923,10 @@ pub fn scan(rdr: &dyn VolumeReader, label: &str, progress: &Progress, io_threads
             let free_tx = free_tx.clone();
             let tasks = &tasks;
             let results = &results;
+            let (parse_ns, busy) = (&parse_ns, &busy);
             s.spawn(move || {
                 while let Ok((i, mut buf)) = work_rx.recv() {
+                    let t0 = Instant::now();
                     let t = &tasks[i];
                     let mut out = ChunkOut { first_record: t.first, count: t.count, ..Default::default() };
                     out.names.reserve(t.count as usize * 24);
@@ -891,6 +938,7 @@ pub fn scan(rdr: &dyn VolumeReader, label: &str, progress: &Progress, io_threads
                             parse_record(rec, r as u32, &mut *nodes_p.get().add(r), &mut *seq_p.get().add(r), &mut *pseq_p.get().add(r), &mut out);
                         }
                     }
+                    busy(parse_ns, t0);
                     progress.files.fetch_add(t.count as u64, Ordering::Relaxed);
                     results.lock().push(out);
                     let _ = free_tx.send(buf);
@@ -900,20 +948,32 @@ pub fn scan(rdr: &dyn VolumeReader, label: &str, progress: &Progress, io_threads
     });
     drop(work_rx);
     if let Some(e) = err.into_inner() {
-        return Err(e);
+        return Err(at(Step::ReadRecords)(e));
     }
     if progress.cancelled() {
-        return Err(io::Error::new(io::ErrorKind::Interrupted, "cancelled"));
+        return Err(at(Step::ReadRecords)(io::Error::new(io::ErrorKind::Interrupted, "cancelled")));
     }
 
     let mut chunks = results.into_inner();
     chunks.sort_by_key(|c| c.first_record);
-    assemble(nodes, seq, pseq, chunks, label, &layout, total_bytes_to_read)
+    let t0 = Instant::now();
+    let per_thread = |ns: AtomicU64, threads: usize| ns.into_inner() / threads as u64 / 1_000_000;
+    let mut s = assemble(nodes, seq, pseq, chunks, label, &layout, total_bytes_to_read);
+    (s.read_ms, s.parse_ms) = (per_thread(read_ns, io_threads), per_thread(parse_ns, parse_threads));
+    s.assemble_ms = t0.elapsed().as_millis() as u64;
+    Ok(s)
 }
 
-fn assemble(mut nodes: Vec<Node>, seq: Vec<u16>, mut pseq: Vec<u16>, chunks: Vec<ChunkOut>, label: &str, layout: &MftLayout, bytes_read: u64) -> io::Result<NtfsScan> {
+fn assemble(mut nodes: Vec<Node>, seq: Vec<u16>, mut pseq: Vec<u16>, chunks: Vec<ChunkOut>, label: &str, layout: &MftLayout, bytes_read: u64) -> NtfsScan {
     use rayon::prelude::*;
     let n = nodes.len();
+    let mut counts = MftCounts {
+        bad_fixups: chunks.iter().map(|c| c.bad_fixups).sum(),
+        dropped_names: chunks.iter().map(|c| c.dropped_names).sum(),
+        bitmap_error: layout.bitmap_error.clone(),
+        attribute_list_error: layout.list_error.clone(),
+        ..Default::default()
+    };
     // 1. Concatenate names and fix offsets.
     let total_names: usize = chunks.iter().map(|c| c.names.len()).sum();
     let mut names = Vec::with_capacity(total_names + label.len() + 64);
@@ -1029,6 +1089,7 @@ fn assemble(mut nodes: Vec<Node>, seq: Vec<u16>, mut pseq: Vec<u16>, chunks: Vec
             _ => {}
         }
     }
+    counts.orphans = orphans.len() as u64;
     // 5. Root.
     {
         let off = names.len() as u32;
@@ -1050,14 +1111,18 @@ fn assemble(mut nodes: Vec<Node>, seq: Vec<u16>, mut pseq: Vec<u16>, chunks: Vec
         }
     }
     let builder = TreeBuilder { nodes, names, link_keys, root, windows: true };
-    Ok(NtfsScan {
+    NtfsScan {
         builder,
         records: n as u64,
         bytes_read,
         serial: layout.boot.serial,
         cluster_size: layout.boot.cluster_size,
         total_bytes: layout.boot.total_sectors * layout.boot.bytes_per_sector as u64,
-    })
+        counts,
+        read_ms: 0,
+        parse_ms: 0,
+        assemble_ms: 0,
+    }
 }
 
 #[cfg(test)]
@@ -1238,5 +1303,135 @@ mod tests {
         // (f) the fallback needs the reparse bit in $STANDARD_INFORMATION too
         let (n, _) = parse(record(0, &[si(0x20), fname(5, 0x420, 0xA000_000C, "stale")]));
         assert_eq!(n.flags & both, 0);
+    }
+
+    /// `record` with its two sectors' ends protected by fixups, as on disk.
+    fn protected(mut r: Vec<u8>) -> Vec<u8> {
+        r[4..6].copy_from_slice(&0x30u16.to_le_bytes());
+        r[6..8].copy_from_slice(&3u16.to_le_bytes());
+        r[0x30..0x32].copy_from_slice(&[0xAB, 0xCD]);
+        for (i, end) in [510, 1022].into_iter().enumerate() {
+            r.copy_within(end..end + 2, 0x32 + 2 * i);
+            r[end..end + 2].copy_from_slice(&[0xAB, 0xCD]);
+        }
+        r
+    }
+
+    #[test]
+    fn records_that_cannot_be_used_are_counted() {
+        let file = || protected(record(0, &[si(0x20), fname(5, 0x20, 0, "a.txt")]));
+        let (n, out) = parse(file());
+        assert!(n.flags & flags::IN_USE != 0 && out.bad_fixups == 0);
+        // its second sector is from another write
+        let mut torn = file();
+        torn[1022] ^= 1;
+        let (n, out) = parse(torn.clone());
+        assert_eq!((n.flags, out.bad_fixups), (0, 1));
+        // a free record had nothing to lose
+        torn[0x16] = 0;
+        assert_eq!(parse(torn).1.bad_fixups, 0);
+        // marked by NTFS itself
+        let mut baad = file();
+        baad[..4].copy_from_slice(b"BAAD");
+        assert_eq!(parse(baad).1.bad_fixups, 1);
+        // never used
+        assert_eq!(parse(vec![0; 1024]).1.bad_fixups, 0);
+        // eight names are read, DOS names do not count
+        let mut attrs = vec![si(0x20)];
+        attrs.extend((0..9).map(|i| fname(5, 0x20, 0, &format!("{i}"))));
+        let (_, out) = parse(record(0, &attrs));
+        assert_eq!((out.links.len(), out.dropped_names), (7, 1));
+        attrs.truncate(9);
+        attrs.push(fname(5, 0x20, 0, "D"));
+        attrs[9].1[0x41] = 2;
+        assert_eq!(parse(record(0, &attrs)).1.dropped_names, 0);
+    }
+
+    /// A volume in memory: the boot sector, then `$MFT` at cluster 1 with
+    /// `records` from number 5 on. Reads at or beyond `bad` fail.
+    struct Mem {
+        data: Vec<u8>,
+        bad: u64,
+    }
+
+    impl VolumeReader for Mem {
+        fn read_at(&self, off: u64, buf: &mut [u8]) -> io::Result<()> {
+            if off + buf.len() as u64 > self.bad {
+                return Err(io::Error::from_raw_os_error(23));
+            }
+            for (i, b) in buf.iter_mut().enumerate() {
+                *b = self.data.get(off as usize + i).copied().unwrap_or(0);
+            }
+            Ok(())
+        }
+    }
+
+    /// A non-resident attribute of `clusters` clusters at `lcn`.
+    fn non_resident(ty: u32, lcn: u8, clusters: u8) -> Vec<u8> {
+        let mut a = vec![0u8; 0x48];
+        a[0..4].copy_from_slice(&ty.to_le_bytes());
+        a[4..8].copy_from_slice(&0x48u32.to_le_bytes());
+        a[8] = 1;
+        a[0x20..0x22].copy_from_slice(&0x40u16.to_le_bytes());
+        for o in [0x28, 0x30, 0x38] {
+            a[o..o + 8].copy_from_slice(&(clusters as u64 * 4096).to_le_bytes());
+        }
+        a[0x40..0x43].copy_from_slice(&[0x11, clusters, lcn]);
+        a
+    }
+
+    fn volume(records: &[Vec<u8>]) -> Mem {
+        let mut data = vec![0u8; 4096];
+        data[3..11].copy_from_slice(b"NTFS    ");
+        data[0x0B..0x0D].copy_from_slice(&512u16.to_le_bytes());
+        data[0x0D] = 8;
+        data[0x28..0x30].copy_from_slice(&1024u64.to_le_bytes());
+        data[0x30..0x38].copy_from_slice(&1u64.to_le_bytes());
+        data[0x40] = (-10i8) as u8;
+        // the table in clusters 1 to 4, its bitmap in cluster 100
+        let mut mft = record(0, &[]);
+        let attrs = [non_resident(0x80, 1, 4), non_resident(0xB0, 100, 1), 0xFFFF_FFFFu32.to_le_bytes().to_vec()].concat();
+        mft[0x38..0x38 + attrs.len()].copy_from_slice(&attrs);
+        mft[0x18..0x1C].copy_from_slice(&(0x38 + attrs.len() as u32 + 4).to_le_bytes());
+        data.extend(mft);
+        data.resize(4096 + 5 * 1024, 0);
+        records.iter().for_each(|r| data.extend(r));
+        Mem { data, bad: u64::MAX }
+    }
+
+    #[test]
+    fn a_damaged_table_is_read_and_says_what_is_missing() {
+        let dir = |parent| {
+            let mut r = record(0, &[si(0x10), fname(parent, 0x10, 0, "dir")]);
+            r[0x16] = 3;
+            protected(r)
+        };
+        let file = |parent, name: &str| protected(record(0, &[si(0x20), fname(parent, 0x20, 0, name)]));
+        // the sequence number of every record is 1
+        let at = |n: u64| n | 1 << 48;
+        let mut torn = file(at(6), "torn.txt");
+        torn[510] ^= 1;
+        let recs = [dir(at(5)), dir(at(5)), file(at(6), "kept.txt"), torn, file(at(9) + (1 << 48), "lost.txt")];
+        let mut vol = volume(&recs);
+        let whole = scan(&vol, "X:", &Progress::default(), 2, 2).unwrap();
+        // the bitmap, all zero here, says no record is used
+        assert_eq!(whole.counts, MftCounts::default());
+        // it cannot be read: all of the table is
+        vol.bad = 100 * 4096;
+        let s = scan(&vol, "X:", &Progress::default(), 2, 2).unwrap();
+        assert_eq!(s.counts, MftCounts { bad_fixups: 1, orphans: 1, bitmap_error: Some(Cause::from(&io::Error::from_raw_os_error(23))), ..Default::default() });
+        let t = s.builder.finalize(crate::tree::TreeInfo { root_path: "X:\\".into(), ..Default::default() });
+        assert!(t.resolve("X:\\dir\\kept.txt").is_some() && t.resolve("X:\\dir\\torn.txt").is_none() && t.resolve("X:\\$Orphaned files\\lost.txt").is_some());
+        // a table that cannot be read names the step and the error
+        vol.bad = 3 * 4096;
+        let e = scan(&vol, "X:", &Progress::default(), 2, 2).err().unwrap();
+        assert_eq!((e.step, e.error.raw_os_error(), e.cancelled()), (Step::ReadRecords, Some(23), false));
+        vol.bad = 0;
+        assert_eq!(scan(&vol, "X:", &Progress::default(), 2, 2).err().map(|e| e.step), Some(Step::ReadLayout));
+        // cancelled is no failure of a step
+        let prog = Progress::default();
+        prog.cancel.store(true, Ordering::Relaxed);
+        vol.bad = u64::MAX;
+        assert!(scan(&vol, "X:", &prog, 2, 2).err().unwrap().cancelled());
     }
 }

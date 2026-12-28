@@ -801,6 +801,7 @@ fn linux_tree(seed: u64) -> (TreeBuilder, HelperInfo) {
         files: s.b.nodes.len() as u64,
         dirs: 0,
         errors: 0,
+        unread: Vec::new(),
         nodes: s.b.nodes.len() as u64,
         mounts: vec![],
         homes: vec!["/home/sam".into(), "/root".into()],

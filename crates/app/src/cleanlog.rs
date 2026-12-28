@@ -6,6 +6,7 @@ use crate::state::{CleanEntry, CleanPlan, Dest, PlanKind, VolKind};
 use rustc_hash::FxHashSet;
 use serde::{Deserialize, Serialize};
 use std::path::{Path, PathBuf};
+use strata_core::diag::Cause;
 use strata_core::fmt;
 
 /// Runs kept in the history file, at most, and its size.
@@ -15,8 +16,27 @@ const KEEP_BYTES: usize = 4 << 20;
 const KEEP_ERRORS: usize = 40;
 
 /// What the diagnostics export holds, for its buttons.
-pub const DIAG_TIP: &str = "Saves a JSON file for a bug report: every cleanup in detail (paths, sizes, errors), the app version, Windows version, \
-     settings and WSL distro names. No passwords, tokens or environment variables.";
+pub const DIAG_TIP: &str = "Saves a JSON file for a bug report: how each drive was scanned and what could not be read, every cleanup in detail \
+     (paths, sizes, errors), the app version, Windows version, settings and WSL distro names. User names are replaced unless turned off \
+     in Settings. No passwords, tokens or environment variables.";
+
+/// Version of the diagnostics file's layout, for the tools that read it (files without one are older).
+const SCHEMA: u32 = 1;
+
+/// Fields that hold Strata's or Windows' own words, never a name: left alone
+/// when names are replaced, or a user called "done" would garble them.
+pub(crate) const OWN_WORDS: &[&str] =
+    &["app", "version", "os", "kind", "state", "status", "mode", "dest", "step", "scan_method", "fs", "theme", "color_mode", "wsl_cards", "not_read"];
+
+/// A history snapshot that could not be saved.
+#[derive(Clone, Debug, Serialize)]
+pub struct SnapshotError {
+    /// When (Unix seconds), and the tab it was of.
+    pub at: i64,
+    pub volume: String,
+    #[serde(flatten)]
+    pub cause: Cause,
+}
 
 /// One executed cleanup plan.
 #[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
@@ -431,28 +451,56 @@ impl crate::app::StrataApp {
         Run { title, kind: kind.into(), volumes, ..Default::default() }
     }
 
-    /// The volumes as the diagnostics and reports list them; `path` rewrites
-    /// their names and paths (reports replace user names in them).
-    pub(crate) fn volumes_json(&self, path: &mut dyn FnMut(&str) -> String) -> Vec<serde_json::Value> {
+    /// The volumes as the diagnostics and reports list them, names and paths as they are.
+    pub(crate) fn volumes_json(&self) -> Vec<serde_json::Value> {
         let mut out = Vec::new();
         for v in self.vols.iter().filter(|v| !v.hidden) {
             let info = v.tree.as_ref().map(|t| &t.info);
+            let diag = info.map(|i| &i.diag);
             let tree = v.tree.as_deref().filter(|t| !t.is_empty());
+            // the scan's state is its latest one's; the rest is of the tree shown, which a failed rescan keeps
+            let (state, error) = v.scan.told();
+            let phases = diag.map(|d| d.phases).unwrap_or_default();
             let mut vol = serde_json::json!({
-                "name": path(&v.name),
-                "title": path(&v.title),
+                "name": v.name,
+                "title": v.title,
                 "kind": format!("{:?}", v.kind),
-                "root": path(&v.root_path),
+                "root": v.root_path,
                 "fs": info.map(|i| i.fs.clone()),
                 // a scanned folder has no size of its own: null, not 0
                 "total": info.map(|i| i.total_bytes).filter(|&b| b > 0),
                 "free": v.drive.as_ref().map(|d| d.free).or(info.filter(|i| i.total_bytes > 0).map(|i| i.free_bytes)),
+                "state": state,
+                "error": error,
                 "scan_method": info.map(|i| format!("{:?}", i.method)),
+                "fallback": diag.and_then(|d| d.fallback.as_ref()),
                 "scanned": v.tree.is_some(),
                 "scan_ms": info.map(|i| i.scan_ms),
+                "phases_ms": {
+                    "read": phases.read,
+                    "parse": phases.parse,
+                    "assemble": phases.assemble,
+                    "analysis": v.analysis.as_ref().map(|a| a.ms),
+                    "duplicates": v.dupes.as_ref().map(|d| d.ms),
+                },
                 "files": tree.map(|t| t.node(t.root).files),
                 "nodes": tree.map(|t| t.len()),
+                "unreadable": info.map(|i| i.errors),
+                "unreadable_folders": diag.map(|d| &d.unread),
+                "mft": diag.and_then(|d| d.mft.as_ref()),
                 "wsl": v.wsl.iter().map(|s| s.distro.name.clone()).collect::<Vec<_>>(),
+                "wsl_scans": v.wsl.iter().map(|s| {
+                    let (state, error) = s.state.told();
+                    let info = self.wsl_trees.get(&s.distro.name).map(|t| &t.info);
+                    serde_json::json!({
+                        "distro": s.distro.name,
+                        "state": state,
+                        "error": error,
+                        "scan_ms": info.map(|i| i.scan_ms),
+                        "unreadable": info.map(|i| i.errors),
+                        "unreadable_folders": info.map(|i| &i.diag.unread),
+                    })
+                }).collect::<Vec<_>>(),
             });
             // drives only: nothing to compare a folder or a disk image with
             if let Some((i, c)) = info.and_then(|i| Some((i, i.check.as_ref()?))) {
@@ -473,30 +521,44 @@ impl crate::app::StrataApp {
 
     /// Writes the diagnostics bundle, shows it in Explorer and copies its path.
     pub(crate) fn export_diagnostics(&mut self) {
+        match save_json("strata-diagnostics", &self.diagnostics()) {
+            Ok(p) => self.saved("Diagnostics", p),
+            Err(e) => self.toast(format!("Could not save the diagnostics: {e}"), false),
+        }
+    }
+
+    /// The diagnostics bundle, every cleanup included.
+    fn diagnostics(&mut self) -> serde_json::Value {
         let offset = utc_offset();
-        let volumes = self.volumes_json(&mut |s| s.to_string());
         let now = fmt::now_secs();
-        let info = serde_json::json!({
+        let mut anon = self.anon();
+        // read first: it is what sets `history_error`
+        let runs = self.cleanlog.runs();
+        let (totals, runs) = (totals(runs), serde_json::json!(runs));
+        let mut doc = serde_json::json!({
             "app": "Strata",
             "version": env!("CARGO_PKG_VERSION"),
+            "schema": SCHEMA,
             "exported_at": now,
             "exported_local": when(now, offset),
             "utc_offset_min": offset,
+            "anonymized": anon.on,
             "os": os_info(),
             "elevated": self.elevated,
             "demo": self.demo,
             "data_dir": crate::platform::data_dir(),
             "history_file": path(),
             "history_error": *self.cleanlog.error.lock(),
+            "snapshot_error": *self.snapshot_error.lock(),
             "settings": &self.settings,
             "wsl_distros": &self.distros,
-            "volumes": volumes,
-            "totals": totals(self.cleanlog.runs()),
+            "volumes": self.volumes_json(),
+            "totals": totals,
+            "runs": runs,
         });
-        match export(self.cleanlog.runs(), info) {
-            Ok(p) => self.saved("Diagnostics", p),
-            Err(e) => self.toast(format!("Could not save the diagnostics: {e}"), false),
-        }
+        // names are replaced in the finished document, so no field can be forgotten
+        anon.json(&mut doc, OWN_WORDS);
+        doc
     }
 }
 
@@ -614,13 +676,6 @@ fn windows_major(build: Option<&str>) -> Option<&'static str> {
     }
 }
 
-/// Writes the diagnostics bundle (`info` plus every run) as pretty JSON to a
-/// new file in the data folder; returns its path.
-pub fn export(runs: &[Run], mut info: serde_json::Value) -> Result<PathBuf, String> {
-    info["runs"] = serde_json::to_value(runs).map_err(|e| e.to_string())?;
-    save_json("strata-diagnostics", &info)
-}
-
 /// Writes `v` as pretty JSON to a new file in the data folder,
 /// `<prefix>-<local date and time>.json`; returns its path.
 pub fn save_json(prefix: &str, v: &impl Serialize) -> Result<PathBuf, String> {
@@ -645,6 +700,7 @@ fn save_text_in(dir: &Path, prefix: &str, json: &str, local: i64) -> Result<Path
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::app::StrataApp;
 
     fn run(started: i64, freed: u64, errors: usize) -> Run {
         let mut e = EntryRec {
@@ -794,5 +850,112 @@ mod tests {
         assert_eq!(when(1_760_000_000, 120), "2025-10-09 10:53");
         let s = summary(&[run(1_760_000_000, 3 << 30, 1)], 0);
         assert!(s.contains("1 run · 3.00 GB freed") && s.contains("2025-10-09 08:53  Clean selected items  3.00 GB · 2 items · 1.50 s · 1 error"), "{s}");
+    }
+
+    /// The demo with a drive tab per scan state, an exclusion, a WSL scan that
+    /// failed, a cleanup with errors and a snapshot not saved, all naming people.
+    fn app_with_trouble() -> StrataApp {
+        use crate::platform::{Drive, DriveKind};
+        use crate::state::{ScanState, Volume};
+        use strata_core::diag::{Fallback, MftCounts, Phases, ScanDiag, Step, Unread};
+        use strata_core::sizecheck::SizeCheck;
+        use strata_core::tree::{flags, ScanMethod, TreeBuilder, TreeInfo, NONE};
+        let cc = eframe::CreationContext::_new_kittest(egui::Context::default());
+        let mut app = StrataApp::new(&cc, crate::app::Opts { demo: true, no_autoscan: true, ..Default::default() });
+        app.settings = crate::state::Settings { excluded: vec!["C:\\Users\\sam\\Videos".into(), "E:\\Users\\Ann Lee".into()], ..Default::default() };
+        let denied = |m: &str| Cause { code: Some(5), message: m.into() };
+        let states = [
+            ScanState::Idle,
+            ScanState::Scanning { prog: Default::default(), started: std::time::Instant::now() },
+            ScanState::Failed(format!("cannot read E:\\Users\\kim\\{SID}: gone")),
+            ScanState::Done,
+        ];
+        for (letter, scan) in ['P', 'Q', 'R', 'S'].into_iter().zip(states) {
+            let root = format!("{letter}:\\");
+            let drive = Drive { letter, root: root.clone(), label: "Sam's disk".into(), fs: "NTFS".into(), total: 0, free: 0, kind: DriveKind::Fixed, serial: 0 };
+            let mut v = Volume::new(format!("{letter}:"), drive.label.clone(), Some(drive), VolKind::Drive, root.clone());
+            if matches!(scan, ScanState::Done) {
+                let mut b = TreeBuilder::new(true);
+                b.root = b.push(NONE, "S:", flags::DIR | flags::FS_ROOT, 0, 0, 0);
+                let diag = ScanDiag {
+                    fallback: Some(Fallback { step: Step::OpenVolume, cause: denied("Access is denied. (os error 5)") }),
+                    unread: vec![Unread { cause: denied("Access is denied. (os error 5)"), count: 7, examples: vec!["S:\\Users\\lee\\AppData".into()] }],
+                    mft: Some(MftCounts { bad_fixups: 2, ..Default::default() }),
+                    phases: Phases { read: Some(10), parse: None, assemble: Some(3) },
+                };
+                let check = Some(SizeCheck { before: None, after: None, counted: 0, orphans: None, shadow_copies: None, reserved: None, elevated: true });
+                v.tree = Some(std::sync::Arc::new(b.finalize(TreeInfo { root_path: root, method: ScanMethod::Walk, errors: 7, diag, check, ..Default::default() })));
+            }
+            v.scan = scan;
+            app.vols.push(v);
+        }
+        app.vols[0].wsl[0].state = ScanState::Failed("cannot stat /home/lee: denied".into());
+        *app.snapshot_error.lock() = Some(SnapshotError { at: 1, volume: "sam".into(), cause: denied("sam: Access is denied. (os error 5)") });
+        let mut r = run(1, 10, 2);
+        r.title = "Delete \u{201c}Kim\u{201d}".into();
+        r.kind = "delete".into();
+        r.entries[0].errors.push(ErrRec::new("commands", &format!("no key {SID}_Classes for SAM")));
+        r.commands.push(CmdRec { text: "rm -rf '/home/lee/.cache'".into(), shell: "wsl:sam-dev".into(), ..Default::default() });
+        app.cleanlog.add(Run { demo: true, ..r });
+        app
+    }
+
+    const SID: &str = "S-1-5-21-3623811015-3361044348-30300820-1013";
+
+    /// The words of a text, lowercase.
+    fn words(s: &str) -> FxHashSet<String> {
+        s.to_lowercase().split(|c: char| !c.is_alphanumeric()).map(String::from).collect()
+    }
+
+    #[test]
+    fn the_diagnostics_say_why_a_scan_failed_or_fell_back() {
+        let mut app = app_with_trouble();
+        app.settings.anonymize_reports = false;
+        let d = app.diagnostics();
+        assert_eq!((&d["schema"], &d["anonymized"]), (&SCHEMA.into(), &false.into()));
+        let vols = d["volumes"].as_array().unwrap();
+        let states: Vec<_> = vols.iter().map(|v| (v["name"].as_str().unwrap(), v["state"].as_str().unwrap(), v["scanned"].as_bool().unwrap())).collect();
+        assert_eq!(states, [("C:", "done", true), ("P:", "idle", false), ("Q:", "scanning", false), ("R:", "failed", false), ("S:", "done", true)]);
+        assert!(vols[1]["error"].is_null() && vols[1]["unreadable_folders"].is_null());
+        assert_eq!(vols[3]["error"], format!("cannot read E:\\Users\\kim\\{SID}: gone"));
+        let s = &vols[4];
+        let msg = "Access is denied. (os error 5)";
+        assert_eq!(s["fallback"], serde_json::json!({ "step": "open_volume", "code": 5, "message": msg }));
+        assert_eq!(s["unreadable_folders"], serde_json::json!([{ "code": 5, "message": msg, "count": 7, "examples": ["S:\\Users\\lee\\AppData"] }]));
+        assert_eq!((&s["unreadable"], &s["mft"]["bad_fixups"], &s["mft"]["bitmap_error"]), (&7.into(), &2.into(), &serde_json::Value::Null));
+        assert_eq!(s["phases_ms"], serde_json::json!({ "read": 10, "parse": null, "assemble": 3, "analysis": null, "duplicates": null }));
+        assert_eq!(vols[0]["wsl_scans"][0]["error"], "cannot stat /home/lee: denied");
+        assert_eq!((&d["snapshot_error"]["code"], &d["snapshot_error"]["volume"]), (&5.into(), &"sam".into()));
+        // off, everything is there as it is
+        let all = words(&d.to_string());
+        assert!(["sam", "kim", "lee", "ann", "1013"].iter().all(|n| all.contains(*n)));
+    }
+
+    #[test]
+    fn the_diagnostics_name_no_one() {
+        let mut app = app_with_trouble();
+        assert!(app.settings.anonymize_reports);
+        let d = app.diagnostics();
+        assert_eq!(d["anonymized"], true);
+        let all = words(&d.to_string());
+        for n in ["sam", "kim", "lee", "ann", "3623811015", "1013"] {
+            assert!(!all.contains(n), "{n} in {d:#}");
+        }
+        assert_eq!(d["settings"]["excluded"][0], "C:\\Users\\<user1>\\Videos");
+        assert!(d["runs"][0]["entries"][0]["errors"][2]["msg"].as_str().unwrap().starts_with("no key <sid1>_Classes for <user1>"), "{:#}", d["runs"]);
+        // what is no name stays
+        assert_eq!((&d["runs"][0]["kind"], &d["volumes"][4]["fallback"]["step"]), (&"delete".into(), &"open_volume".into()));
+        // a user named like a word of Strata's own texts does not garble them
+        let not_read = |d: &serde_json::Value| d["volumes"][4]["size_check"]["not_read"].clone();
+        let as_is = not_read(&d);
+        assert!(as_is.to_string().contains("the system did not report it"), "{as_is}");
+        app.settings.excluded.push("C:\\Users\\system\\x".into());
+        let d = app.diagnostics();
+        assert_eq!((&d["settings"]["excluded"][2], not_read(&d)), (&"C:\\Users\\<user5>\\x".into(), as_is));
+        // nor does the system report's list of volumes
+        let mut anon = app.anon();
+        let r = app.system_json(&mut anon);
+        let all = words(&r["volumes"].to_string());
+        assert!(["sam", "kim", "lee", "1013"].iter().all(|n| !all.contains(*n)), "{r:#}");
     }
 }

@@ -7,6 +7,7 @@
 //! Partitions that are not read (an EFI partition, an encrypted one) are
 //! listed with their size, so the tree adds up to the disk.
 
+use crate::diag::ScanDiag;
 use crate::ext4;
 use crate::ntfs;
 use crate::tree::{flags, ScanMethod, Tree, TreeBuilder, TreeInfo, NONE};
@@ -97,6 +98,7 @@ pub fn scan_disk(disk: &dyn Disk, label: &str, root_path: &str, source: &str, pr
     let cancelled = || Error::Io(PathBuf::new(), std::io::Error::new(std::io::ErrorKind::Interrupted, "cancelled"));
     let threads = std::thread::available_parallelism().map(|n| n.get()).unwrap_or(4);
     let (mut records, mut bytes_read, mut serial) = (0u64, 0u64, 0u64);
+    let mut diag = ScanDiag::default();
     let mut volumes = Vec::new();
     for (i, (part, start, len)) in places.into_iter().enumerate() {
         let vol = Slice { disk, start, len };
@@ -115,10 +117,11 @@ pub fn scan_disk(disk: &dyn Disk, label: &str, root_path: &str, source: &str, pr
                     records += s.records;
                     bytes_read += s.bytes_read;
                     serial = s.serial;
+                    diag.mft.get_or_insert_default().add(s.counts);
                     v.label = facts.label;
                     v.read = Some((s.builder, s.total_bytes, facts.free_bytes));
                 }
-                Err(e) if e.kind() == std::io::ErrorKind::Interrupted => return Err(cancelled()),
+                Err(e) if e.cancelled() => return Err(cancelled()),
                 Err(_) => {
                     // the scan stops its own readers through the cancel flag
                     prog.cancel.store(false, Ordering::Relaxed);
@@ -138,6 +141,7 @@ pub fn scan_disk(disk: &dyn Disk, label: &str, root_path: &str, source: &str, pr
         if prog.cancelled() {
             return Err(cancelled());
         }
+        diag.unread.extend(prog.take_unread(&v.name()));
         // hard links are told apart by numbers that repeat from volume to volume
         if let Some((b, ..)) = &mut v.read {
             for k in &mut b.link_keys {
@@ -167,6 +171,7 @@ pub fn scan_disk(disk: &dyn Disk, label: &str, root_path: &str, source: &str, pr
         bytes_read,
         errors: prog.errors.load(Ordering::Relaxed),
         scanned_at: crate::fmt::now_secs(),
+        diag,
         ..Default::default()
     };
     // what is added once the tree is built: per volume folder (None: the root), the space it accounts for
@@ -248,6 +253,7 @@ pub fn from_helper(mut b: TreeBuilder, info: &crate::codec::HelperInfo, path: &s
         errors: info.errors,
         scanned_at: crate::fmt::now_secs(),
         linux: true,
+        diag: ScanDiag { unread: info.unread.clone(), ..Default::default() },
         ..Default::default()
     });
     let used = info.used_bytes.max(tree.used());

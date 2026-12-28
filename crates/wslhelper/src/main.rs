@@ -189,7 +189,8 @@ fn scan(root: &str) -> i32 {
     let prog = Progress::default();
     let threads = walk::default_threads().max(8);
     let builder = with_progress(&prog, || walk::walk(&be, walk::linux::dir_path(root), "/", false, &prog, threads));
-    let info = gather_info(root);
+    let mut info = gather_info(root);
+    info.unread = prog.take_unread(root);
     let tree = builder.finalize(TreeInfo { label: "/".into(), root_path: "/".into(), linux: true, ..Default::default() });
     emit(&tree, info, &prog, t0)
 }
