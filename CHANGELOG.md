@@ -8,6 +8,7 @@
 - Explorer's right-click menu: Settings › Explorer adds "Analyze with Strata" to folders, to the background of an open folder, to drives and to virtual disk files (`.vhdx`, `.avhdx`, `.vmdk`) (`--register-shell` and `--unregister-shell` do the same from a script). The entries are written for the current user, without administrator rights. Windows 11 lists them under "Show more options", which Shift + right-click opens directly. When the program is moved, renamed or replaced by a newer download, the entries follow it the next time it starts; entries of another copy that still exists are left alone, and Settings offers to take them over.
 - Strata runs as one window per user: a start while it is running hands its folders, drives and disk images to that window, which opens each as a tab and comes to the front, also from minimized. Several folders selected in Explorer become several tabs; at most three scan at a time and a tab that waits says so. `--demo` stays a window of its own.
 - A drive named on the command line or sent from Explorer (`C:\`) opens the drive's own tab and is scanned as a drive (raw MFT when elevated, WSL disks, history) instead of a folder tab.
+- The diagnostics file tells what goes on inside WSL. Per distro: release, kernel, filesystem, mounts, number of home folders, whether Docker, systemd and the fstrim timer are there, the helper's version, and the scan's state, error, duration and unreadable folders; for the last scan, rescan, delete and hash call the exit code, the last 20 lines of error output, who ended it (watchdog or user) and how many files got no answer, with the latest failed call kept beside a later one that worked. Once per PC: the answer of `wsl.exe --version`, and whether `docker system df` worked, is not installed, timed out or failed, with its error text.
 
 ### Changed
 
@@ -15,6 +16,8 @@
 - "Restart as administrator" reopens the tabs that were scanned in the elevated window, with folders on mapped network drives given by their share, which the elevated window can reach.
 - Paths on the command line are completed against the folder Strata was started from.
 - A folder tab on a drive that is scanned already is taken from the drive's tree instead of being walked. With administrator rights, a folder on an NTFS drive (from Explorer's menu, the command line or Scan a folder) scans the whole drive from its MFT first and is taken from it, which is much faster than walking the folder; the folder's tab shows the drive's progress meanwhile, and cancelling it lets the drive's scan go on. F5 on such a folder scans the drive again. A folder the drive's scan does not find, and folders elsewhere, are walked as before.
+- The diagnostics file replaces user names and account SIDs everywhere in it (paths, error texts, commands, exclusions, cleanup runs) as reports do, following the same setting, now "Replace user names in reports and diagnostics". It carries a `schema` number.
+- When the helper does not start inside WSL, a delete names the reason the distro gave (no `mktemp`, `/tmp` full or mounted `noexec`, a WSL error) instead of guessing at it, and a scan that failed in wsl.exe itself shows its message.
 
 ### Fixed
 

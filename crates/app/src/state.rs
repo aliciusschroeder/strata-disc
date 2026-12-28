@@ -47,7 +47,7 @@ pub struct Settings {
     pub maximized: bool,
     /// WSL items in insights: cards of their own per distro, or together with Windows items.
     pub wsl_cards: WslCards,
-    /// Reports replace user names in the paths they list.
+    /// Reports and the diagnostics replace user names and account SIDs.
     pub anonymize_reports: bool,
     /// The tree table folds folders smaller than `tree_fold_dir_mb` into one row.
     pub tree_fold_dirs: bool,

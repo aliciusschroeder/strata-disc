@@ -934,6 +934,113 @@ impl Anon {
             None => self.sid(n).unwrap_or_else(|| n.to_string()),
         }
     }
+
+    /// Learns the names of the profile folders named in `s`, a text with paths
+    /// somewhere in it (an error message, a command line).
+    pub fn learn_in(&mut self, s: &str) {
+        for (i, _) in s.match_indices(SEP) {
+            let rest = &s[i + 1..];
+            let Some((home, len)) = [("users", false), ("home", true)]
+                .into_iter()
+                .find_map(|(w, linux)| rest.get(..w.len()).filter(|h| h.eq_ignore_ascii_case(w) && rest[w.len()..].starts_with(SEP)).map(|_| (linux, w.len())))
+            else {
+                continue;
+            };
+            if !top_in_text(&s[..i]) {
+                continue;
+            }
+            let rest = rest[len..].trim_start_matches(SEP);
+            // up to the next separator the name is certain, spaces and all
+            let end = rest.find(|c: char| SEP.contains(&c) || "\"<>|*?:\n\r\t".contains(c)).unwrap_or(rest.len());
+            if rest[end..].starts_with(SEP) && !(home && rest[..end].contains(char::is_whitespace)) {
+                self.learn(&rest[..end]);
+                continue;
+            }
+            // else it may run into the text after it: its first word, and for a
+            // Windows profile (which can hold spaces) all of it as well
+            let cut = |stop: &[char]| rest[..end].split(stop).next().unwrap_or("").trim_end_matches(['.', ' ']);
+            self.learn(cut(&[' ', '\'', '`', ',', ';', '(', ')']));
+            if !home {
+                self.learn(cut(&['\'', '`', ',', ';', '(', ')']));
+            }
+        }
+    }
+
+    /// Any text with every user name learned so far and every account SID
+    /// replaced, as whole words: a path, an error message, a command line.
+    pub fn text(&mut self, s: &str) -> String {
+        if !self.on {
+            return s.to_string();
+        }
+        self.learn_in(s);
+        // the longest name first: "sam smith" before "sam"
+        let mut names: Vec<(Vec<char>, usize)> = self.users.iter().enumerate().map(|(i, u)| (u.chars().collect(), i)).collect();
+        names.sort_by_key(|n| std::cmp::Reverse(n.0.len()));
+        let mut out = String::with_capacity(s.len() + 8);
+        let mut at = 0;
+        let mut word = false; // the character before is part of a word
+        while let Some(c) = s[at..].chars().next() {
+            let rest = &s[at..];
+            if !word {
+                if let Some((n, i)) = names.iter().find_map(|(u, i)| starts_with_word(rest, u).map(|n| (n, *i))) {
+                    out.push_str(&Self::placeholder(i));
+                    at += n;
+                    // what follows a name is no part of its word
+                    continue;
+                }
+                if c.eq_ignore_ascii_case(&'s') {
+                    let n = rest.find(|c: char| !c.is_ascii_alphanumeric() && c != '-').unwrap_or(rest.len());
+                    let sid = rest[..n].trim_end_matches('-');
+                    if let Some(p) = self.sid(sid) {
+                        out.push_str(&p);
+                        at += sid.len();
+                        continue;
+                    }
+                }
+            }
+            word = c.is_alphanumeric();
+            out.push(c);
+            at += c.len_utf8();
+        }
+        out
+    }
+}
+
+const SEP: [char; 2] = ['\\', '/'];
+
+/// Whether `head`, the text before the separator of a `Users` or `home`
+/// folder, ends at the top of a filesystem (see `top_of_fs`), wherever in it
+/// the path begins. Also the ways Docker and MSYS write a drive (`/c/Users`).
+fn top_in_text(head: &str) -> bool {
+    let head = head.trim_end_matches(SEP);
+    // nothing of a path before it: the root, or a drive's colon
+    let Some(last) = head.chars().next_back().filter(|c| !c.is_whitespace() && !":\"'`=(,;[{<>|".contains(*c)) else {
+        return true;
+    };
+    let parts: Vec<&str> = head.rsplitn(5, SEP).collect();
+    let starts = |s: Option<&&str>| s.is_none_or(|s| s.chars().next_back().is_none_or(|c| c.is_whitespace() || ":\"'`=(,;[{<>|".contains(c)));
+    match parts[..] {
+        [d, _, ..] if d.len() == 1 && last.is_ascii_alphabetic() => true,
+        [_, "mnt", ..] => starts(parts.get(2)),
+        [_, host, "", ..] => !host.is_empty() && starts(parts.get(3)),
+        _ => false,
+    }
+}
+
+/// The length of `name` (lowercase) at the start of `s`, compared without
+/// case, when a word ends there.
+fn starts_with_word(s: &str, name: &[char]) -> Option<usize> {
+    let mut want = name.iter();
+    let mut it = s.char_indices();
+    while !want.as_slice().is_empty() {
+        for l in it.next()?.1.to_lowercase() {
+            if want.next() != Some(&l) {
+                return None;
+            }
+        }
+    }
+    let end = it.next();
+    end.is_none_or(|(_, c)| !c.is_alphanumeric()).then(|| end.map_or(s.len(), |e| e.0))
 }
 
 #[cfg(test)]
@@ -1229,5 +1336,38 @@ mod tests {
             assert!(at.is_none(), "{leak} in the report: {at:?}");
         }
         assert!(json.contains("\\\\Users\\\\<user1>\\\\") && json.contains("\\\\home\\\\<user1>\\\\"));
+    }
+    #[test]
+    fn user_names_are_replaced_in_texts() {
+        let mut an = Anon::new(true);
+        an.learn("sam");
+        // paths in messages, whatever stands around them
+        for (text, want) in [
+            (
+                "mktemp: failed to create file via template '/home/alec/tmp/.strata.XXXXXX': No space left on device",
+                "mktemp: failed to create file via template '/home/<user2>/tmp/.strata.XXXXXX': No space left on device",
+            ),
+            ("cannot open /home/kim: Permission denied (os error 13)", "cannot open /home/<user3>: Permission denied (os error 13)"),
+            ("rm -rf '/home/kim' \"/home/alec\"", "rm -rf '/home/<user3>' \"/home/<user2>\""),
+            ("sh: 1: cd: can't cd to /home/SAM", "sh: 1: cd: can't cd to /home/<user1>"),
+            ("chown: invalid user: 'sam:sam'", "chown: invalid user: '<user1>:<user1>'"),
+            ("open \\\\wsl.localhost\\Debian GNU\\home\\lee\\x failed", "open \\\\wsl.localhost\\Debian GNU\\home\\<user4>\\x failed"),
+            ("HOME=/home/lee, /mnt/c/Users/Mia Berg/x", "HOME=/home/<user4>, /mnt/c/Users/<user5>/x"),
+            ("bind /run/desktop/mnt/host/c/Users/noa/x", "bind /run/desktop/mnt/host/c/Users/<user6>/x"),
+            ("samples of sam2 in C:\\src\\views\\users\\components", "samples of sam2 in C:\\src\\views\\users\\components"),
+            ("C:\\Users\\Public\\x, /srv/www/home/index.tsx", "C:\\Users\\Public\\x, /srv/www/home/index.tsx"),
+            ("Delete \u{201c}Sam\u{201d}", "Delete \u{201c}<user1>\u{201d}"),
+            ("", ""),
+        ] {
+            assert_eq!(an.text(text), want);
+        }
+        assert_eq!(an.text("SID S-1-5-21-3623811015-3361044348-30300820-1013: denied; S-1-5-18"), "SID <sid1>: denied; S-1-5-18");
+        // a name at the end of a message, with a space or a full stop
+        let t = an.text("access denied: C:\\Users\\Ida Holm.");
+        assert!(!t.contains("Ida") && !t.contains("Holm"), "{t}");
+        // characters whose lowercase is longer, and names that hold them
+        an.learn("J\u{fc}rgen");
+        assert_eq!(an.text("\u{130}x J\u{dc}RGEN \u{130}"), format!("\u{130}x {} \u{130}", an.name("j\u{fc}rgen")));
+        assert_eq!(Anon::new(false).text("/home/alec"), "/home/alec");
     }
 }

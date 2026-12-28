@@ -5,6 +5,7 @@ use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::time::Instant;
 use strata_core::codec::HelperInfo;
+use strata_core::helperlog::{self, Answer, Call};
 use strata_core::insights::{Cmd, DockerDf, WslDistro};
 use strata_core::tree::{flags, ScanMethod, Tree, TreeBuilder, TreeInfo};
 use strata_core::walk::{self, Progress};
@@ -718,7 +719,11 @@ fn wsl_running() -> Vec<String> {
 
 /// Runs the embedded helper inside a distro and returns its decoded scan.
 pub fn wsl_scan(distro: &str, prog: &Progress) -> Result<(TreeBuilder, HelperInfo), String> {
-    wsl_tree(distro, "scan /", &[], prog)
+    let r = wsl_tree(distro, helperlog::Kind::Scan, "scan /", &[], prog);
+    if let Ok((_, info)) = &r {
+        helperlog::set_info(distro, info);
+    }
+    r
 }
 
 /// Scans `paths` (Linux paths) inside a distro again through the helper: a
@@ -730,17 +735,25 @@ pub fn wsl_rescan(distro: &str, paths: &[String], prog: &Progress) -> Result<(Tr
         input.extend_from_slice(p.as_bytes());
         input.push(0);
     }
-    let (b, info) = wsl_tree(distro, &format!("rescan {}", paths.len()), &input, prog)?;
+    let (b, info) = wsl_tree(distro, helperlog::Kind::Rescan, &format!("rescan {}", paths.len()), &input, prog)?;
     Ok((b.finalize(TreeInfo { label: distro.to_string(), root_path: "/".into(), linux: true, ..Default::default() }), info))
 }
 
 /// Runs helper command `cmd` inside a distro with `input` on its stdin (after
 /// the helper itself, once it has said hello: a busybox `head -c` reads past
-/// what it copies) and decodes the tree it writes.
-fn wsl_tree(distro: &str, cmd: &str, input: &[u8], prog: &Progress) -> Result<(TreeBuilder, HelperInfo), String> {
+/// what it copies) and decodes the tree it writes. The call is kept for the
+/// diagnostics.
+fn wsl_tree(distro: &str, kind: helperlog::Kind, cmd: &str, input: &[u8], prog: &Progress) -> Result<(TreeBuilder, HelperInfo), String> {
+    let mut run = helperlog::begin(distro, kind);
+    let r = wsl_tree_call(distro, cmd, input, prog, &mut run.call);
+    run.finish(r.as_ref().err().map(String::as_str).filter(|e| *e != "cancelled"));
+    r
+}
+
+fn wsl_tree_call(distro: &str, cmd: &str, input: &[u8], prog: &Progress, call: &mut Call) -> Result<(TreeBuilder, HelperInfo), String> {
     #[cfg(windows)]
     {
-        use std::io::{BufRead, Read, Write};
+        use std::io::{Read, Write};
         if HELPER.len() < 1024 {
             return Err("this build has no embedded WSL helper".into());
         }
@@ -766,8 +779,8 @@ fn wsl_tree(distro: &str, cmd: &str, input: &[u8], prog: &Progress) -> Result<(T
         });
         let stderr = child.stderr.take().unwrap();
         let mut stdout = child.stdout.take().unwrap();
-        let last_err = std::sync::Arc::new(parking_lot::Mutex::new(String::new()));
-        let le = last_err.clone();
+        let kept = helperlog::Kept::default();
+        let keep = kept.clone();
         let files = &prog.files as *const _ as usize;
         let dirs = &prog.dirs as *const _ as usize;
         let bytes = &prog.bytes as *const _ as usize;
@@ -775,20 +788,27 @@ fn wsl_tree(distro: &str, cmd: &str, input: &[u8], prog: &Progress) -> Result<(T
             let files = unsafe { &*(files as *const std::sync::atomic::AtomicU64) };
             let dirs = unsafe { &*(dirs as *const std::sync::atomic::AtomicU64) };
             let bytes = unsafe { &*(bytes as *const std::sync::atomic::AtomicU64) };
-            for line in std::io::BufReader::new(stderr).lines().map_while(Result::ok) {
-                if let Some(rest) = line.strip_prefix("P ") {
-                    let v: Vec<u64> = rest.split_whitespace().filter_map(|x| x.parse().ok()).collect();
-                    if v.len() == 3 {
-                        files.store(v[0], Ordering::Relaxed);
-                        dirs.store(v[1], Ordering::Relaxed);
-                        bytes.store(v[2], Ordering::Relaxed);
+            // the version in the hello, once it came
+            let mut hello: Option<Option<String>> = None;
+            keep.read(stderr, |line| {
+                match helperlog::line(line) {
+                    helperlog::Line::Progress([f, d, b]) => {
+                        files.store(f, Ordering::Relaxed);
+                        dirs.store(d, Ordering::Relaxed);
+                        bytes.store(b, Ordering::Relaxed);
                     }
-                } else if line.trim_end() == "H rescan" {
-                    let _ = hello_tx.send(());
-                } else if !line.starts_with('D') {
-                    *le.lock() = line;
+                    helperlog::Line::Hello { version, .. } => {
+                        hello = Some(version.map(String::from));
+                        let _ = hello_tx.send(());
+                    }
+                    helperlog::Line::Done => {}
+                    helperlog::Line::Text => return true,
                 }
-            }
+                false
+            });
+            // the end of the helper: a writer waiting for the hello stops
+            drop(hello_tx);
+            hello
         });
         // watchdog: cancel, or no sign of life for two minutes (a distro stuck starting)
         let finished = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
@@ -820,21 +840,32 @@ fn wsl_tree(distro: &str, cmd: &str, input: &[u8], prog: &Progress) -> Result<(T
         let status = child.wait().map_err(|e| e.to_string());
         finished.store(true, Ordering::Relaxed);
         let _ = watchdog.join();
-        let _ = reader.join();
+        if let Ok(Some(version)) = reader.join() {
+            call.said_hello(version.as_deref());
+        }
+        call.stderr = kept.lines();
+        call.exit_code = status.as_ref().ok().and_then(|s| s.code());
+        if !out.starts_with(strata_core::codec::MAGIC) {
+            // no tree: what wsl.exe said instead
+            let said = helperlog::Kept::default();
+            said.read(&out[..out.len().min(64 << 10)], |_| true);
+            call.stdout = said.lines();
+        }
         if killed.load(Ordering::Relaxed) {
-            return Err(if prog.cancelled() { "cancelled".into() } else { "no response from WSL for two minutes".into() });
+            let by_user = prog.cancelled();
+            call.ended_by = Some(if by_user { helperlog::EndedBy::User } else { helperlog::EndedBy::Watchdog });
+            return Err(if by_user { "cancelled".into() } else { "no response from WSL for two minutes".into() });
         }
         read.map_err(|e| e.to_string())?;
         let status = status?;
         if !status.success() || out.len() < 12 {
-            let e = last_err.lock().clone();
-            return Err(if e.is_empty() { format!("helper exited with {status}") } else { e.strip_prefix("E ").unwrap_or(&e).to_string() });
+            return Err(call.last_words().map_or_else(|| format!("helper exited with {status}"), String::from));
         }
         strata_core::codec::decode(&out).map_err(|e| e.to_string())
     }
     #[cfg(not(windows))]
     {
-        let _ = (distro, cmd, input, prog);
+        let _ = (distro, cmd, input, prog, call);
         Err("WSL is only available on Windows".into())
     }
 }
@@ -873,30 +904,41 @@ pub struct RmLeft {
 pub fn wsl_rm(distro: &str, paths: &[(String, Option<i64>)], stop: &AtomicBool, answered: &mut dyn FnMut(&str)) -> Vec<(String, RmAnswer)> {
     #[cfg(windows)]
     {
-        use std::io::Write;
+        use std::io::{Read, Write};
         use std::sync::mpsc::RecvTimeoutError;
         /// Paths handed to the helper ahead of its answers: the next one is
         /// ready when one is done, and a stop finds little queued.
         const IN_FLIGHT: usize = 2;
-        // no temp file name to fall back on: a name others can guess could be planted
-        let script = "f=$(mktemp /tmp/.strata.XXXXXX) || exit 1; head -c HELPERLEN > \"$f\" && chmod 700 \"$f\" && exec \"$f\" rm-stream --self-delete"
-            .replace("HELPERLEN", &HELPER.len().to_string());
+        let mut run = helperlog::begin(distro, helperlog::Kind::Delete);
+        run.call.paths = Some(paths.len());
+        let script = strata_core::wsl::helper_script("rm-stream", Some(HELPER.len()));
         let child = win::command("wsl.exe")
             .args(["-d", distro, "-u", "root", "--exec", "/bin/sh", "-c", &script])
+            .env("WSL_UTF8", "1")
             .stdin(std::process::Stdio::piped())
             .stdout(std::process::Stdio::piped())
-            .stderr(std::process::Stdio::null())
+            .stderr(std::process::Stdio::piped())
             .spawn();
         let mut child = match child {
             Ok(c) => c,
-            Err(e) => return paths.iter().map(|p| (p.0.clone(), RmAnswer { error: Some(e.to_string()), ..Default::default() })).collect(),
+            Err(e) => {
+                let e = format!("cannot start wsl.exe: {e}");
+                run.call.paths_failed = Some(paths.len());
+                run.finish(Some(&e));
+                return paths.iter().map(|p| (p.0.clone(), RmAnswer { error: Some(e.clone()), ..Default::default() })).collect();
+            }
         };
+        // on a thread the deletes never wait for (none of the scope below)
+        let stderr = child.stderr.take().map(|p| helperlog::Tail::spawn(p, |_| true));
         let t0 = Instant::now();
         // seconds after t0 of the last line; whether the hello came; whether the reading is over
         let (last, hello_seen, done) = (AtomicU64::new(0), AtomicBool::new(false), AtomicBool::new(false));
         let pid = child.id();
         let sent = std::sync::atomic::AtomicUsize::new(0);
         let mut lines: Vec<String> = Vec::new();
+        let ended_by: std::sync::OnceLock<helperlog::EndedBy> = std::sync::OnceLock::new();
+        let mut status = None;
+        let call = &mut run.call;
         std::thread::scope(|sc| {
             // a distro that never starts the helper, or a helper that goes quiet, is ended,
             // so the dialog never waits forever; so is a helper not yet started when the user stops
@@ -905,7 +947,9 @@ pub fn wsl_rm(distro: &str, paths: &[(String, Option<i64>)], stop: &AtomicBool, 
                     std::thread::sleep(std::time::Duration::from_millis(200));
                     let quiet = t0.elapsed().as_secs().saturating_sub(last.load(Ordering::Relaxed));
                     let hello = hello_seen.load(Ordering::Relaxed);
-                    if (!hello && (stop.load(Ordering::Relaxed) || quiet > 120)) || (hello && quiet > 60) {
+                    let stopped = !hello && stop.load(Ordering::Relaxed);
+                    if stopped || quiet > if hello { 60 } else { 120 } {
+                        let _ = ended_by.set(if stopped { helperlog::EndedBy::User } else { helperlog::EndedBy::Watchdog });
                         let _ = win::command("taskkill").args(["/PID", &pid.to_string(), "/T", "/F"]).status();
                         break;
                     }
@@ -945,9 +989,13 @@ pub fn wsl_rm(distro: &str, paths: &[(String, Option<i64>)], stop: &AtomicBool, 
                     // end of input: the helper finishes what it has and exits
                 });
             }
+            // what stands on stdout in place of a hello, and what comes after it
+            let said = helperlog::Kept::default();
+            let mut more = None;
             if let Some(so) = child.stdout.take() {
                 use std::io::BufRead;
-                for line in std::io::BufReader::new(so).lines().map_while(Result::ok) {
+                let mut so = std::io::BufReader::new(so);
+                for line in so.by_ref().lines().map_while(Result::ok) {
                     last.store(t0.elapsed().as_secs(), Ordering::Relaxed);
                     let v = serde_json::from_str::<serde_json::Value>(&line).unwrap_or_default();
                     if v.get("alive").is_some() {
@@ -956,8 +1004,10 @@ pub fn wsl_rm(distro: &str, paths: &[(String, Option<i64>)], stop: &AtomicBool, 
                     if !hello_seen.load(Ordering::Relaxed) {
                         if !rm_hello(&line) {
                             // not the helper this app was built with: nothing is handed over
+                            said.read(line.as_bytes(), |_| true);
                             break;
                         }
+                        call.said_hello(v["version"].as_str());
                         hello_seen.store(true, Ordering::Relaxed);
                     } else {
                         answered(v["path"].as_str().unwrap_or(""));
@@ -965,15 +1015,44 @@ pub fn wsl_rm(distro: &str, paths: &[(String, Option<i64>)], stop: &AtomicBool, 
                     }
                     let _ = ack.send(());
                 }
+                if !hello_seen.load(Ordering::Relaxed) {
+                    more = Some(helperlog::Tail::spawn(so, |_| true));
+                }
             }
             drop(ack);
             if !hello_seen.load(Ordering::Relaxed) {
-                let _ = child.kill();
+                // mostly it has ended on its own, and its exit code tells why
+                status = helperlog::exit_within(&mut child, helperlog::PIPE_WAIT);
+                if status.is_none() {
+                    let _ = ended_by.set(helperlog::EndedBy::App);
+                    let _ = child.kill();
+                }
             }
-            let _ = child.wait();
+            let waited = child.wait().ok();
+            status = status.or(waited);
             done.store(true, Ordering::Relaxed);
+            call.stdout = said.lines();
+            call.stdout.extend(more.map(|m| m.take(helperlog::PIPE_WAIT)).unwrap_or_default());
         });
-        rm_results(hello_seen.load(Ordering::Relaxed), &lines, paths, sent.load(Ordering::Relaxed), stop.load(Ordering::Relaxed))
+        let (hello, stopped) = (hello_seen.load(Ordering::Relaxed), stop.load(Ordering::Relaxed));
+        call.stderr = stderr.map(|t| t.take(helperlog::PIPE_WAIT)).unwrap_or_default();
+        call.exit_code = status.and_then(|s| s.code());
+        call.ended_by = ended_by.get().copied();
+        let silent = (call.ended_by == Some(helperlog::EndedBy::Watchdog)).then_some("no answer for two minutes");
+        let res = rm_results(hello, &lines, paths, sent.load(Ordering::Relaxed), stopped, call.last_words().or(silent));
+        call.paths_failed = Some(res.iter().filter(|r| r.1.error.is_some()).count());
+        let error = match (hello, call.ended_by) {
+            (false, _) => res.first().and_then(|r| r.1.error.clone()),
+            (true, Some(_)) => Some("no line from the helper for a minute".into()),
+            (true, None) => status.filter(|s| !s.success()).map(|s| format!("helper exited with {s}")),
+        };
+        if hello {
+            for e in res.iter().filter_map(|r| r.1.error.as_deref()) {
+                call.path_error(e);
+            }
+        }
+        run.finish(error.as_deref());
+        res
     }
     #[cfg(not(windows))]
     {
@@ -989,17 +1068,19 @@ fn rm_hello(line: &str) -> bool {
 }
 
 /// The answer of `wsl_rm` from what the helper said: every path gets one,
-/// except those a stop kept from being handed over.
+/// except those a stop kept from being handed over. `said` is the last thing
+/// the shell or wsl.exe said, the reason when no helper came.
 #[cfg_attr(not(windows), allow(dead_code))]
-fn rm_results(hello: bool, lines: &[String], paths: &[(String, Option<i64>)], sent: usize, stopped: bool) -> Vec<(String, RmAnswer)> {
+fn rm_results(hello: bool, lines: &[String], paths: &[(String, Option<i64>)], sent: usize, stopped: bool, said: Option<&str>) -> Vec<(String, RmAnswer)> {
     let fail = |why: &str| RmAnswer { error: Some(why.to_string()), ..Default::default() };
     if !hello {
         // stopped before the helper was there: nothing was handed over
         if stopped {
             return Vec::new();
         }
-        let why = "the Strata helper did not start inside WSL (a missing or old helper, or /tmp not usable there); nothing was deleted there";
-        return paths.iter().map(|p| (p.0.clone(), fail(why))).collect();
+        let why = said.unwrap_or("a missing or old helper, or /tmp not usable there");
+        let why = format!("the Strata helper did not start inside WSL ({why}); nothing was deleted there");
+        return paths.iter().map(|p| (p.0.clone(), fail(&why))).collect();
     }
     let strings = |v: &serde_json::Value| v.as_array().map(|a| a.iter().filter_map(|x| x.as_str().map(String::from)).collect()).unwrap_or_default();
     let mut res = Vec::new();
@@ -1059,22 +1140,74 @@ pub fn hash_local(paths: &[String], full: bool, cancel: &std::sync::atomic::Atom
     })
 }
 
+/// The hashes of `paths` from what the helper wrote ("path<TAB>hex", or
+/// "path<TAB>!error"), and why the call as a whole failed, if it did. Files
+/// without a hash are counted in `call`, with some of their errors.
+#[cfg_attr(not(windows), allow(dead_code))]
+fn hash_answers(out: &str, paths: &[String], call: &mut Call) -> (Vec<Option<String>>, Option<String>) {
+    let mut map: rustc_hash::FxHashMap<&str, Result<&str, &str>> = rustc_hash::FxHashMap::default();
+    let other = helperlog::Kept::default();
+    for line in out.split('\n').map(|l| l.strip_suffix('\r').unwrap_or(l)) {
+        match line.rsplit_once('\t') {
+            Some((p, h)) => {
+                map.insert(p, h.strip_prefix('!').map_or(Ok(h), Err));
+            }
+            None => other.read(line.as_bytes(), |_| true),
+        }
+    }
+    let answers: Vec<Option<&Result<&str, &str>>> = paths.iter().map(|p| map.get(p.as_str())).collect();
+    for e in answers.iter().filter_map(|a| a.and_then(|r| r.err())) {
+        call.path_error(e);
+    }
+    call.stdout = other.lines();
+    let silent = answers.iter().filter(|a| a.is_none()).count();
+    let res: Vec<Option<String>> = answers.into_iter().map(|a| a.and_then(|r| r.ok()).map(String::from)).collect();
+    call.paths_failed = Some(res.iter().filter(|r| r.is_none()).count());
+    let error = match call.exit_code {
+        _ if !call.hello => Some(format!("the Strata helper did not start inside WSL ({})", call.last_words().unwrap_or("it said nothing"))),
+        Some(0) if silent == 0 => None,
+        Some(0) => Some(format!("no answer for {silent} of {} files", paths.len())),
+        Some(c) => Some(format!("helper exited with code {c}")),
+        None => Some("helper ended without an exit code".into()),
+    };
+    (res, error)
+}
+
 /// Hashes files inside a distro through the helper.
 pub fn wsl_hash(distro: &str, paths: &[String], full: bool) -> Vec<Option<String>> {
     #[cfg(windows)]
     {
         use std::io::{Read, Write};
-        let script = "f=$(mktemp /tmp/.strata.XXXXXX) || exit 1; head -c HELPERLEN > \"$f\" && chmod 700 \"$f\" && exec \"$f\" hash --self-delete"
-            .replace("HELPERLEN", &HELPER.len().to_string());
-        let Ok(mut child) = win::command("wsl.exe")
+        let mut run = helperlog::begin(distro, helperlog::Kind::Hash);
+        let call = &mut run.call;
+        call.paths = Some(paths.len());
+        let script = strata_core::wsl::helper_script("hash", Some(HELPER.len()));
+        let child = win::command("wsl.exe")
             .args(["-d", distro, "-u", "root", "--exec", "/bin/sh", "-c", &script])
+            .env("WSL_UTF8", "1")
             .stdin(std::process::Stdio::piped())
             .stdout(std::process::Stdio::piped())
-            .stderr(std::process::Stdio::null())
-            .spawn()
-        else {
-            return vec![None; paths.len()];
+            .stderr(std::process::Stdio::piped())
+            .spawn();
+        let mut child = match child {
+            Ok(c) => c,
+            Err(e) => {
+                call.paths_failed = Some(paths.len());
+                run.finish(Some(&format!("cannot start wsl.exe: {e}")));
+                return vec![None; paths.len()];
+            }
         };
+        let hello = std::sync::Arc::new(parking_lot::Mutex::new(None::<Option<String>>));
+        let heard = hello.clone();
+        let stderr = child.stderr.take().map(|p| {
+            helperlog::Tail::spawn(p, move |line| match helperlog::line(line) {
+                helperlog::Line::Hello { version, .. } => {
+                    *heard.lock() = Some(version.map(String::from));
+                    false
+                }
+                _ => true,
+            })
+        });
         let mut stdin = child.stdin.take().unwrap();
         let mode = if full { "f" } else { "p" };
         let list: Vec<String> = paths.to_vec();
@@ -1085,21 +1218,20 @@ pub fn wsl_hash(distro: &str, paths: &[String], full: bool) -> Vec<Option<String
                 let _ = stdin.write_all(&[0]);
             }
         });
-        let mut out = String::new();
+        let mut out = Vec::new();
         if let Some(mut so) = child.stdout.take() {
-            let _ = so.read_to_string(&mut out);
+            let _ = so.read_to_end(&mut out);
         }
         let _ = writer.join();
-        let _ = child.wait();
-        let mut map: rustc_hash::FxHashMap<&str, &str> = rustc_hash::FxHashMap::default();
-        for line in out.lines() {
-            if let Some((p, h)) = line.rsplit_once('\t') {
-                if !h.starts_with('!') {
-                    map.insert(p, h);
-                }
-            }
+        let status = child.wait().ok();
+        call.stderr = stderr.map(|t| t.take(helperlog::PIPE_WAIT)).unwrap_or_default();
+        if let Some(version) = hello.lock().take() {
+            call.said_hello(version.as_deref());
         }
-        paths.iter().map(|p| map.get(p.as_str()).map(|h| h.to_string())).collect()
+        call.exit_code = status.and_then(|s| s.code());
+        let (res, error) = hash_answers(&String::from_utf8_lossy(&out), paths, call);
+        run.finish(error.as_deref());
+        res
     }
     #[cfg(not(windows))]
     {
@@ -1200,33 +1332,46 @@ pub fn vdf_pairs(text: &str) -> Vec<(String, String)> {
     out
 }
 
+/// What `docker system df` says; how it went is kept for the diagnostics.
 pub fn docker_df() -> Option<DockerDf> {
     #[cfg(windows)]
     {
-        if !win::has_program("docker.exe") {
-            return None;
-        }
-        let mut child =
-            win::command("docker.exe").args(["system", "df", "--format", "{{json .}}"]).stdout(std::process::Stdio::piped()).stderr(std::process::Stdio::null()).spawn().ok()?;
-        let t0 = Instant::now();
-        loop {
-            match child.try_wait() {
-                Ok(Some(_)) => break,
-                Ok(None) if t0.elapsed().as_secs() < 8 => std::thread::sleep(std::time::Duration::from_millis(50)),
-                _ => {
-                    let _ = child.kill();
-                    return None;
-                }
-            }
-        }
-        let mut s = String::new();
-        use std::io::Read;
-        child.stdout.take()?.read_to_string(&mut s).ok()?;
-        parse_docker_df(&s)
+        let (df, answer) = if win::has_program("docker.exe") {
+            docker_answer(helperlog::ask(win::command("docker.exe").args(["system", "df", "--format", "{{json .}}"]), std::time::Duration::from_secs(8)))
+        } else {
+            (None, Answer::not_installed())
+        };
+        helperlog::MACHINE.lock().docker = Some(answer);
+        df
     }
     #[cfg(not(windows))]
     {
         None
+    }
+}
+
+/// The figures in the answer of `docker system df`, and the answer as the
+/// diagnostics keep it: without them, or failed when there are none.
+#[cfg_attr(not(windows), allow(dead_code))]
+fn docker_answer(mut a: Answer) -> (Option<DockerDf>, Answer) {
+    use helperlog::Status;
+    let df = parse_docker_df(&a.output.join("\n")).filter(|_| a.status != Status::TimedOut);
+    if df.is_some() {
+        a.output.clear();
+    } else if a.status == Status::Ok {
+        a.status = Status::Failed;
+        a.error.get_or_insert_with(|| "no figures in its answer".into());
+    }
+    (df, a)
+}
+
+/// Asks `wsl.exe --version`, for the diagnostics. The WSL that comes with
+/// Windows does not know the option and fails with its usage text.
+pub fn ask_wsl_version() {
+    #[cfg(windows)]
+    {
+        let a = helperlog::ask(win::command("wsl.exe").arg("--version").env("WSL_UTF8", "1"), std::time::Duration::from_secs(20));
+        helperlog::MACHINE.lock().wsl = Some(a);
     }
 }
 
@@ -2266,7 +2411,7 @@ mod tests {
         ];
         assert!(rm_hello(r#"{"hello":"rm-stream","version":"1.0.0"}"#) && !rm_hello("unknown command"));
         // three handed over, then the helper went quiet: the third has no answer, the fourth was never sent
-        let r = rm_results(true, &lines, &paths, 3, false);
+        let r = rm_results(true, &lines, &paths, 3, false, None);
         // hard links free nothing: 0 stays 0
         assert_eq!(r[0], ("/a".to_string(), RmAnswer::default()));
         // what a partial delete freed and kept comes along with its error
@@ -2275,12 +2420,44 @@ mod tests {
         assert_eq!(r[2].1.error.as_deref(), Some("no answer from WSL"));
         assert!(r[3].1.error.as_ref().is_some_and(|e| e.starts_with("not handed to WSL")));
         // stopped by the user: what was never handed over is left out (not done, no error)
-        assert_eq!(rm_results(true, &lines, &paths, 3, true).len(), 3);
+        assert_eq!(rm_results(true, &lines, &paths, 3, true, None).len(), 3);
         // no hello (an old helper, or none started): every path fails, nothing counts as deleted
-        let r = rm_results(false, &lines, &paths, 0, false);
+        let r = rm_results(false, &lines, &paths, 0, false, None);
         assert!(r.len() == 4 && r.iter().all(|x| x.1.error.as_ref().is_some_and(|e| e.contains("did not start"))));
+        // with what the shell said about it, where it said something
+        let r = rm_results(false, &[], &paths, 0, false, Some("sh: 1: exec: /tmp/.strata.x: Permission denied"));
+        assert!(r.iter().all(|x| x.1.error.as_ref().is_some_and(|e| e.contains("did not start") && e.contains("/tmp/.strata.x: Permission denied"))));
         // stopped before the helper said hello: nothing was handed over, nothing failed
-        assert!(rm_results(false, &[], &paths, 0, true).is_empty());
+        assert!(rm_results(false, &[], &paths, 0, true, Some("x")).is_empty());
+    }
+
+    #[test]
+    fn hashing_that_fails_is_told_from_files_that_cannot_be_read() {
+        use super::{hash_answers, Call};
+        let paths: Vec<String> = ["/a", "/b\tc", "/d"].iter().map(|p| p.to_string()).collect();
+        let started = |code| {
+            let mut c = Call { exit_code: code, ..Default::default() };
+            c.said_hello(Some("1.0.0"));
+            c
+        };
+        // every file answered for: one cannot be read, the call is fine
+        let mut c = started(Some(0));
+        let (r, e) = hash_answers("/a\t00ff\n/b\tc\t!Permission denied (os error 13)\n/d\t11\n", &paths, &mut c);
+        assert_eq!((r, e), (vec![Some("00ff".to_string()), None, Some("11".to_string())], None));
+        assert_eq!((c.paths_failed, c.path_errors, c.stdout.len()), (Some(1), vec!["Permission denied (os error 13)".to_string()], 0));
+        // it broke off
+        let mut c = started(Some(137));
+        let (r, e) = hash_answers("/a\t00ff\n", &paths, &mut c);
+        assert_eq!((r[0].is_some(), c.paths_failed, e.as_deref()), (true, Some(2), Some("helper exited with code 137")));
+        let mut c = started(Some(0));
+        assert_eq!(hash_answers("/a\t00ff\n", &paths, &mut c).1.as_deref(), Some("no answer for 2 of 3 files"));
+        // it never ran: what the shell said, or wsl.exe on stdout
+        let mut c = Call { exit_code: Some(1), stderr: vec!["/bin/sh: mktemp: not found".into()], ..Default::default() };
+        assert_eq!(hash_answers("", &paths, &mut c).1.as_deref(), Some("the Strata helper did not start inside WSL (/bin/sh: mktemp: not found)"));
+        let mut c = Call { exit_code: Some(-1), ..Default::default() };
+        let (r, e) = hash_answers("There is no distribution with the supplied name.\r\nError code: Wsl/WSL_E_DISTRO_NOT_FOUND\r\n", &paths, &mut c);
+        assert!(r.iter().all(|h| h.is_none()) && e.is_some_and(|e| e.contains("WSL_E_DISTRO_NOT_FOUND")));
+        assert_eq!(c.stdout.len(), 2);
     }
 
     #[test]
@@ -2381,5 +2558,14 @@ mod tests {
         assert_eq!(df.images_reclaimable, 11_200_000_000);
         assert_eq!(df.build_cache, 9_001_000_000);
         assert_eq!(super::base64(b"hi!"), "aGkh");
+        // how it went, for the diagnostics
+        use strata_core::helperlog::Status;
+        let answer = |status, out: &str| super::Answer { status, output: out.lines().map(String::from).collect(), ..super::Answer::not_installed() };
+        let (df, a) = super::docker_answer(answer(Status::Ok, s));
+        assert!(df.is_some() && a.status == Status::Ok && a.output.is_empty() && a.error.is_none());
+        let (df, a) = super::docker_answer(answer(Status::Ok, "hello"));
+        assert!(df.is_none() && a.status == Status::Failed && a.error.is_some() && a.output == ["hello"]);
+        let (df, a) = super::docker_answer(answer(Status::TimedOut, s));
+        assert!(df.is_none() && a.status == Status::TimedOut);
     }
 }

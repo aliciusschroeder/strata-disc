@@ -129,6 +129,17 @@ fn cache_env(get: impl Fn(&str) -> Option<String>, anon: &mut Anon) -> serde_jso
 }
 
 impl StrataApp {
+    /// What replaces user names in a file to be passed on, if the setting is
+    /// on. It knows the user running Strata, who becomes <user1>.
+    pub(crate) fn anon(&self) -> Anon {
+        let mut anon = Anon::new(self.settings.anonymize_reports);
+        let user = if self.demo { self.vols.iter().find_map(|v| v.env.user.clone()) } else { platform::user_name() };
+        if let Some(u) = user {
+            anon.learn(&u);
+        }
+        anon
+    }
+
     /// Writes a report on a worker thread; a spinner toast shows until it is saved.
     pub(crate) fn start_report(&mut self, what: ReportScope) {
         if self.report_busy {
@@ -139,12 +150,7 @@ impl StrataApp {
             ReportScope::Folder(vi, _) | ReportScope::Drive(vi) => vec![vi],
             ReportScope::System => (0..self.vols.len()).filter(|&i| !self.vols[i].hidden).collect(),
         };
-        // the user running Strata first, so it becomes <user1>
-        let mut anon = Anon::new(self.settings.anonymize_reports);
-        let user = if self.demo { self.vols.iter().find_map(|v| v.env.user.clone()) } else { platform::user_name() };
-        if let Some(u) = user {
-            anon.learn(&u);
-        }
+        let mut anon = self.anon();
         let mut jobs = Vec::new();
         for vi in vis {
             let Some(t) = self.vols.get(vi).and_then(|v| v.tree.clone()).filter(|t| !t.is_empty()) else {

@@ -4,6 +4,7 @@ pub mod dupes;
 pub mod ext4;
 pub mod fmt;
 pub mod hash;
+pub mod helperlog;
 pub mod history;
 pub mod image;
 pub mod insights;
