@@ -9,21 +9,32 @@
 - Strata runs as one window per user: a start while it is running hands its folders, drives and disk images to that window, which opens each as a tab and comes to the front, also from minimized. Several folders selected in Explorer become several tabs; at most three scan at a time and a tab that waits says so. `--demo` stays a window of its own.
 - A drive named on the command line or sent from Explorer (`C:\`) opens the drive's own tab and is scanned as a drive (raw MFT when elevated, WSL disks, history) instead of a folder tab.
 
-- The address bar can be edited: a click in the empty space after the path, or Ctrl+L, shows the whole path as text to copy or change. Enter or leaving the field goes to the path typed (a folder or file in this or another scanned drive; a path without a drive is taken from the drive shown), Esc puts it back. Ctrl+L does nothing while a dialog is open.
-- Tree table: Settings › Tree can fold folders smaller than a size, and the files of a folder holding more than a number of them, into one row per folder, "N items" with their total size, file count and newest date. It sorts among the other rows by the column sorted on (last by name) and opens like a folder; selecting something inside, from the treemap, search or an insight, opens it. Both are off by default.
-
 ### Changed
 
 - A start that names a folder, drive or disk image always asks for administrator rights when no Strata is running, whatever the setting or an earlier refusal; a plain start follows them as before. Starts that come together ask once.
 - "Restart as administrator" reopens the tabs that were scanned in the elevated window, with folders on mapped network drives given by their share, which the elevated window can reach.
 - Paths on the command line are completed against the folder Strata was started from.
-- The address bar shows the path of the selection: a click in the tree or a double-click on the treemap changes it, and a click on one of its folders selects that folder in the tree and zooms the treemap to it. After Back, Forward, Up or a zoom it shows where the treemap is, until the selection changes.
-- Installers have an insight category of their own: setup programs and packages in Downloads (.exe, .msi, .msix and the like) are listed on an "Installers in Downloads" card, and the Downloads card lists only archives and disk images. Disk images no longer count as installers.
+- A folder tab on a drive that is scanned already is taken from the drive's tree instead of being walked. With administrator rights, a folder on an NTFS drive (from Explorer's menu, the command line or Scan a folder) scans the whole drive from its MFT first and is taken from it, which is much faster than walking the folder; the folder's tab shows the drive's progress meanwhile, and cancelling it lets the drive's scan go on. F5 on such a folder scans the drive again. A folder the drive's scan does not find, and folders elsewhere, are walked as before.
 
 ### Fixed
 
 - A drive passed in quotes (`strata "C:\"`, as Explorer writes it) was read as `C:"` and not found.
 - With many folder tabs, the tab on screen no longer runs under the search box: the tabs before it move into the "…" menu.
+
+## [1.3.0] - 2026-12-28
+
+### Added
+
+- The address bar can be edited: a click in the empty space after the path, or Ctrl+L, shows the whole path as text to copy or change. Enter or leaving the field goes to the path typed (a folder or file in this or another scanned drive; a path without a drive is taken from the drive shown), Esc puts it back. Ctrl+L does nothing while a dialog is open.
+- Tree table: Settings › Tree can fold folders smaller than a size, and the files of a folder holding more than a number of them, into one row per folder, "N items" with their total size, file count and newest date. It sorts among the other rows by the column sorted on (last by name) and opens like a folder; selecting something inside, from the treemap, search or an insight, opens it. Both are off by default.
+
+### Changed
+
+- The address bar shows the path of the selection: a click in the tree or a double-click on the treemap changes it, and a click on one of its folders selects that folder in the tree and zooms the treemap to it. After Back, Forward, Up or a zoom it shows where the treemap is, until the selection changes.
+- Installers have an insight category of their own: setup programs and packages in Downloads (.exe, .msi, .msix and the like) are listed on an "Installers in Downloads" card, and the Downloads card lists only archives and disk images. Disk images no longer count as installers.
+
+### Fixed
+
 - Unreal Engine's shared derived data caches are recognized under Game engine caches: `%LOCALAPPDATA%\UnrealEngine\Common\DerivedDataCache` and the Zen server's store of UE 5.4 and later (`Common\Zen\Data`), together often tens of GB, as are an installed engine's intermediate files (`%LOCALAPPDATA%\UnrealEngine\5.x\Intermediate`) and `Engine\Intermediate` and `Engine\DerivedDataCache` of an engine built from source. Installed engines, which ship libraries in Intermediate, are left alone.
 - Unreal Engine versions installed through the Epic Games Launcher (`Program Files\Epic Games\UE_5.x`) have a card of their own instead of being listed as installed games.
 - Unreal Engine's file types count as data (`.uasset`, `.umap`, `.uexp`, `.ubulk`, `.ucas`, `.utoc`, `.udd`, `.ddp`) and precompiled headers (`.pch`) as programs & libraries, instead of Other.
@@ -140,6 +151,7 @@ Initial release.
 - Command line: scan given folders, `--demo`, `--no-scan`, `--no-elevate`, `--bench`, `--bench-demo`.
 - CI, build and release workflows.
 
+[1.3.0]: https://github.com/aliciusschroeder/strata-disc/compare/v1.2.0...v1.3.0
 [1.2.0]: https://github.com/aliciusschroeder/strata-disc/compare/v1.1.0...v1.2.0
 [1.1.0]: https://github.com/aliciusschroeder/strata-disc/compare/v1.0.0...v1.1.0
 [1.0.0]: https://github.com/aliciusschroeder/strata-disc/releases/tag/v1.0.0

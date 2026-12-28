@@ -1854,6 +1854,16 @@ impl Tree {
         out
     }
 
+    /// Folder `id` and everything below it as a tree of its own, as a scan of
+    /// that folder would deliver it (see `copy_into`), its root named `name`.
+    /// `info` describes the new tree; its record count is the copy's.
+    pub fn subtree(&self, id: u32, name: &str, mut info: TreeInfo) -> Tree {
+        let mut b = TreeBuilder::new(!self.info.linux);
+        b.root = self.copy_into(id, &mut b, NONE, name, &mut |_, _, _| true);
+        info.records = b.nodes.len() as u64;
+        b.finalize(info)
+    }
+
     /// Whether a rescan can put `id` back by its path: not the root, not "/"
     /// of a grafted disk (look inside the distro again instead), nothing
     /// virtual or below a virtual folder, no mount point, no NTFS metafile
@@ -2425,6 +2435,23 @@ mod tests {
             assert_eq!(t.node(t.resolve(d).unwrap()).mtime, 50, "{d}");
         }
         assert_eq!(t.node(t.root).alloc, 4096);
+    }
+
+    #[test]
+    fn a_folder_taken_from_a_drive_is_a_tree_of_its_own() {
+        let mut t = sample();
+        t.add_virtual_child(t.root, "Free space", flags::FREE, 0, 1 << 30);
+        let b = t.resolve("b").unwrap();
+        let s = t.subtree(b, "b", TreeInfo { root_path: "C:\\b".into(), ..Default::default() });
+        assert_eq!(s.name(s.root), "b");
+        assert!(s.node(s.root).has(flags::FS_ROOT));
+        assert_eq!(s.info.records, 3);
+        // the link outside it does not count: the one inside holds the bytes
+        assert_eq!(s.node(s.root).alloc, 4096 + 102_400);
+        assert_eq!(s.node(s.root).files, 2);
+        let iso = s.resolve("C:\\b\\big.iso").unwrap();
+        assert_eq!(s.path(iso), "C:\\b\\big.iso");
+        assert!(s.resolve("C:\\a").is_none());
     }
 
     #[test]
