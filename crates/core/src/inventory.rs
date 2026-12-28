@@ -1804,6 +1804,43 @@ mod tests {
     }
 
     #[test]
+    fn names_inside_a_message_are_replaced() {
+        let mut an = Anon::new(true);
+        an.learn("Sam");
+        let sid = "S-1-5-21-1111111111-222222222-3333333333-1001";
+        for (raw, want) in [
+            ("cannot open C:\\Users\\sam\\x.txt: denied", "cannot open C:\\Users\\<user1>\\x.txt: denied"),
+            // as `{:?}` writes a path
+            ("Os { path: \"C:\\\\Users\\\\SAM\\\\a b\" }", "Os { path: \"C:\\\\Users\\\\<user1>\\\\a b\" }"),
+            // a word of its own, not a part of one
+            ("sam's samples, Sam_old", "<user1>'s samples, <user1>_old"),
+            // names not known yet, at the end of a path and before they show up behind one
+            ("bob: 'C:\\Users\\bob' is gone", "<user2>: 'C:\\Users\\<user2>' is gone"),
+            ("\\\\wsl.localhost\\Ubuntu\\home\\Jane Doe\\x", "\\\\wsl.localhost\\Ubuntu\\home\\<user3>\\x"),
+            ("D:\\Users\\O'Brien\\x", "D:\\Users\\<user4>\\x"),
+            ("C:\\Users\\Public\\x and /home", "C:\\Users\\Public\\x and /home"),
+            ("index out of bounds: the len is 3 but the index is 5", "index out of bounds: the len is 3 but the index is 5"),
+        ] {
+            assert_eq!(an.text(raw), want);
+        }
+        assert_eq!(an.text(&format!("HKU\\{sid}_Classes, {}", sid.to_lowercase())), "HKU\\<sid1>_Classes, <sid1>");
+        // well-known SIDs name no one, and a cut one is replaced as far as it goes
+        assert_eq!(an.text("S-1-5-18 S-1-5-21- S-1-5-21-77-"), "S-1-5-18 S-1-5-21- <sid2>-");
+        // a short name may be a word of the message: rather one too many replaced than a name left
+        let mut short = Anon::new(true);
+        short.learn("is");
+        assert_eq!(short.text("this is C:\\Users\\is\\x"), "this <user1> C:\\Users\\<user1>\\x");
+        // letters whose lowercase is longer, and text cut anywhere
+        let mut odd = Anon::new(true);
+        odd.learn("İpek");
+        assert_eq!(odd.text("/home/İPEK/ß"), "/home/<user1>/ß");
+        for t in ["\\users\\", "/home//", "é/users/é", ""] {
+            an.text(t);
+        }
+        assert_eq!(Anon::new(false).text("C:\\Users\\sam"), "C:\\Users\\sam");
+    }
+
+    #[test]
     fn user_names_are_replaced() {
         let mut an = Anon::new(true);
         assert_eq!(an.path("C:\\Users\\sam\\AppData"), "C:\\Users\\<user1>\\AppData");

@@ -1,6 +1,6 @@
 //! Right sidebar: insights, details, file types.
 
-use crate::app::{is_internal_distro, Act, StrataApp};
+use crate::app::{is_internal_distro, Act, StrataApp, Work};
 use crate::icons::{self, Icon};
 use crate::state::*;
 use crate::theme::{age_mark, font, font_mono, font_semi, kind_fill, kind_mark, swatch_edge, with_alpha, Pal};
@@ -251,7 +251,11 @@ impl StrataApp {
             (Some(a), Some(t), _) => (a, t, false),
             (None, Some(_), Some(s)) => (s.analysis.clone(), s.tree.clone(), true),
             _ => {
-                let msg = if v.tree.is_some() || v.analyzing { "Analyzing…" } else { "Insights appear after the scan." };
+                let msg = match &v.analysis_error {
+                    Some(e) if !v.analyzing => format!("The insights broke off with an {e}\nF5 scans again."),
+                    _ if v.tree.is_some() || v.analyzing => "Analyzing…".into(),
+                    _ => "Insights appear after the scan.".into(),
+                };
                 ui.add_space(30.0);
                 ui.vertical_centered(|ui| {
                     ui.label(egui::RichText::new(msg).font(font(13.0)).color(pal.text3));
@@ -1304,12 +1308,11 @@ impl StrataApp {
             let now = self.now_m();
             let tx = self.tx.clone();
             let ctx = ui.ctx().clone();
-            rayon::spawn(move || {
+            crate::app::spawn_work(tx, ctx, Work::Stats, move || {
                 let nd = *t2.node(n);
                 let excl = if nd.flags & flags::VIRTUAL == 0 && n != t2.root && nd.alloc < (1u64 << 42) { Some(t2.exclusive_alloc(n)) } else { None };
                 let ages = if nd.is_dir() && nd.child_count > 0 { age_profile(&t2, n, now) } else { [0; 7] };
-                let _ = tx.send(crate::app::Msg::DetailStats(key, excl, ages));
-                ctx.request_repaint();
+                Some(crate::app::Msg::DetailStats(key, excl, ages))
             });
         }
         let (excl, buckets) = if ready { self.details_cache.as_ref().map(|c| (c.1, c.2)).unwrap_or((None, [0; 7])) } else { (None, [0; 7]) };
@@ -1589,10 +1592,9 @@ impl StrataApp {
                 let t2 = t.clone();
                 let tx = self.tx.clone();
                 let ctx = ui.ctx().clone();
-                rayon::spawn(move || {
+                crate::app::spawn_work(tx, ctx, Work::Stats, move || {
                     let (kinds, exts) = type_stats(&t2, loc);
-                    let _ = tx.send(crate::app::Msg::TypeStats(key, kinds, exts));
-                    ctx.request_repaint();
+                    Some(crate::app::Msg::TypeStats(key, kinds, exts))
                 });
             }
         }

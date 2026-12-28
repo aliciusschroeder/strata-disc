@@ -5,6 +5,7 @@ mod bench;
 mod carry;
 mod cleanlog;
 mod cleanup;
+mod crash;
 #[cfg(windows)]
 mod dialogs;
 mod fold;
@@ -24,20 +25,22 @@ mod widgets;
 
 use std::sync::Arc;
 
-fn main() -> eframe::Result {
+fn main() {
+    crash::install();
     let raw: Vec<String> = std::env::args().collect();
     let has_raw = |f: &str| raw.iter().any(|a| a == f);
     if has_raw("--bench") || has_raw("--bench-demo") || has_raw("--bench-delete") {
         bench::run(&raw);
-        return Ok(());
+        return;
     }
     // Explorer's `"C:\"` arrives as `C:"`
     let args = strata_core::launch::repair_args(&raw[1.min(raw.len())..]);
     let has = |f: &str| args.iter().any(|a| a == f);
     if has("--register-shell") || has("--unregister-shell") {
         shellmenu::cli(has("--register-shell"));
-        return Ok(());
+        return;
     }
+    crash::arm(strata_core::launch::flag_value(&args, "--crash-test"));
     let demo = has("--demo");
     let mut settings = state::Settings::load();
     let items = instance::items(&args);
@@ -46,7 +49,7 @@ fn main() -> eframe::Result {
         None
     } else {
         match instance::start(&args, &items, &mut settings) {
-            instance::Started::Exit => return Ok(()),
+            instance::Started::Exit => return,
             instance::Started::Run(i) => i,
         }
     };
@@ -70,5 +73,24 @@ fn main() -> eframe::Result {
     let opts = eframe::NativeOptions { viewport: vp, renderer: eframe::Renderer::Glow, ..Default::default() };
     let no_autoscan = has("--no-scan");
     let flags: Vec<String> = args.iter().filter(|a| strata_core::launch::is_flag(a)).cloned().collect();
-    eframe::run_native("Strata", opts, Box::new(move |cc| Ok(Box::new(app::StrataApp::new(cc, app::Opts { demo, scan_paths, no_autoscan, instance: inst, flags })))))
+    crash::begin(settings.anonymize_reports);
+    let run = crash::caught(|| {
+        eframe::run_native("Strata", opts, Box::new(move |cc| Ok(Box::new(app::StrataApp::new(cc, app::Opts { demo, scan_paths, no_autoscan, instance: inst, flags })))))
+    });
+    match run {
+        Ok(Ok(())) => crash::finish(),
+        Ok(Err(e)) => {
+            // its own text lists every property asked for
+            let why = if let eframe::Error::NoGlutinConfigs(_, e) = &e { format!("No suitable OpenGL configuration was found: {e}") } else { e.to_string() };
+            crash::start_failed(&why, false);
+            std::process::exit(1);
+        }
+        // the next start tells of it, unless that would end the same way
+        Err(why) => {
+            if !crash::is_window_up() {
+                crash::start_failed(&why, true);
+            }
+            std::process::exit(101);
+        }
+    }
 }

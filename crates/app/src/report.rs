@@ -81,7 +81,7 @@ struct Part {
 
 /// How far the search for duplicates got in the tree a report is made from.
 #[derive(Clone, Debug)]
-enum DupeState {
+pub(crate) enum DupeState {
     /// Not started yet, or never: a disk image is not compared.
     NotRun,
     /// For so many milliseconds.
@@ -299,9 +299,12 @@ impl StrataApp {
         let ctx = self.ctx.clone();
         let spawned = std::thread::Builder::new().name("report".into()).spawn(move || {
             platform::background_priority();
-            let work = std::panic::AssertUnwindSafe(move || to_json(&build(head, jobs, &mut anon)).and_then(|j| cleanlog::save_text(&prefix, &j)));
+            let work = move || {
+                let _job = crate::crash::job(format!("{} report", head.report));
+                to_json(&build(head, jobs, &mut anon)).and_then(|j| cleanlog::save_text(&prefix, &j))
+            };
             // a failure ends the spinner too
-            let r = std::panic::catch_unwind(work).unwrap_or_else(|_| Err("internal error while building the report".into()));
+            let r = crate::crash::caught(work).unwrap_or_else(Err);
             let _ = tx.send(Msg::Report(title, r));
             ctx.request_repaint();
         });
@@ -326,7 +329,7 @@ impl StrataApp {
     }
 
     /// How far the search for duplicates got in the tree volume `vi` has now.
-    fn dupe_state(&self, vi: usize) -> DupeState {
+    pub(crate) fn dupe_state(&self, vi: usize) -> DupeState {
         let v = &self.vols[vi];
         if v.dupes_running {
             let ms = v.dupes_started.map_or(0, |s| s.elapsed().as_millis() as u64);
@@ -334,8 +337,8 @@ impl StrataApp {
             return if v.dupes_cancel.load(std::sync::atomic::Ordering::Relaxed) { DupeState::Stopped(ms) } else { DupeState::Running(ms) };
         }
         match (&v.dupes, v.dupes_stopped) {
-            (Some(d), _) if v.dupes_gen == v.gen => DupeState::Done(d.clone()),
             (_, Some(ms)) => DupeState::Stopped(ms),
+            (Some(d), _) if v.dupes_gen == v.gen => DupeState::Done(d.clone()),
             _ => DupeState::NotRun,
         }
     }
