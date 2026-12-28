@@ -146,6 +146,6 @@ Core examples (Linux):
 
 ## CI and releases
 
-- `CI` (pushes to `main`, pull requests): rustfmt, clippy and tests for the Linux crates, clippy for the Windows target.
+- `CI` (pushes to `main`, pull requests): rustfmt, clippy and tests for the Linux crates, clippy for the Windows target, tests of the app and the core on Windows.
 - `Build` (manual): `strata.exe` and its SHA-256 as a workflow artifact.
 - `Release` (`v*` tags, or manual as a draft): the tag must match the workspace version in `Cargo.toml`. Publishes `strata-<version>-windows-x64.exe` with generated release notes.
