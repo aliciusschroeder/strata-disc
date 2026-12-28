@@ -261,7 +261,7 @@ pub static GROUPS: &[Group] = &[
       None, false),
     g("windows-update", "Windows Update & upgrade leftovers", Category::System, Safety::Safe,
       "Downloaded update packages, Delivery Optimization cache and previous Windows installations.",
-      "Windows.old can only be removed through Settings › System › Storage › Temporary files. Update downloads are safe to delete when no update is installing.",
+      "Windows.old can only be removed through Settings › System › Storage › Temporary files. Update downloads are safe to delete when no update is installing: Windows downloads again what it still needs. Cumulative updates that are already installed are listed on their own; an unpacked one that waits to be installed is kept.",
       None, false),
     g("crash-dumps", "Crash dumps & error reports", Category::System, Safety::Safe,
       "Kernel, app and service crash dumps, Windows Error Reporting files and WSL's dumps of crashed Linux programs.",
@@ -355,6 +355,9 @@ const CONDA_CLEAN_L: &str = "CONDA_PKGS_DIRS={envpath} conda clean --all -y";
 /// apt: removing only package files that can no longer be downloaded.
 const APT_AUTOCLEAN: &[AltRule] =
     &[AltRule { label: "only obsolete packages", note: "removes only package files that can no longer be downloaded", clean: Cmd, cmd: Some("apt-get autoclean") }];
+
+/// Where Windows Update puts what it downloads, one folder per update.
+pub const UPDATE_DOWNLOADS: &str = "{windir}\\SoftwareDistribution\\Download";
 
 pub static LOCATIONS: &[LocRule] = &[
     // JavaScript
@@ -528,7 +531,7 @@ pub static LOCATIONS: &[LocRule] = &[
         )
         .keeping_newest(&["RdClientAutoTrace-*.etl", "MSRDCEventProcessor*.etl"]),
     info("{temp}\\DiagOutputDir", W, "Remote Desktop client diagnostics", "Where Microsoft's Remote Desktop client writes its debug traces, also when WSL runs it to show Linux GUI apps (WSLg).", "The traces in RdClientAutoTrace are safe to delete; the Temporary files card lists them once they take up space.", Info),
-    locc("windows-update", "{windir}\\SoftwareDistribution\\Download", W, "Windows Update downloads", Safe, Contents, "", true),
+    locc("windows-update", UPDATE_DOWNLOADS, W, "Windows Update downloads", Safe, Contents, "", true),
     locc("windows-update", "{windir}\\ServiceProfiles\\NetworkService\\AppData\\Local\\Microsoft\\Windows\\DeliveryOptimization\\Cache", W, "Delivery Optimization cache", Safe, Cmd, "Delete-DeliveryOptimizationCache -Force", true),
     locc("windows-update", "{windir}\\SoftwareDistribution\\DeliveryOptimization", W, "Delivery Optimization cache", Safe, Cmd, "Delete-DeliveryOptimizationCache -Force", true),
     locc("windows-update", "{sys}\\$Windows.~BT", W, "Upgrade staging ($Windows.~BT)", Safe, Cmd, "Start-Process ms-settings:storagesense", false),

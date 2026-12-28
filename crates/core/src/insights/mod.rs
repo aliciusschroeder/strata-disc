@@ -2,6 +2,7 @@
 //! hard-link-aware cleanup suggestions and a "what is this?" knowledge base.
 
 pub mod kb;
+mod winupdate;
 
 use crate::fmt;
 use crate::kind::Kind;
@@ -9,6 +10,9 @@ use crate::tree::{flags, Tree, NONE};
 use kb::{Group, LocRule, Marker, NameRule, Scope};
 use rustc_hash::{FxHashMap, FxHashSet};
 use serde::{Deserialize, Serialize};
+use winupdate::{State, Update};
+
+pub use winupdate::RunningWindows;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, PartialOrd, Ord, Serialize, Deserialize)]
 pub enum Safety {
@@ -310,6 +314,9 @@ pub struct Env {
     pub user: Option<String>,
     /// String SID of the person running the app (names their Recycle Bin folder).
     pub user_sid: Option<String>,
+    /// The Windows Strata runs on: tells its folder in a scan of part of it,
+    /// and which downloaded updates it already has.
+    pub windows: Option<RunningWindows>,
     /// Paths (lowercase, as shown) the user excluded from insights.
     pub excluded: Vec<String>,
     /// Large-file threshold.
@@ -360,6 +367,9 @@ struct Ctx<'a> {
     t: &'a Tree,
     env: &'a Env,
     windows_root: Option<u32>,
+    /// The tree is a scan of the running Windows' folder or of one inside it:
+    /// the folders from there down to the tree's root.
+    below_windows: Option<Vec<String>>,
     profiles: Vec<Profile>,
     /// For each Linux filesystem root: (fs_root, distro, homes)
     linux: Vec<(u32, String, Vec<Profile>)>,
@@ -463,6 +473,23 @@ pub fn is_excluded(path: &str, excluded: &[String]) -> bool {
     })
 }
 
+fn trim_sep(p: &str) -> &str {
+    p.trim_end_matches(['\\', '/'])
+}
+
+/// Whether two Windows paths are the same folder.
+fn same_path(a: &str, b: &str) -> bool {
+    trim_sep(a).eq_ignore_ascii_case(trim_sep(b))
+}
+
+/// The folders from `dir` down to `path`: none when they are the same, None
+/// when `path` is not in `dir`.
+fn path_below(path: &str, dir: &str) -> Option<Vec<String>> {
+    let (path, dir) = (trim_sep(path), trim_sep(dir));
+    let rest = path.get(dir.len()..).filter(|_| !dir.is_empty() && path[..dir.len()].eq_ignore_ascii_case(dir))?;
+    (rest.is_empty() || rest.starts_with('\\')).then(|| rest.split('\\').filter(|c| !c.is_empty()).map(str::to_string).collect())
+}
+
 /// Simple glob for one path component: '*' matches any run of characters.
 pub fn glob_match(pat: &str, name: &str) -> bool {
     let p = pat.as_bytes();
@@ -496,6 +523,7 @@ impl<'a> Ctx<'a> {
             t,
             env,
             windows_root: None,
+            below_windows: None,
             profiles: Vec::new(),
             linux: Vec::new(),
             claimed: FxHashSet::default(),
@@ -528,6 +556,9 @@ impl<'a> Ctx<'a> {
                 if t.find_child_ci(w, "System32").is_some() {
                     self.windows_root = Some(w);
                 }
+            }
+            if self.windows_root.is_none() {
+                self.below_windows = self.env.windows.as_ref().and_then(|w| path_below(&t.info.root_path, &w.dir));
             }
             if let Some(users) = t.find_child_ci(t.root, "Users") {
                 for &u in t.children(users) {
@@ -584,7 +615,7 @@ impl<'a> Ctx<'a> {
     fn resolve_template_star(&self, tpl: &str, scope: Scope) -> Vec<(u32, Option<String>, Option<String>)> {
         let t = self.t;
         let mut starts: Vec<(u32, Option<String>)> = Vec::new();
-        let (head, rest) = match tpl.find(['\\', '/']) {
+        let (head, mut rest) = match tpl.find(['\\', '/']) {
             Some(i) => (&tpl[..i], &tpl[i + 1..]),
             None => (tpl, ""),
         };
@@ -596,6 +627,17 @@ impl<'a> Ctx<'a> {
             (Scope::Windows, "{windir}") => {
                 if let Some(w) = self.windows_root {
                     starts.push((w, None));
+                } else if let Some(below) = &self.below_windows {
+                    // the template's folders above the tree's root are in the root's own path
+                    for b in below {
+                        let (c, r) = rest.split_once('\\').unwrap_or((rest, ""));
+                        if c.is_empty() || !glob_match(c, b) {
+                            return Vec::new();
+                        }
+                        rest = r;
+                    }
+                    let star = below.iter().zip(tpl.split('\\').skip(1)).find(|(_, c)| c.contains('*')).map(|(b, _)| b.clone());
+                    return self.descend(vec![(t.root, None, star)], rest);
                 }
             }
             (Scope::Windows, "{pd}") => {
@@ -643,10 +685,13 @@ impl<'a> Ctx<'a> {
             }
             _ => return Vec::new(),
         }
-        let mut cur: Vec<(u32, Option<String>, Option<String>)> = starts.into_iter().map(|(n, w)| (n, w, None)).collect();
-        if rest.is_empty() {
-            return cur;
-        }
+        self.descend(starts.into_iter().map(|(n, w)| (n, w, None)).collect(), rest)
+    }
+
+    /// The nodes the path `rest` ('*' components allowed) leads to from each of
+    /// `cur`: (node, whose it is, what the first wildcard matched).
+    fn descend(&self, mut cur: Vec<(u32, Option<String>, Option<String>)>, rest: &str) -> Vec<(u32, Option<String>, Option<String>)> {
+        let t = self.t;
         let comps: Vec<&str> = rest.split(['\\', '/']).filter(|c| !c.is_empty()).collect();
         for c in comps {
             let mut next = Vec::new();
@@ -726,13 +771,53 @@ impl<'a> Ctx<'a> {
                 if r.group.is_empty() {
                     continue; // knowledge only
                 }
-                let it = self.loc_item(r, node, who, star);
-                if it.bytes == 0 && it.size == 0 {
-                    continue;
+                let updates = if r.path == kb::UPDATE_DOWNLOADS { self.downloaded_updates(node) } else { Vec::new() };
+                // the folder a tab was opened on is no item of that tab, what is in it can be
+                if node != self.t.root {
+                    let mut it = self.loc_item(r, node, who, star);
+                    if it.bytes == 0 && it.size == 0 {
+                        continue;
+                    }
+                    self.keep_pending(&mut it, &updates);
+                    self.claim(node);
+                    self.groups.entry(r.group).or_default().push(it);
                 }
-                self.claim(node);
-                self.groups.entry(r.group).or_default().push(it);
+                for u in updates.iter().filter(|u| u.state == State::Installed) {
+                    if self.excluded(u.node) {
+                        continue;
+                    }
+                    let (build, revision) = u.version;
+                    let mut note = u.kbs.join(", ");
+                    if !note.is_empty() {
+                        note.push_str(" \u{b7} ");
+                    }
+                    note.push_str("already installed");
+                    let mut it = self.item(u.node, Clean::Delete, format!("Installed update {build}.{revision}"), note, true);
+                    it.admin = r.admin;
+                    self.claim(u.node);
+                    self.groups.entry(r.group).or_default().push(it);
+                }
             }
+        }
+    }
+
+    /// The cumulative updates in Windows Update's download folder; none on
+    /// another Windows' drive, whose updates this one's version says nothing about.
+    fn downloaded_updates(&self, dir: u32) -> Vec<Update> {
+        let running = |w: &&RunningWindows| match self.windows_root {
+            Some(r) => same_path(&self.t.path(r), &w.dir),
+            None => self.below_windows.is_some(),
+        };
+        self.env.windows.as_ref().filter(running).map(|w| winupdate::updates(self.t, dir, w)).unwrap_or_default()
+    }
+
+    /// Makes cleaning the download folder `it` go around the updates Windows has yet to install.
+    fn keep_pending(&self, it: &mut Item, updates: &[Update]) {
+        for u in updates.iter().filter(|u| u.state == State::Pending) {
+            it.keep.push(u.node);
+            it.bytes = it.bytes.saturating_sub(self.t.exclusive_alloc(u.node));
+            let keeps = format!("keeps update {}.{}, not installed yet", u.version.0, u.version.1);
+            it.note = if it.note.is_empty() { keeps } else { format!("{} \u{b7} {keeps}", it.note) };
         }
     }
 
@@ -2562,8 +2647,12 @@ fn rule_star(t: &Tree, r: &LocRule, node: u32) -> Option<String> {
     let comps: Vec<&str> = rest.split(['\\', '/']).filter(|c| !c.is_empty()).collect();
     let i = comps.iter().position(|c| c.contains(['*', '?']))?;
     let mut n = node;
-    for _ in i + 1..comps.len() {
-        n = t.parent(n)?;
+    for up in i + 1..comps.len() {
+        n = match t.parent(n) {
+            Some(p) => p,
+            // above the root of a folder scan: in the root's own path
+            None => return trim_sep(&t.info.root_path).rsplit(['\\', '/']).nth(comps.len() - up).map(str::to_string),
+        };
     }
     Some(t.name(n).to_string())
 }
@@ -3082,6 +3171,134 @@ mod tests {
         let e = explain(&t, wc, &a).unwrap();
         assert_eq!(e.title, "WSL crash dumps");
         assert!(e.what.contains("WSL") && e.how.contains("maxCrashDumpCount"));
+    }
+
+    /// Fills a SoftwareDistribution folder like the one reported in #21: an
+    /// installed update with its checkpoint, a later one not installed yet,
+    /// and downloads that are no cumulative updates.
+    fn update_downloads(b: &mut TreeBuilder, sd: u32) {
+        let store = dir(b, sd, "DataStore");
+        file(b, store, "DataStore.edb", 45 * MB);
+        let dl = dir(b, sd, "Download");
+        let done = dir(b, dl, "42b16667ca4781c7");
+        let meta = dir(b, done, "Metadata");
+        for (kb, mb) in [("KB5127648", 1800), ("KB5043080", 900)] {
+            let m = dir(b, meta, &format!("Windows11.0-{kb}-x64"));
+            file(b, m, "update.cat", mb * MB);
+        }
+        for v in ["26100.1742.1.10", "26100.9711.1.30"] {
+            let x = mkdirs(b, done, &format!("Package_for_RollupFix~~amd64~~{v}/$dpx$.tmp"));
+            file(b, x, "job.xml", 50 * MB);
+        }
+        let next = dir(b, dl, "c54b01c4ed09cbab");
+        file(b, next, "Windows11.0-KB5143579-x64.mumx.esd", 600 * MB);
+        dir(b, next, "Package_for_RollupFix~~amd64~~26100.10251.1.1");
+        let net = dir(b, dl, "0f3c5a7788990011");
+        file(b, net, "Windows11.0-KB5140001-x64-NDP481.cab", 70 * MB);
+        let shared = dir(b, dl, "SharedFileCache");
+        file(b, shared, "a1b2", 30 * MB);
+    }
+
+    fn running(ubr: u32) -> Env {
+        Env { windows: Some(RunningWindows { dir: "C:\\WINDOWS".into(), build: 26300, ubr }), ..env() }
+    }
+
+    /// The update card's items: label, note, bytes in MB, ticked.
+    fn update_items(a: &Analysis) -> Vec<(&str, &str, u64, bool)> {
+        a.insights.iter().filter(|i| i.id == "windows-update").flat_map(|i| &i.items).map(|i| (i.label.as_str(), i.note.as_str(), i.bytes / MB, i.selected)).collect()
+    }
+
+    #[test]
+    fn installed_updates_are_told_from_waiting_ones() {
+        let mut b = TreeBuilder::new(true);
+        let r = b.push(NONE, "C:", flags::DIR | flags::FS_ROOT, 0, 0, 0);
+        b.root = r;
+        let w = dir(&mut b, r, "Windows");
+        dir(&mut b, w, "System32");
+        let sd = dir(&mut b, w, "SoftwareDistribution");
+        update_downloads(&mut b, sd);
+        let t = b.finalize(TreeInfo { root_path: "C:\\".into(), ..Default::default() });
+        let dl = "Windows\\SoftwareDistribution\\Download";
+        let node = |p: &str| t.resolve(&format!("{dl}\\{p}")).unwrap();
+        const DONE: (&str, &str, u64, bool) = ("Installed update 26100.9711", "KB5127648, KB5043080 \u{b7} already installed", 2800, true);
+
+        let a = analyze(&t, &running(9711));
+        assert_eq!(update_items(&a), [DONE, ("Windows Update downloads", "keeps update 26100.10251, not installed yet", 100, true)]);
+        let it = item_at(&a, node("42b16667ca4781c7"));
+        assert!(it.clean == Clean::Delete && it.admin && it.keep.is_empty());
+        // cleaning the folder around it leaves the waiting update alone
+        let it = item_at(&a, t.resolve(dl).unwrap());
+        assert_eq!((&it.clean, &it.keep), (&Clean::Contents, &vec![node("c54b01c4ed09cbab")]));
+
+        // after the restart both are installed
+        let a = analyze(&t, &running(10251));
+        let labels: Vec<&str> = update_items(&a).iter().map(|i| i.0).collect();
+        assert_eq!(labels, ["Installed update 26100.9711", "Installed update 26100.10251", "Windows Update downloads"]);
+        assert!(item_at(&a, t.resolve(dl).unwrap()).keep.is_empty());
+
+        // before the first of them, neither is
+        let a = analyze(&t, &running(9000));
+        assert_eq!(update_items(&a).len(), 1);
+        assert_eq!(item_at(&a, t.resolve(dl).unwrap()).keep.len(), 2);
+
+        // an excluded update is not listed
+        let ex = Env { excluded: vec![lower(&t.path(node("42b16667ca4781c7")))], ..running(9711) };
+        assert!(update_items(&analyze(&t, &ex)).iter().all(|i| i.0 == "Windows Update downloads"));
+
+        // another Windows' drive, or a version that is not known: the folder as a whole
+        let other = Env { windows: Some(RunningWindows { dir: "D:\\Windows".into(), build: 26300, ubr: 9711 }), ..env() };
+        for e in [other, env()] {
+            assert_eq!(update_items(&analyze(&t, &e)), [("Windows Update downloads", "", 3500, true)]);
+        }
+    }
+
+    #[test]
+    fn windows_rules_match_in_a_scan_of_part_of_windows() {
+        let scan = |root: &str, f: &dyn Fn(&mut TreeBuilder, u32)| {
+            let mut b = TreeBuilder::new(true);
+            let r = b.push(NONE, root, flags::DIR | flags::FS_ROOT, 0, 0, 0);
+            b.root = r;
+            f(&mut b, r);
+            b.finalize(TreeInfo { root_path: root.into(), ..Default::default() })
+        };
+        // the report's own case: a tab opened on SoftwareDistribution
+        let t = scan("c:\\Windows\\SoftwareDistribution\\", &update_downloads);
+        let a = analyze(&t, &running(9711));
+        assert_eq!(update_items(&a).iter().map(|i| (i.0, i.2)).collect::<Vec<_>>(), [("Installed update 26100.9711", 2800), ("Windows Update downloads", 100)]);
+        assert_eq!(explain(&t, t.resolve("Download").unwrap(), &a).unwrap().title, "Windows Update downloads");
+        assert!(update_items(&analyze(&t, &env())).is_empty());
+
+        // on the download folder itself: what is in it, not the tab's own folder
+        let t = scan("C:\\Windows\\SoftwareDistribution\\Download", &|b, r| {
+            let x = mkdirs(b, r, "42b16667ca4781c7/Package_for_RollupFix~~amd64~~26100.9711.1.30");
+            file(b, x, "job.xml", 50 * MB);
+        });
+        assert_eq!(update_items(&analyze(&t, &running(9711))), [("Installed update 26100.9711", "already installed", 50, true)]);
+
+        // on the Windows folder, whose own subfolders are none of the drive's (C:\\AMD, C:\\ProgramData)
+        let t = scan("C:\\Windows", &|b, r| {
+            for d in ["Minidump", "AMD", "ServiceProfiles/LocalService/AppData/Local/CrashDumps"] {
+                let x = mkdirs(b, r, d);
+                file(b, x, "x.dmp", 90 * MB);
+            }
+        });
+        let a = analyze(&t, &running(9711));
+        let mut found: Vec<&str> = a.insights.iter().flat_map(|i| &i.items).map(|i| i.label.as_str()).collect();
+        found.sort_unstable();
+        assert_eq!(found, ["Minidumps", "Service crash dumps (LocalService)"]);
+
+        // a wildcard above the scanned folder still names the item
+        let t = scan("C:\\Windows\\ServiceProfiles\\LocalService\\AppData", &|b, r| {
+            let x = mkdirs(b, r, "Local/CrashDumps");
+            file(b, x, "x.dmp", 90 * MB);
+        });
+        let a = analyze(&t, &running(9711));
+        assert_eq!(a.insights[0].items[0].label, "Service crash dumps (LocalService)");
+        assert_eq!(explain(&t, t.resolve("Local\\CrashDumps").unwrap(), &a).unwrap().title, "Service crash dumps (LocalService)");
+
+        // a folder that only starts like it
+        let t = scan("C:\\Windows.old\\SoftwareDistribution", &update_downloads);
+        assert!(update_items(&analyze(&t, &running(9711))).is_empty());
     }
 
     /// Issue #22: WSLg's Remote Desktop client leaves a trace of 10 MB per start.
