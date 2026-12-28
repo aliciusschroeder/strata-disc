@@ -569,9 +569,10 @@ fn distro_json(mut base: serde_json::Value, state: &ScanState, log: Option<&help
     base
 }
 
-/// Values the diagnostics keep as they are: names of products and of the
-/// app's own things, where a user called "ubuntu" or "pro" is not meant.
-const NOT_USERS: &[&str] = &["app", "version", "os", "release", "fs", "kind", "scan_method"];
+/// Values the diagnostics keep as they are: names of products and the app's
+/// own fixed values, where a user called "ubuntu", "pro" or "user" is not meant.
+const NOT_USERS: &[&str] =
+    &["app", "version", "os", "release", "fs", "kind", "scan_method", "state", "status", "ended_by", "helper_version", "mode", "dest", "theme", "color_mode", "wsl_cards"];
 
 /// Calls `f` with every string in `v` except those under `NOT_USERS`.
 fn each_text(v: &mut serde_json::Value, f: &mut dyn FnMut(&mut String)) {
@@ -914,7 +915,7 @@ mod tests {
         r.entries[0].add_error(ErrRec::new("\\\\wsl.localhost\\Ubuntu\\home\\alec\\.cache", "cannot open '/home/alec/.cache': Permission denied"));
         let mut v = serde_json::json!({
             // named before the text that gives the name away
-            "wsl_distros": [{ "name": "Ubuntu", "helper_calls": { "delete": { "stderr": ["chown: invalid user: 'kim'", "/home/kim/x: denied"] } }, "inside": { "release": "Ubuntu 24.04 LTS", "fs": "ext4" } }],
+            "wsl_distros": [{ "name": "Ubuntu", "helper_calls": { "delete": { "ended_by": "user", "stderr": ["chown: invalid user: 'kim'", "/home/kim/x: denied"] } }, "inside": { "release": "Ubuntu 24.04 LTS", "fs": "ext4" } }],
             "settings": { "excluded": ["D:\\Users\\Mia Berg\\x", "C:\\$Recycle.Bin\\S-1-5-21-1-2-3-1001"] },
             "os": { "product": "Windows 10 Pro" },
             "runs": [r],
@@ -923,7 +924,7 @@ mod tests {
         anonymize(&mut v, &mut Anon::new(false));
         assert_eq!(v, raw);
         let mut anon = Anon::new(true);
-        for u in ["sam", "ubuntu", "pro"] {
+        for u in ["sam", "ubuntu", "pro", "user", "done"] {
             anon.learn(u);
         }
         anonymize(&mut v, &mut anon);
@@ -935,6 +936,7 @@ mod tests {
         assert_eq!((v["wsl_distros"][0]["inside"]["release"].as_str(), v["os"]["product"].as_str()), (Some("Ubuntu 24.04 LTS"), Some("Windows 10 Pro")));
         assert_eq!(v["runs"][0]["entries"][0]["path"], "C:\\Users\\<user1>\\AppData\\Local\\npm-cache");
         assert_eq!(v["runs"][0]["entries"][0]["status"], "done");
+        assert_eq!(v["wsl_distros"][0]["helper_calls"]["delete"]["ended_by"], "user");
     }
 
     #[test]

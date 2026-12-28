@@ -952,9 +952,19 @@ impl Anon {
             let rest = rest[len..].trim_start_matches(SEP);
             // up to the next separator the name is certain, spaces and all
             let end = rest.find(|c: char| SEP.contains(&c) || "\"<>|*?:\n\r\t".contains(c)).unwrap_or(rest.len());
-            if rest[end..].starts_with(SEP) && !(home && rest[..end].contains(char::is_whitespace)) {
-                self.learn(&rest[..end]);
-                continue;
+            if rest[end..].starts_with(SEP) {
+                let name = rest[..end].trim_end();
+                // unless the separator is that of the next path in a list ("/home/a,/home/b")
+                let closed = |(i, c): (usize, char)| matches!(c, ',' | ';' | '`') || c == '\'' && !name[i + 1..].starts_with(char::is_alphanumeric);
+                let listed = name.char_indices().any(closed);
+                if !listed && !(home && name.contains(char::is_whitespace)) {
+                    self.learn(name);
+                    continue;
+                }
+                // a Windows profile may hold such a character itself ("Berg, Mia")
+                if !home && name.ends_with(char::is_alphanumeric) {
+                    self.learn(name);
+                }
             }
             // else it may run into the text after it: its first word, and for a
             // Windows profile (which can hold spaces) all of it as well
@@ -1362,6 +1372,15 @@ mod tests {
             assert_eq!(an.text(text), want);
         }
         assert_eq!(an.text("SID S-1-5-21-3623811015-3361044348-30300820-1013: denied; S-1-5-18"), "SID <sid1>: denied; S-1-5-18");
+        // lists of paths: the name alone is known afterwards
+        let mut list = Anon::new(true);
+        assert_eq!(list.text("/home/kim,/home/lee;/home/ann/x '/home/bo'/y"), "/home/<user1>,/home/<user2>;/home/<user3>/x '/home/<user4>'/y");
+        assert_eq!(list.text("kim lee ann bo"), "<user1> <user2> <user3> <user4>");
+        assert_eq!(list.text("C:\\Users\\zoe, /mnt/c"), "C:\\Users\\<user5>, /mnt/c");
+        for p in ["C:\\Users\\Berg, Mia\\x", "C:\\Users\\Pat O'Neil\\x"] {
+            let t = list.text(p);
+            assert!(["Berg", "Mia", "Pat", "Neil"].iter().all(|n| !t.contains(n)), "{t}");
+        }
         // a name at the end of a message, with a space or a full stop
         let t = an.text("access denied: C:\\Users\\Ida Holm.");
         assert!(!t.contains("Ida") && !t.contains("Holm"), "{t}");
