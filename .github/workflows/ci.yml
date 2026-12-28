@@ -67,3 +67,21 @@ jobs:
       - run: mkdir -p target && head -c 2048 /dev/zero > "$STRATA_WSL_HELPER"
       - run: cargo clippy -p strata -p strata-core --lib --bins --tests --target x86_64-pc-windows-gnu -- -D warnings
 
+  windows-test:
+    name: test (windows)
+    runs-on: windows-latest
+    timeout-minutes: 30
+    env:
+      # the tests only need some file to embed, the real helper is built in build.yml
+      STRATA_WSL_HELPER: ${{ github.workspace }}/target/dummy-helper
+    steps:
+      - uses: actions/checkout@v7
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          # the target that is released
+          targets: x86_64-pc-windows-gnu
+      - uses: Swatinem/rust-cache@v2
+      - run: mkdir -p target && head -c 2048 /dev/zero > "$STRATA_WSL_HELPER"
+        shell: bash
+      # --lib --bins: the core examples build on Linux only
+      - run: cargo test --locked --no-fail-fast -p strata -p strata-core --lib --bins --target x86_64-pc-windows-gnu
