@@ -6,6 +6,7 @@
 use std::io::{BufRead, BufReader, Read, Write};
 use std::process::{Command, Stdio};
 use std::time::Duration;
+use strata_core::helperlog;
 use strata_core::tree::{flags, TreeInfo};
 
 #[test]
@@ -25,7 +26,7 @@ fn rescan_paths_go_in_after_the_hello() {
     let reader = std::thread::spawn(move || {
         let mut lines = Vec::new();
         for line in BufReader::new(stderr).lines().map_while(Result::ok) {
-            if line.trim_end() == "H rescan" {
+            if matches!(helperlog::line(&line), helperlog::Line::Hello { cmd: "rescan", version: Some(_) }) {
                 let _ = hello_tx.send(());
             }
             lines.push(line);

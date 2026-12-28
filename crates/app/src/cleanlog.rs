@@ -2,12 +2,13 @@
 //! long it took, kept as JSON lines in the data folder; the totals, the text
 //! summary, the diagnostics export and the saving of JSON files next to it.
 
-use crate::state::{CleanEntry, CleanPlan, Dest, PlanKind, VolKind};
+use crate::state::{CleanEntry, CleanPlan, Dest, PlanKind, ScanState, VolKind};
 use rustc_hash::FxHashSet;
 use serde::{Deserialize, Serialize};
 use std::path::{Path, PathBuf};
 use strata_core::diag::Cause;
 use strata_core::fmt;
+use strata_core::helperlog;
 
 /// Runs kept in the history file, at most, and its size.
 const KEEP_RUNS: usize = 300;
@@ -17,16 +18,34 @@ const KEEP_ERRORS: usize = 40;
 
 /// What the diagnostics export holds, for its buttons.
 pub const DIAG_TIP: &str = "Saves a JSON file for a bug report: how each drive was scanned and what could not be read, every cleanup in detail \
-     (paths, sizes, errors), the app version, Windows version, settings and WSL distro names. User names are replaced unless turned off \
-     in Settings. No passwords, tokens or environment variables.";
+     (paths, sizes, errors), the app version, Windows version, settings, and for WSL each distro's release, scan result and last \
+     error output. User names are replaced unless turned off in Settings. No passwords, tokens or environment variables.";
 
 /// Version of the diagnostics file's layout, for the tools that read it (files without one are older).
 const SCHEMA: u32 = 1;
 
 /// Fields that hold Strata's or Windows' own words, never a name: left alone
 /// when names are replaced, or a user called "done" would garble them.
-pub(crate) const OWN_WORDS: &[&str] =
-    &["app", "version", "os", "kind", "state", "status", "mode", "dest", "step", "scan_method", "fs", "theme", "color_mode", "wsl_cards", "not_read"];
+pub(crate) const OWN_WORDS: &[&str] = &[
+    "app",
+    "version",
+    "os",
+    "kind",
+    "state",
+    "status",
+    "mode",
+    "dest",
+    "step",
+    "scan_method",
+    "fs",
+    "theme",
+    "color_mode",
+    "wsl_cards",
+    "not_read",
+    "release",
+    "ended_by",
+    "helper_version",
+];
 
 /// A history snapshot that could not be saved.
 #[derive(Clone, Debug, Serialize)]
@@ -511,6 +530,15 @@ impl crate::app::StrataApp {
         out
     }
 
+    /// The WSL distros for the diagnostics: those registered, then any other
+    /// the helper was started in (one removed or added since they were listed).
+    fn distros_json(&self, log: &std::collections::BTreeMap<String, helperlog::Distro>) -> Vec<serde_json::Value> {
+        let state = |n: &str| self.wsl_state.get(n).unwrap_or(&ScanState::Idle);
+        let listed = self.distros.iter().map(|d| distro_json(serde_json::json!(d), state(&d.name), log.get(&d.name)));
+        let others = log.iter().filter(|(n, _)| !self.distros.iter().any(|d| d.name == **n));
+        listed.chain(others.map(|(n, l)| distro_json(serde_json::json!({ "name": n, "listed": false }), state(n), Some(l)))).collect()
+    }
+
     /// Shows a file just saved in Explorer, copies its path and says so.
     pub(crate) fn saved(&mut self, what: &str, p: PathBuf) {
         let p = p.to_string_lossy().into_owned();
@@ -531,7 +559,17 @@ impl crate::app::StrataApp {
     fn diagnostics(&mut self) -> serde_json::Value {
         let offset = utc_offset();
         let now = fmt::now_secs();
+        let log = helperlog::distros();
+        let machine = helperlog::MACHINE.lock().clone();
         let mut anon = self.anon();
+        for t in self.wsl_trees.values() {
+            anon.seed(t);
+        }
+        for h in log.values().filter_map(|d| d.info.as_ref()).flat_map(|i| &i.1.homes) {
+            if let Some(u) = h.strip_prefix("/home/") {
+                anon.learn(u);
+            }
+        }
         // read first: it is what sets `history_error`
         let runs = self.cleanlog.runs();
         let (totals, runs) = (totals(runs), serde_json::json!(runs));
@@ -551,7 +589,10 @@ impl crate::app::StrataApp {
             "history_error": *self.cleanlog.error.lock(),
             "snapshot_error": *self.snapshot_error.lock(),
             "settings": &self.settings,
-            "wsl_distros": &self.distros,
+            // null: not asked, or no answer yet
+            "wsl_version": machine.wsl,
+            "docker_system_df": machine.docker,
+            "wsl_distros": self.distros_json(&log),
             "volumes": self.volumes_json(),
             "totals": totals,
             "runs": runs,
@@ -560,6 +601,50 @@ impl crate::app::StrataApp {
         anon.json(&mut doc, OWN_WORDS);
         doc
     }
+}
+
+/// What the diagnostics say about a distro: `base` (how it is registered)
+/// with its scan, what the helper told about it and the helper's calls.
+fn distro_json(mut base: serde_json::Value, state: &ScanState, log: Option<&helperlog::Distro>) -> serde_json::Value {
+    let (name, error, running_ms) = match state {
+        ScanState::Idle => ("idle", None, None),
+        ScanState::Scanning { started, .. } => ("scanning", None, Some(started.elapsed().as_millis() as u64)),
+        ScanState::Done => ("done", None, None),
+        ScanState::Failed(e) => ("failed", Some(e), None),
+    };
+    let info = log.and_then(|l| l.info.as_ref());
+    base["scan"] = serde_json::json!({
+        "state": name,
+        "error": error,
+        "running_ms": running_ms,
+        // of the last scan that worked
+        "scanned_at": info.map(|i| i.0),
+        "scan_ms": info.map(|i| i.1.scan_ms),
+        "files": info.map(|i| i.1.files),
+        "nodes": info.map(|i| i.1.nodes),
+        "unreadable_folders": info.map(|i| i.1.errors),
+    });
+    base["inside"] = info.map_or(serde_json::Value::Null, |(_, i)| {
+        serde_json::json!({
+            "release": i.os_name,
+            "kernel": i.kernel,
+            "fs": i.fs_type,
+            "fs_source": i.fs_source,
+            "total": i.total_bytes,
+            "free": i.free_bytes,
+            "available": i.avail_bytes,
+            "used": i.used_bytes,
+            "mounts": i.mounts,
+            // their names are user names
+            "homes": i.homes.len(),
+            "docker": i.has_docker,
+            "systemd": i.has_systemd,
+            "fstrim_timer": i.fstrim_timer,
+            "helper_version": i.helper_version,
+        })
+    });
+    base["helper_calls"] = log.map_or(serde_json::Value::Null, |l| serde_json::json!({ "scan": l.scan, "rescan": l.rescan, "delete": l.delete, "hash": l.hash }));
+    base
 }
 
 /// "2026-10-20 14:32" in local time (`offset`: minutes ahead of UTC).
@@ -829,6 +914,78 @@ mod tests {
         let back: serde_json::Value = serde_json::from_str(&std::fs::read_to_string(&b).unwrap()).unwrap();
         assert_eq!(back, v);
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn a_distro_is_told_with_its_scan_and_calls() {
+        use helperlog::{Call, Calls, Distro};
+        use strata_core::codec::HelperInfo;
+        let base = || serde_json::json!({ "name": "Ubuntu", "version": 2 });
+        let info = HelperInfo {
+            os_name: "Ubuntu 24.04.3 LTS".into(),
+            kernel: "6.6.87.2-microsoft-standard-WSL2".into(),
+            fs_type: "ext4".into(),
+            homes: vec!["/home/alec".into(), "/home/ubuntu".into(), "/root".into()],
+            errors: 4,
+            scan_ms: 2140,
+            has_systemd: true,
+            helper_version: "1.3.0".into(),
+            ..Default::default()
+        };
+        let mut failed =
+            Call { exit_code: Some(1), error: Some("it did not start".into()), stderr: vec!["mktemp: '/home/alec/x': Permission denied".into()], ..Default::default() };
+        failed.paths = Some(7);
+        let log = Distro { info: Some((1_760_000_000, info)), hash: Calls { count: 1, failed: 1, last: Some(failed), ..Default::default() }, ..Default::default() };
+        let v = distro_json(base(), &ScanState::Failed("no response from WSL".into()), Some(&log));
+        assert_eq!((v["name"].as_str(), v["version"].as_u64()), (Some("Ubuntu"), Some(2)));
+        assert_eq!((v["scan"]["state"].as_str(), v["scan"]["error"].as_str()), (Some("failed"), Some("no response from WSL")));
+        assert_eq!((v["scan"]["scan_ms"].as_u64(), v["scan"]["unreadable_folders"].as_u64()), (Some(2140), Some(4)));
+        let i = &v["inside"];
+        assert_eq!((i["release"].as_str(), i["kernel"].as_str()), (Some("Ubuntu 24.04.3 LTS"), Some("6.6.87.2-microsoft-standard-WSL2")));
+        assert_eq!((i["fs"].as_str(), i["helper_version"].as_str(), i["homes"].as_u64()), (Some("ext4"), Some("1.3.0"), Some(3)));
+        assert_eq!((i["systemd"].as_bool(), i["docker"].as_bool()), (Some(true), Some(false)));
+        let h = &v["helper_calls"]["hash"];
+        assert_eq!((h["failed"].as_u64(), h["last"]["exit_code"].as_i64(), h["last"]["hello"].as_bool()), (Some(1), Some(1), Some(false)));
+        assert!(h["last"]["stderr"][0].as_str().unwrap().starts_with("mktemp: "));
+        assert!(v["helper_calls"]["scan"]["last"].is_null());
+        // never scanned: nothing is made up
+        let v = distro_json(base(), &ScanState::Idle, None);
+        assert_eq!(v["scan"]["state"], "idle");
+        assert!(v["inside"].is_null() && v["helper_calls"].is_null() && v["scan"]["unreadable_folders"].is_null());
+    }
+
+    #[test]
+    fn user_names_leave_the_whole_diagnostics() {
+        use strata_core::inventory::Anon;
+        let mut r = run(1, 2, 0);
+        r.title = "Delete \u{201c}alec\u{201d}".into();
+        r.commands.push(CmdRec { text: "rm -rf /home/alec/.cache".into(), shell: "wsl:Ubuntu".into(), ..Default::default() });
+        r.entries[0].linux = Some("/home/alec/.cache".into());
+        r.entries[0].add_error(ErrRec::new("\\\\wsl.localhost\\Ubuntu\\home\\alec\\.cache", "cannot open '/home/alec/.cache': Permission denied"));
+        let mut v = serde_json::json!({
+            // named before the text that gives the name away
+            "wsl_distros": [{ "name": "Ubuntu", "helper_calls": { "delete": { "ended_by": "user", "stderr": ["chown: invalid user: 'kim'", "/home/kim/x: denied"] } }, "inside": { "release": "Ubuntu 24.04 LTS", "fs": "ext4" } }],
+            "settings": { "excluded": ["D:\\Users\\Mia Berg\\x", "C:\\$Recycle.Bin\\S-1-5-21-1-2-3-1001"] },
+            "os": { "product": "Windows 10 Pro" },
+            "runs": [r],
+        });
+        let raw = v.clone();
+        Anon::new(false).json(&mut v, OWN_WORDS);
+        assert_eq!(v, raw);
+        let mut anon = Anon::new(true);
+        for u in ["sam", "ubuntu", "pro", "user", "done"] {
+            anon.learn(u);
+        }
+        anon.json(&mut v, OWN_WORDS);
+        let text = v.to_string();
+        for leak in ["sam", "alec", "kim", "Mia", "Berg", "1-2-3-1001"] {
+            assert!(!text.contains(leak), "{leak} in {text}");
+        }
+        // products are no users, and what is left is still the same file
+        assert_eq!((v["wsl_distros"][0]["inside"]["release"].as_str(), v["os"]["product"].as_str()), (Some("Ubuntu 24.04 LTS"), Some("Windows 10 Pro")));
+        assert_eq!(v["runs"][0]["entries"][0]["path"], "C:\\Users\\<user1>\\AppData\\Local\\npm-cache");
+        assert_eq!(v["runs"][0]["entries"][0]["status"], "done");
+        assert_eq!(v["wsl_distros"][0]["helper_calls"]["delete"]["ended_by"], "user");
     }
 
     #[test]

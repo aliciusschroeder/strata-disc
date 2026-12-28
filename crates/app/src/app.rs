@@ -355,6 +355,10 @@ impl StrataApp {
             let c2 = ctx.clone();
             std::thread::spawn(move || {
                 let d = platform::wsl_distros();
+                // only where WSL is in use: without a distro wsl.exe may offer to install one
+                if !d.is_empty() {
+                    std::thread::spawn(platform::ask_wsl_version);
+                }
                 let _ = tx.send(Msg::Distros(d));
                 c2.request_repaint();
                 let df = platform::docker_df();

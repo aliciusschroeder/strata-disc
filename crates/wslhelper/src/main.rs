@@ -1,13 +1,15 @@
 //! Static Linux helper streamed into WSL distros by the Strata app.
 //!
 //! Commands:
-//!   scan [ROOT]   walk one filesystem, write the encoded tree to stdout,
-//!                 progress lines ("P files dirs bytes") to stderr
-//!   rescan N      say hello ("H rescan" on stderr), then read N NUL-terminated
+//!   scan [ROOT]   say hello ("H scan <version>" on stderr), walk one
+//!                 filesystem, write the encoded tree to stdout, progress
+//!                 lines ("P files dirs bytes") to stderr
+//!   rescan N      say hello ("H rescan <version>"), then read N NUL-terminated
 //!                 paths from stdin, scan each again, write one tree whose
 //!                 root holds them (progress as scan)
 //!   info          print environment info as JSON
-//!   hash          read "p|f<TAB>path\0" requests from stdin, answer "path\thex\n"
+//!   hash          say hello ("H hash <version>"), read "p|f<TAB>path\0"
+//!                 requests from stdin, answer "path\thex\n"
 //!   rm-stream     say hello (one JSON line), then read NUL-terminated absolute
 //!                 paths as they come, delete each, answer one JSON line each
 
@@ -176,8 +178,15 @@ fn emit(tree: &Tree, mut info: HelperInfo, prog: &Progress, t0: Instant) -> i32 
     0
 }
 
+/// Tells the app on stderr that the helper runs, and which one it is. A
+/// stderr nobody reads is no reason to stop.
+fn hello(cmd: &str) {
+    let _ = writeln!(io::stderr(), "H {cmd} {}", env!("CARGO_PKG_VERSION"));
+}
+
 fn scan(root: &str) -> i32 {
     let t0 = Instant::now();
+    hello("scan");
     let be = match LinuxFs::for_path(root) {
         Ok(b) => b,
         Err(e) => {
@@ -200,7 +209,7 @@ fn scan(root: &str) -> i32 {
 /// and the count catches paths that went missing anyway.
 fn rescan(want: Option<usize>) -> i32 {
     let t0 = Instant::now();
-    eprintln!("H rescan");
+    hello("rescan");
     let mut input = Vec::new();
     if let Err(e) = io::stdin().lock().read_to_end(&mut input) {
         eprintln!("E stdin: {e}");
@@ -235,6 +244,7 @@ fn rescan_tree(paths: &[String], prog: &Progress) -> Tree {
 }
 
 fn hash() -> i32 {
+    hello("hash");
     let stdin = io::stdin();
     let mut rd = stdin.lock();
     let stdout = io::stdout();
