@@ -2231,7 +2231,8 @@ impl Entry {
                 return false;
             }
             if n < buf.len() {
-                return same_path(p, &String::from_utf16_lossy(&buf[..n]));
+                let at = String::from_utf16_lossy(&buf[..n]);
+                return same_path(p, &at) || long_names(p).iter().any(|l| same_path(l, &at));
             }
             buf.resize(n + 1, 0);
         }
@@ -2465,6 +2466,34 @@ const STILL_THERE: &str = "Windows accepted the delete, but it is still there";
 
 #[cfg(windows)]
 use windows::Win32::Storage::FileSystem::GETFINALPATHNAMEBYHANDLE_FLAGS as GETFINAL;
+
+/// `p` with the names its 8.3 short names ("RUNNER~1") stand for, as final
+/// paths have them; empty without any. Each name is only looked up: a link on
+/// the way stays the link, so what it leads to still compares as elsewhere.
+#[cfg(windows)]
+fn long_names(p: &str) -> Vec<String> {
+    use windows::Win32::Storage::FileSystem::GetLongPathNameW;
+    if !p.contains('~') {
+        return Vec::new();
+    }
+    // the path exactly as written; wine expands only the plain form
+    let forms = [exact_path(p).to_string_lossy().into_owned(), p.to_string()];
+    let long = |f: &String| {
+        let f = windows::core::HSTRING::from(f.as_str());
+        let mut buf = vec![0u16; 1024];
+        loop {
+            let n = unsafe { GetLongPathNameW(&f, Some(&mut buf)) } as usize;
+            if n == 0 {
+                return None;
+            }
+            if n < buf.len() {
+                return Some(String::from_utf16_lossy(&buf[..n]));
+            }
+            buf.resize(n + 1, 0);
+        }
+    };
+    forms.iter().filter_map(long).collect()
+}
 
 /// Whether two Windows paths name the same place: `\\?\` and `\\?\UNC\`
 /// forms, slashes, a trailing backslash and letter case aside. The last name

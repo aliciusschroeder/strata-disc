@@ -44,6 +44,7 @@
 - When a drive's free space could not be read after a cleanup or a rescan of single items, it was taken as 0; the last known value stays now.
 - The exports gave a scanned folder a size and free space of 0; both are `null` now.
 - A drive passed in quotes (`strata "C:\"`, as Explorer writes it) was read as `C:"` and not found.
+- Deleting from a folder opened by a path with 8.3 short names (`C:\Users\RUNNER~1\…`, as `%TEMP%` often is) was refused with "it was moved, or a folder on the way was replaced by a link". Short names are now looked up before the paths are compared; links are still not followed.
 - With many folder tabs, the tab on screen no longer runs under the search box: the tabs before it move into the "…" menu.
 
 ## [1.3.0] - 2026-12-28

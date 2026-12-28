@@ -2093,6 +2093,51 @@ mod tests {
         let _ = std::fs::remove_dir_all(&base);
     }
 
+    /// The 8.3 form of a path that exists; None where the drive keeps no short names.
+    #[cfg(windows)]
+    fn short_form(p: &std::path::Path) -> Option<String> {
+        use windows::Win32::Storage::FileSystem::GetShortPathNameW;
+        let long = windows::core::HSTRING::from(p.as_os_str());
+        let mut buf = vec![0u16; 1024];
+        let n = unsafe { GetShortPathNameW(&long, Some(&mut buf)) } as usize;
+        let s = String::from_utf16_lossy(&buf[..n]);
+        // (the folders above may have short names of their own)
+        let last = |s: &str| s.rsplit('\\').next().unwrap_or_default().to_lowercase();
+        (n > 0 && last(&s) != last(&p.to_string_lossy())).then_some(s)
+    }
+
+    /// A path given with 8.3 short names (as %TEMP% often is) is the same
+    /// place, not a moved one. A link reached by its short name is still a link.
+    #[cfg(windows)]
+    #[test]
+    fn short_names_are_the_same_place() {
+        let base = std::env::temp_dir().join(format!("strata-short-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&base);
+        let (real, link) = (base.join("a long folder name"), base.join("linked long folder name"));
+        std::fs::create_dir_all(real.join("sub")).unwrap();
+        for f in ["one.bin", "sub\\two.bin", "precious.txt"] {
+            std::fs::write(real.join(f), b"x").unwrap();
+        }
+        let Some(short) = short_form(&real) else {
+            eprintln!("no short names here; skipped");
+            let _ = std::fs::remove_dir_all(&base);
+            return;
+        };
+        assert_eq!(del(&[format!("{short}\\one.bin"), format!("{short}\\sub")]), vec![Deleted::Done, Deleted::Done]);
+        assert!(!real.join("one.bin").exists() && !real.join("sub").exists());
+        // (wine 9 makes no junctions)
+        if junction(&link, &real) {
+            let short = short_form(&link).unwrap();
+            let res = del(&[format!("{short}\\precious.txt")]);
+            assert!(matches!(res[0], Deleted::Moved(_)), "{res:?}");
+            assert!(real.join("precious.txt").exists(), "a link was followed");
+        }
+        assert_eq!(del(&[short]), vec![Deleted::Done]);
+        assert!(!real.exists());
+        let _ = std::fs::remove_dir(&link);
+        let _ = std::fs::remove_dir_all(&base);
+    }
+
     /// A folder above the one being emptied renamed meanwhile (NTFS refuses
     /// that, wine allows it) and a decoy put at the old path: everything goes
     /// through the open folders, so the decoy is never touched.

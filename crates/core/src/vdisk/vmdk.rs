@@ -594,11 +594,12 @@ pub(crate) mod tests {
 
     #[test]
     fn pieces_name_their_descriptor() {
-        let d = |n: &str| descriptor_for(Path::new(n)).map(|p| p.to_string_lossy().into_owned());
-        assert_eq!(d("/vm/disk-flat.vmdk").as_deref(), Some("/vm/disk.vmdk"));
-        assert_eq!(d("/vm/my-disk-s012.VMDK").as_deref(), Some("/vm/my-disk.vmdk"));
-        assert_eq!(d("/vm/disk-f001.vmdk").as_deref(), Some("/vm/disk.vmdk"));
-        assert_eq!(d("/vm/disk-000001-delta.vmdk").as_deref(), Some("/vm/disk-000001.vmdk"));
+        // compared as paths: Windows joins them with a backslash
+        let d = |n: &str| descriptor_for(Path::new(n));
+        assert_eq!(d("/vm/disk-flat.vmdk").as_deref(), Some(Path::new("/vm/disk.vmdk")));
+        assert_eq!(d("/vm/my-disk-s012.VMDK").as_deref(), Some(Path::new("/vm/my-disk.vmdk")));
+        assert_eq!(d("/vm/disk-f001.vmdk").as_deref(), Some(Path::new("/vm/disk.vmdk")));
+        assert_eq!(d("/vm/disk-000001-delta.vmdk").as_deref(), Some(Path::new("/vm/disk-000001.vmdk")));
         assert_eq!(d("/vm/disk.vmdk"), None);
         assert_eq!(d("/vm/win-server.vmdk"), None);
         assert_eq!(d("/vm/disk-s01.vmdk"), None);
