@@ -9,6 +9,8 @@
 - Strata runs as one window per user: a start while it is running hands its folders, drives and disk images to that window, which opens each as a tab and comes to the front, also from minimized. Several folders selected in Explorer become several tabs; at most three scan at a time and a tab that waits says so. `--demo` stays a window of its own.
 - A drive named on the command line or sent from Explorer (`C:\`) opens the drive's own tab and is scanned as a drive (raw MFT when elevated, WSL disks, history) instead of a folder tab.
 
+- WSLg's debug traces are recognized: the Temporary files card lists the Remote Desktop client traces in `%TEMP%\DiagOutputDir\RdClientAutoTrace`, of which every WSL start leaves about 10 MB behind. Cleaning leaves the newest one, which a running client still writes; "What is this?" tells how to stop them.
+
 ### Changed
 
 - A start that names a folder, drive or disk image always asks for administrator rights when no Strata is running, whatever the setting or an earlier refusal; a plain start follows them as before. Starts that come together ask once.
