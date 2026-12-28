@@ -481,7 +481,7 @@ impl crate::app::StrataApp {
                     "parse": phases.parse,
                     "assemble": phases.assemble,
                     "analysis": v.analysis.as_ref().map(|a| a.ms),
-                    "duplicates": v.dupes.as_ref().map(|d| d.ms),
+                    "duplicates": v.dupes.as_ref().map(|d| d.stats.ms),
                 },
                 "files": tree.map(|t| t.node(t.root).files),
                 "nodes": tree.map(|t| t.len()),

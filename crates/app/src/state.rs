@@ -241,6 +241,10 @@ pub struct Volume {
     pub dupes: Option<Arc<strata_core::dupes::DupIndex>>,
     pub dupes_gen: u64,
     pub dupes_running: bool,
+    /// When the latest search for duplicates started.
+    pub dupes_started: Option<std::time::Instant>,
+    /// The latest search was stopped, after this many milliseconds, and none started since.
+    pub dupes_stopped: Option<u64>,
     pub dupes_cancel: Arc<std::sync::atomic::AtomicBool>,
     /// Closed folder tabs stay in the list so volume indices remain stable.
     pub hidden: bool,
@@ -344,6 +348,8 @@ impl Volume {
             dupes: None,
             dupes_gen: 0,
             dupes_running: false,
+            dupes_started: None,
+            dupes_stopped: None,
             dupes_cancel: Default::default(),
             hidden: false,
             queue: Default::default(),
