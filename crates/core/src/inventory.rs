@@ -1,11 +1,13 @@
 //! Inventory of a scanned folder or drive for extending the knowledge base:
 //! file types per extension, flags, the rules that matched, and the large
-//! folders and frequent folder names nothing explains yet. Sizes, names and
-//! paths only; never file contents.
+//! folders and frequent folder names nothing explains yet, with the file name
+//! patterns, ages and sizes in them. Sizes, folder names, file name patterns
+//! and paths only; never file contents, and a file's own name only where a
+//! virtual disk's path identifies it.
 
 use crate::fmt;
 use crate::insights::{self, kb, Analysis, Category, Known, Safety};
-use crate::kind::Kind;
+use crate::kind::{self, Kind};
 use crate::tree::{flags, Node, ScanMethod, Tree, NONE};
 use rustc_hash::{FxHashMap, FxHashSet, FxHasher};
 use serde::Serialize;
@@ -22,7 +24,7 @@ pub struct Limits {
     pub folders: usize,
     /// Frequent folder names listed.
     pub names: usize,
-    /// How often a folder name must occur to be listed.
+    /// How often a folder name or a file name pattern must occur to be listed.
     pub min_count: u32,
     /// Smallest unexplained folder, and smallest total of a frequent name.
     pub min_folder: u64,
@@ -30,11 +32,15 @@ pub struct Limits {
     pub examples: usize,
     /// Extensions listed per unexplained folder.
     pub folder_exts: usize,
+    /// File name patterns listed per described folder, by bytes.
+    pub patterns: usize,
+    /// Neighbouring folders named per described folder, by bytes.
+    pub neighbours: usize,
 }
 
 impl Default for Limits {
     fn default() -> Self {
-        Limits { exts: 150, unknown: 100, folders: 100, names: 100, min_count: 3, min_folder: 1 << 20, examples: 3, folder_exts: 5 }
+        Limits { exts: 150, unknown: 100, folders: 100, names: 100, min_count: 3, min_folder: 1 << 20, examples: 3, folder_exts: 5, patterns: 10, neighbours: 20 }
     }
 }
 
@@ -54,6 +60,9 @@ pub struct Inventory {
     pub logical: u64,
     /// Bytes of files no rule or insight explains.
     pub unexplained: u64,
+    /// The scope itself: every file in it, explained or not, but not the
+    /// unused space of virtual disks.
+    pub folder: FolderRow,
     /// File types with files, by bytes.
     pub kinds: Vec<KindRow>,
     /// Flags that occur.
@@ -122,7 +131,7 @@ pub struct FlagRow {
     /// Second names of hard-linked files add to `files` only.
     pub bytes: u64,
     pub logical: u64,
-    /// The largest by size.
+    /// The largest by size; a file as its folder and `*.ext`.
     pub examples: Vec<String>,
 }
 
@@ -149,6 +158,7 @@ pub struct RuleRow {
     pub label: &'static str,
     pub matches: u64,
     pub bytes: u64,
+    /// The largest match; a file as its folder and `*.ext`.
     pub largest: String,
 }
 
@@ -165,16 +175,81 @@ pub struct InsightRow {
     pub size: u64,
 }
 
+/// A described folder: the scope with all its files, or an unexplained folder
+/// with the unexplained files below it.
 #[derive(Clone, Debug, Default, Serialize)]
 pub struct FolderRow {
     pub path: String,
-    /// Unexplained bytes and files below the folder.
     pub bytes: u64,
     pub files: u64,
     pub modified: String,
     /// What Strata calls the nearest folder around it ("" if nothing).
     pub within: String,
     pub exts: Vec<ExtBytes>,
+    /// Age groups with files, youngest first.
+    pub ages: Vec<AgeRow>,
+    /// Dates of the oldest and the newest file ("—" if no file has one).
+    pub oldest: String,
+    pub newest: String,
+    /// None without files.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub sizes: Option<Sizes>,
+    /// The largest file name patterns by bytes (see `name_pattern`).
+    pub patterns: Vec<PatternRow>,
+    /// Patterns beyond the listed ones.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub patterns_more: Option<LeftOut>,
+    /// Patterns of too few files to be listed: their names may be personal.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub patterns_rare: Option<LeftOut>,
+    /// The largest folders next to it.
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub neighbours: Vec<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub markers: Option<Markers>,
+}
+
+#[derive(Clone, Debug, Default, Serialize)]
+pub struct AgeRow {
+    /// "<7d", "<30d", "<6mo", "<1y", "older" or "unknown" (no date).
+    pub age: &'static str,
+    pub files: u64,
+    pub bytes: u64,
+}
+
+/// Logical file sizes. The median of an even number of files is the lower middle one.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize)]
+pub struct Sizes {
+    pub min: u64,
+    pub median: u64,
+    pub max: u64,
+}
+
+#[derive(Clone, Debug, Default, Serialize)]
+pub struct PatternRow {
+    /// Spelled as its largest file spells it.
+    pub name: String,
+    pub files: u64,
+    pub bytes: u64,
+    /// Smallest and largest logical file size.
+    pub min: u64,
+    pub max: u64,
+}
+
+/// What a list leaves out.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize)]
+pub struct LeftOut {
+    pub patterns: u64,
+    pub files: u64,
+    pub bytes: u64,
+}
+
+/// Files that mark a tool or project, in the folder itself or the nearest one around it.
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize)]
+pub struct Markers {
+    pub path: String,
+    /// As `MARKERS` spells them: "*.uproject" does not name the project.
+    pub files: Vec<&'static str>,
 }
 
 #[derive(Clone, Debug, Default, Serialize)]
@@ -221,6 +296,53 @@ const FILE_FLAGS: &[(u32, &str)] = &[
 /// Flags counted for folders; only the folder-only ones give examples.
 const DIR_FLAGS: u32 = flags::ERROR | flags::MOUNT | flags::REPARSE | flags::CLOUD;
 const DIR_EXAMPLES: u32 = flags::ERROR | flags::MOUNT;
+
+/// Files that mark a tool or project, `*.` for any name with that extension.
+const MARKERS: &[&str] = &[
+    "package.json",
+    "deno.json",
+    "Cargo.toml",
+    "pyproject.toml",
+    "setup.py",
+    "requirements.txt",
+    "environment.yml",
+    "pyvenv.cfg",
+    "go.mod",
+    "pom.xml",
+    "build.gradle",
+    "build.gradle.kts",
+    "settings.gradle",
+    "settings.gradle.kts",
+    "CMakeLists.txt",
+    "CMakeCache.txt",
+    "Makefile",
+    "composer.json",
+    "Gemfile",
+    "pubspec.yaml",
+    "Package.swift",
+    "mix.exs",
+    "build.zig",
+    "stack.yaml",
+    "Dockerfile",
+    "docker-compose.yml",
+    "compose.yaml",
+    "project.godot",
+    "CACHEDIR.TAG",
+    // a Chromium or Electron profile, an Inno Setup installation
+    "Local State",
+    "unins000.exe",
+    "*.uproject",
+    "*.uplugin",
+    "*.sln",
+    "*.slnx",
+    "*.csproj",
+    "*.fsproj",
+    "*.vbproj",
+    "*.vcxproj",
+    "*.code-workspace",
+    "*.cabal",
+    "*.tf",
+];
 
 /// Whether insights of this category say what content is; large, old,
 /// downloaded (installers too), duplicated or growing data is picked by size
@@ -413,6 +535,165 @@ fn scan_meta(t: &Tree, anon: &mut Anon) -> Scan {
     }
 }
 
+/// The path of a node, a file as its folder and `*.ext`: the name of a single file may be personal.
+fn place(t: &Tree, id: u32, users: &Users, anon: &mut Anon) -> String {
+    let p = t.path(id);
+    let (nd, name) = (t.node(id), t.name(id));
+    match p.strip_suffix(name) {
+        Some(dir) if !nd.is_dir() && nd.flags & flags::VIRTUAL == 0 => {
+            let ext = t.exts.get(nd.ext as usize).map(|s| &**s).unwrap_or("");
+            anon.path(dir) + if ext.is_empty() { "*" } else { "*." } + &users.hide(ext)
+        }
+        _ => anon.path(&p),
+    }
+}
+
+/// Age groups of `AgeRow`: files younger than so many days.
+const AGES: [(u32, &str); 5] = [(7, "<7d"), (30, "<30d"), (183, "<6mo"), (365, "<1y"), (u32::MAX, "older")];
+const AGE_NONE: usize = AGES.len();
+
+struct PatternAcc {
+    files: u64,
+    bytes: u64,
+    min: u64,
+    max: u64,
+    /// The largest file: its name gives the pattern's spelling.
+    big: (u64, u32),
+}
+
+/// What the files of a described folder add up to.
+#[derive(Default)]
+struct FolderAcc {
+    files: u64,
+    bytes: u64,
+    exts: FxHashMap<u16, u64>,
+    ages: [(u64, u64); AGE_NONE + 1],
+    /// Oldest and newest modification time; 0 if no file has one.
+    dates: (u32, u32),
+    sizes: Vec<u64>,
+    /// By the hash of the lowercase pattern.
+    patterns: FxHashMap<u64, PatternAcc>,
+}
+
+impl FolderAcc {
+    fn add(&mut self, id: u32, nd: &Node, ext: u16, pattern: u64, now: u32) {
+        self.files += 1;
+        self.bytes += nd.alloc;
+        *self.exts.entry(ext).or_default() += nd.alloc;
+        let age = if nd.mtime == 0 {
+            AGE_NONE
+        } else {
+            self.dates = if self.dates.0 == 0 { (nd.mtime, nd.mtime) } else { (self.dates.0.min(nd.mtime), self.dates.1.max(nd.mtime)) };
+            let days = now.saturating_sub(nd.mtime) / 1440;
+            AGES.iter().position(|a| days < a.0).unwrap_or(AGE_NONE - 1)
+        };
+        self.ages[age].0 += 1;
+        self.ages[age].1 += nd.alloc;
+        self.sizes.push(nd.size);
+        let p = self.patterns.entry(pattern).or_insert(PatternAcc { files: 0, bytes: 0, min: u64::MAX, max: 0, big: (0, u32::MAX) });
+        p.files += 1;
+        p.bytes += nd.alloc;
+        p.min = p.min.min(nd.size);
+        p.max = p.max.max(nd.size);
+        if better((nd.alloc, id), p.big) {
+            p.big = (nd.alloc, id);
+        }
+    }
+
+    /// The row of the folder `id`, without its surroundings.
+    fn row(mut self, t: &Tree, id: u32, a: &Analysis, lim: &Limits, users: &Users, anon: &mut Anon) -> FolderRow {
+        let ext_name = |e: u16| t.exts.get(e as usize).map(|s| &**s).unwrap_or("");
+        let mut exts: Vec<(u16, u64)> = self.exts.into_iter().collect();
+        exts.sort_unstable_by(|x, y| y.1.cmp(&x.1).then_with(|| ext_name(x.0).cmp(ext_name(y.0))));
+        exts.truncate(lim.folder_exts);
+        let sizes = (!self.sizes.is_empty()).then(|| {
+            let mid = (self.sizes.len() - 1) / 2;
+            let (low, &mut median, high) = self.sizes.select_nth_unstable(mid);
+            Sizes { min: low.iter().copied().min().unwrap_or(median), median, max: high.iter().copied().max().unwrap_or(median) }
+        });
+        let (mut listed, rare): (Vec<PatternAcc>, Vec<PatternAcc>) = self.patterns.into_values().partition(|p| p.files >= lim.min_count as u64);
+        listed.sort_unstable_by(|x, y| y.bytes.cmp(&x.bytes).then(y.files.cmp(&x.files)).then(x.big.1.cmp(&y.big.1)));
+        let more = listed.split_off(lim.patterns.min(listed.len()));
+        let left_out =
+            |v: &[PatternAcc]| (!v.is_empty()).then(|| LeftOut { patterns: v.len() as u64, files: v.iter().map(|p| p.files).sum(), bytes: v.iter().map(|p| p.bytes).sum() });
+        let mut buf = Vec::new();
+        let patterns = listed.iter().map(|p| {
+            name_pattern(t.name(p.big.1), users, &mut buf);
+            PatternRow { name: String::from_utf8_lossy(&buf).into_owned(), files: p.files, bytes: p.bytes, min: p.min, max: p.max }
+        });
+        FolderRow {
+            path: anon.path(&t.path(id)),
+            bytes: self.bytes,
+            files: self.files,
+            modified: fmt::date(t.node(id).mtime),
+            within: t.parent(id).and_then(|p| context(t, p, a)).map(|s| anon.path(&s)).unwrap_or_default(),
+            exts: exts.into_iter().map(|(e, bytes)| ExtBytes { ext: users.hide(ext_name(e)), bytes }).collect(),
+            ages: AGES.iter().map(|a| a.1).chain(["unknown"]).zip(self.ages).filter(|(_, n)| n.0 > 0).map(|(age, (files, bytes))| AgeRow { age, files, bytes }).collect(),
+            oldest: fmt::date(self.dates.0),
+            newest: fmt::date(self.dates.1),
+            sizes,
+            patterns: patterns.collect(),
+            patterns_more: left_out(&more),
+            patterns_rare: left_out(&rare),
+            ..Default::default()
+        }
+    }
+}
+
+/// The largest folders next to `id`, user names replaced also inside their names.
+fn neighbours(t: &Tree, id: u32, cap: usize, users: &Users, anon: &mut Anon) -> Vec<String> {
+    let Some(p) = t.parent(id) else { return Vec::new() };
+    let folders = t.children(p).iter().copied().filter(|&c| c != id && t.is_dir(c) && t.node(c).flags & (flags::DELETED | flags::VIRTUAL) == 0);
+    folders
+        .take(cap)
+        .map(|c| {
+            // the path tells whether it is a profile folder no one has learned yet
+            anon.path(&t.path(c));
+            let (raw, name) = (t.name(c), anon.name(t.name(c)));
+            if name == raw {
+                users.hide(raw)
+            } else {
+                name
+            }
+        })
+        .collect()
+}
+
+/// The `MARKERS` among the files of a folder.
+fn markers_in(t: &Tree, dir: u32) -> Vec<&'static str> {
+    let mut found = vec![false; MARKERS.len()];
+    for &c in t.children(dir) {
+        let nd = t.node(c);
+        if nd.flags & (flags::DIR | flags::DELETED | flags::VIRTUAL) != 0 {
+            continue;
+        }
+        let name = t.name_bytes(c);
+        for (f, m) in found.iter_mut().zip(MARKERS) {
+            *f |= match m.strip_prefix('*') {
+                Some(end) => name.len() > end.len() && name[name.len() - end.len()..].eq_ignore_ascii_case(end.as_bytes()),
+                None => name.eq_ignore_ascii_case(m.as_bytes()),
+            };
+        }
+    }
+    MARKERS.iter().zip(found).filter(|(_, f)| *f).map(|(&m, _)| m).collect()
+}
+
+/// The markers in `id` or the nearest folder around it, not looking at a
+/// drive, a profile home or AppData, whose files say nothing about `id`.
+fn markers(t: &Tree, id: u32, seen: &mut FxHashMap<u32, Vec<&'static str>>, anon: &mut Anon) -> Option<Markers> {
+    // the root of a folder tab is a folder like any other
+    let folder_tab = t.info.root_path.trim_end_matches(['\\', '/']).contains(['\\', '/']);
+    let far = |x: u32| match t.parent(x) {
+        None => !folder_tab,
+        Some(_) => t.node(x).flags & (flags::CONTAINER | flags::FS_ROOT) != 0 || generic(t, x),
+    };
+    let around = t.ancestors(id).take_while(|&x| !far(x));
+    std::iter::once(id).chain(around).find_map(|x| {
+        let files = seen.entry(x).or_insert_with(|| markers_in(t, x));
+        (!files.is_empty()).then(|| Markers { path: anon.path(&t.path(x)), files: files.clone() })
+    })
+}
+
 /// Builds the inventory of `scope` (a folder, or the root for a whole drive)
 /// from a scan and its analysis. Run the analysis with `min_bytes = 1` and no
 /// exclusions to see what the rules really cover.
@@ -430,8 +711,11 @@ fn scan_meta(t: &Tree, anon: &mut Anon) -> Scan {
 /// name in unexplained places; same-named folders nested in one another
 /// count twice.
 ///
-/// Costs one walk of the scope plus linear passes over its folders.
-pub fn inventory(t: &Tree, scope: u32, a: &Analysis, lim: &Limits, anon: &mut Anon) -> Inventory {
+/// `folder` describes the scope, also where everything in it is explained.
+/// Ages count back from `now` (minutes since the Unix epoch).
+///
+/// Costs two passes over the files of the scope plus linear ones over its folders.
+pub fn inventory(t: &Tree, scope: u32, a: &Analysis, lim: &Limits, now: u32, anon: &mut Anon) -> Inventory {
     let n = t.len();
     let mut inv = Inventory { scan: scan_meta(t, anon), ..Default::default() };
     if (scope as usize) >= n {
@@ -574,66 +858,76 @@ pub fn inventory(t: &Tree, scope: u32, a: &Analysis, lim: &Limits, anon: &mut An
         }
         rows.push(i);
     }
-    // their top extensions: each file adds to the selected folders above it,
-    // found through the nearest one (`near`) and the next one up (`up`)
-    let mut ext_rows: Vec<FxHashMap<u16, u64>> = vec![FxHashMap::default(); rows.len()];
-    if !rows.is_empty() {
-        let mut sel = vec![NO; m];
-        for (r, &i) in rows.iter().enumerate() {
-            sel[i] = r as u32;
+    // what their files add up to: each file adds to the scope and to the
+    // selected folders above it, found through the nearest one (`near`) and
+    // the next one up (`up`)
+    let mut sel = vec![NO; m];
+    for (r, &i) in rows.iter().enumerate() {
+        sel[i] = r as u32;
+    }
+    let mut near = vec![NO; m];
+    let mut up = vec![NO; rows.len()];
+    for i in 0..m {
+        let above = if parent_ix[i] == NO { NO } else { near[parent_ix[i] as usize] };
+        if sel[i] != NO {
+            up[sel[i] as usize] = above;
+            near[i] = sel[i];
+        } else {
+            near[i] = above;
         }
-        let mut near = vec![NO; m];
-        let mut up = vec![NO; rows.len()];
-        for i in 0..m {
-            let above = if parent_ix[i] == NO { NO } else { near[parent_ix[i] as usize] };
-            if sel[i] != NO {
-                up[sel[i] as usize] = above;
-                near[i] = sel[i];
-            } else {
-                near[i] = above;
+    }
+    // profiles the paths below will show, so file names hide them too
+    if anon.on {
+        for &d in &dirs {
+            let nm = t.name_bytes(d);
+            if nm.eq_ignore_ascii_case(b"users") || nm.eq_ignore_ascii_case(b"home") {
+                for &c in t.children(d).iter().filter(|&&c| t.is_dir(c)) {
+                    anon.path(&t.path(c));
+                }
             }
         }
-        for i in 0..m {
-            if cov[i] || near[i] == NO {
+    }
+    let users = Users::new(anon);
+    let mut whole = FolderAcc::default();
+    let mut accs: Vec<FolderAcc> = rows.iter().map(|_| FolderAcc::default()).collect();
+    let mut buf: Vec<u8> = Vec::with_capacity(64);
+    for i in 0..m {
+        // a scope that is a file has only itself
+        let files = if dir_like(t.node(dirs[i])) { t.children(dirs[i]) } else { &dirs[i..=i] };
+        for &c in files {
+            let nd = t.node(c);
+            if nd.flags & (flags::DELETED | flags::SLACK) != 0 || dir_like(nd) || !counts_as_file(nd) {
                 continue;
             }
-            for &c in t.children(dirs[i]) {
-                let nd = t.node(c);
-                if nd.flags & flags::DELETED != 0 || dir_like(nd) || !counts_as_file(nd) || is_root(c, nd) {
-                    continue;
-                }
-                let (_, e) = kind_ext(t, c, nd);
-                let mut r = near[i];
-                while r != NO {
-                    *ext_rows[r as usize].entry(e).or_default() += nd.alloc;
-                    r = up[r as usize];
-                }
+            name_pattern(t.name(c), &users, &mut buf);
+            buf.make_ascii_lowercase();
+            let mut h = FxHasher::default();
+            h.write(&buf);
+            let pattern = h.finish();
+            whole.add(c, nd, nd.ext, pattern, now);
+            if cov[i] || near[i] == NO || is_root(c, nd) {
+                continue;
+            }
+            let mut r = near[i];
+            while r != NO {
+                accs[r as usize].add(c, nd, nd.ext, pattern, now);
+                r = up[r as usize];
             }
         }
     }
+    let mut seen = FxHashMap::default();
+    let mut describe = |acc: FolderAcc, id: u32| FolderRow {
+        neighbours: neighbours(t, id, lim.neighbours, &users, anon),
+        markers: markers(t, id, &mut seen, anon),
+        ..acc.row(t, id, a, lim, &users, anon)
+    };
+    inv.folder = describe(whole, scope);
+    inv.unmatched = accs.into_iter().zip(&rows).map(|(acc, &i)| describe(acc, dirs[i])).collect();
+    inv.unmatched.sort_by(|x, y| y.bytes.cmp(&x.bytes).then_with(|| x.path.cmp(&y.path)));
     let ext_name = |e: u16| t.exts.get(e as usize).map(|s| &**s).unwrap_or("");
-    let mut unmatched: Vec<FolderRow> = Vec::with_capacity(rows.len());
-    for (r, &i) in rows.iter().enumerate() {
-        let id = dirs[i];
-        let mut ex: Vec<(u16, u64)> = ext_rows[r].iter().map(|(&e, &b)| (e, b)).collect();
-        ex.sort_unstable_by(|x, y| y.1.cmp(&x.1).then_with(|| ext_name(x.0).cmp(ext_name(y.0))));
-        ex.truncate(lim.folder_exts);
-        let within = t.parent(id).and_then(|p| context(t, p, a)).map(|s| anon.path(&s)).unwrap_or_default();
-        unmatched.push(FolderRow {
-            path: anon.path(&t.path(id)),
-            bytes: ub[i],
-            files: uf[i],
-            modified: fmt::date(t.node(id).mtime),
-            within,
-            exts: ex.into_iter().map(|(e, bytes)| ExtBytes { ext: ext_name(e).to_string(), bytes }).collect(),
-        });
-    }
-    unmatched.sort_by(|x, y| y.bytes.cmp(&x.bytes).then_with(|| x.path.cmp(&y.path)));
-    inv.unmatched = unmatched;
 
     // 4. folder names that occur often in unexplained places
     let mut by_name: FxHashMap<u64, NameAcc> = FxHashMap::default();
-    let mut buf: Vec<u8> = Vec::with_capacity(64);
     for i in 1..m {
         let id = dirs[i];
         let nd = t.node(id);
@@ -714,7 +1008,7 @@ pub fn inventory(t: &Tree, scope: u32, a: &Analysis, lim: &Limits, anon: &mut An
                 }
                 _ => ("disk", "wsl-disk", "*.vhdx".to_string(), "virtual disk"),
             };
-            RuleRow { kind, group, rule, label, matches, bytes, largest: anon.path(&t.path(big.1)) }
+            RuleRow { kind, group, rule, label, matches, bytes, largest: place(t, big.1, &users, anon) }
         })
         .collect();
     rules.sort_by(|x, y| y.bytes.cmp(&x.bytes).then_with(|| x.rule.cmp(&y.rule)).then(x.kind.cmp(y.kind)));
@@ -756,7 +1050,7 @@ pub fn inventory(t: &Tree, scope: u32, a: &Analysis, lim: &Limits, anon: &mut An
             files: r.files,
             bytes: r.bytes,
             logical: r.logical,
-            examples: r.top.iter().map(|&(_, id)| anon.path(&t.path(id))).collect(),
+            examples: r.top.iter().map(|&(_, id)| place(t, id, &users, anon)).collect(),
         })
         .collect();
     let by_bytes = |acc: &[ExtAcc]| {
@@ -773,7 +1067,7 @@ pub fn inventory(t: &Tree, scope: u32, a: &Analysis, lim: &Limits, anon: &mut An
         Kind::ALL.into_iter().max_by_key(|&k| (by[k as usize], k == mapped)).unwrap_or(mapped)
     };
     let mut ext_row = |unknown: bool, &(e, x): &(u16, ExtAcc)| ExtRow {
-        ext: ext_name(e).to_string(),
+        ext: users.hide(ext_name(e)),
         kind: format!("{:?}", if unknown { Kind::Other } else { kind_of(e) }),
         files: x.files,
         bytes: x.bytes,
@@ -1053,6 +1347,164 @@ fn starts_with_word(s: &str, name: &[char]) -> Option<usize> {
     end.is_none_or(|(_, c)| !c.is_alphanumeric()).then(|| end.map_or(s.len(), |e| e.0))
 }
 
+/// Whether a user name may start or end between two characters: "sam_1",
+/// "sam2" and "SamBackup" hold the user sam, "samples" does not.
+fn word_edge(before: Option<char>, after: Option<char>) -> bool {
+    let (Some(b), Some(a)) = (before, after) else { return true };
+    if b.is_alphabetic() && a.is_alphabetic() {
+        b.is_lowercase() && a.is_uppercase()
+    } else {
+        !(b.is_numeric() && a.is_numeric())
+    }
+}
+
+/// User names of at least this many characters are replaced inside a longer
+/// word too ("aliceresume").
+const LONG_USER: usize = 5;
+
+/// The user names an `Anon` has learned, to be found inside other names.
+struct Users {
+    /// Lowercase; the index + 1 is the placeholder's number.
+    names: Vec<Vec<char>>,
+    /// Bytes a name can start with.
+    first: [bool; 256],
+}
+
+impl Users {
+    fn new(anon: &Anon) -> Users {
+        let names: Vec<Vec<char>> = if anon.on { anon.users.iter().map(|u| u.chars().collect()).collect() } else { Vec::new() };
+        let mut first = [false; 256];
+        for c in names.iter().filter_map(|n| n.first()) {
+            if c.is_ascii() {
+                first[*c as usize] = true;
+                first[c.to_ascii_uppercase() as usize] = true;
+            }
+            // (some letters outside ASCII are ASCII in lowercase)
+            first[128..].fill(true);
+        }
+        Users { names, first }
+    }
+
+    /// The longest user name at byte `i` of `name`: (index, end).
+    fn at(&self, name: &str, i: usize) -> Option<(usize, usize)> {
+        if !self.first[name.as_bytes()[i] as usize] || !name.is_char_boundary(i) {
+            return None;
+        }
+        let mut best: Option<(usize, usize)> = None;
+        for (u, want) in self.names.iter().enumerate() {
+            let mut left = &want[..];
+            let mut end = i;
+            for c in name[i..].chars() {
+                // a character counts whole: "İ" is two in lowercase
+                let low = c.to_lowercase();
+                let n = low.len();
+                if left.is_empty() || left.len() < n || !low.eq(left[..n].iter().copied()) {
+                    break;
+                }
+                left = &left[n..];
+                end += c.len_utf8();
+            }
+            if !left.is_empty() || best.is_some_and(|b| b.1 >= end) {
+                continue;
+            }
+            let edges = || word_edge(name[..i].chars().next_back(), name[i..].chars().next()) && word_edge(name[..end].chars().next_back(), name[end..].chars().next());
+            if want.len() >= LONG_USER || edges() {
+                best = Some((u, end));
+            }
+        }
+        best
+    }
+
+    /// The name with every user name in it replaced.
+    fn hide(&self, name: &str) -> String {
+        let mut out = String::with_capacity(name.len() + 8);
+        let mut i = 0;
+        while let Some(c) = name[i..].chars().next() {
+            if let Some((u, end)) = self.at(name, i) {
+                out.push_str(&Anon::placeholder(u));
+                i = end;
+            } else {
+                out.push(c);
+                i += c.len_utf8();
+            }
+        }
+        out
+    }
+}
+
+/// A byte of a word: a letter or digit, any part of a character outside ASCII.
+fn wordy(b: u8) -> bool {
+    b.is_ascii_alphanumeric() || b >= 0x80
+}
+
+/// The length of a GUID (8-4-4-4-12 hex digits) at the start of `b`.
+fn guid_len(b: &[u8]) -> Option<usize> {
+    const LEN: usize = 36;
+    let dash = |i: usize| matches!(i, 8 | 13 | 18 | 23);
+    let fits = b.len() >= LEN && b[..LEN].iter().enumerate().all(|(i, &c)| if dash(i) { c == b'-' || c == b'_' } else { c.is_ascii_hexdigit() });
+    (fits && !b.get(LEN).is_some_and(|&c| wordy(c))).then_some(LEN)
+}
+
+/// Whether a word is a long hex string: hex digits, letters and numbers mixed,
+/// eight or more, or six with a letter after a number (`f_00a1b2`, but not `abc123`).
+fn is_hex(w: &[u8]) -> bool {
+    if w.len() < 6 || !w.iter().all(|c| c.is_ascii_hexdigit()) {
+        return false;
+    }
+    let Some(num) = w.iter().position(|c| c.is_ascii_digit()) else { return false };
+    w[num..].iter().any(|c| c.is_ascii_alphabetic()) || (w.len() >= 8 && num > 0)
+}
+
+/// Writes the pattern of a file name to `out`: `<user1>` for a user name,
+/// `<guid>` for a GUID, `#` for a long hex string and for every run of digits,
+/// so a date is `#-#-#`. (A hex string can be all digits, so both look the
+/// same.) The extension of a known file type stays: `mp4`, `7z`.
+fn name_pattern(name: &str, users: &Users, out: &mut Vec<u8>) {
+    out.clear();
+    let b = name.as_bytes();
+    let keep = match kind::ext_range(b) {
+        Some((x, y)) if b[x..y].iter().any(u8::is_ascii_digit) && b[x..y].iter().any(u8::is_ascii_alphabetic) => {
+            if kind::kind_of_ext(&name[x..y].to_ascii_lowercase()) != Kind::Other {
+                x
+            } else {
+                b.len()
+            }
+        }
+        _ => b.len(),
+    };
+    let mut i = 0;
+    while i < keep {
+        if let Some((u, end)) = users.at(name, i) {
+            out.extend_from_slice(Anon::placeholder(u).as_bytes());
+            i = end;
+            continue;
+        }
+        if b[i].is_ascii_hexdigit() && (i == 0 || !wordy(b[i - 1])) {
+            if let Some(n) = guid_len(&b[i..]) {
+                out.extend_from_slice(b"<guid>");
+                i += n;
+                continue;
+            }
+            let end = b[i..].iter().position(|&c| !wordy(c)).map_or(b.len(), |n| i + n);
+            if is_hex(&b[i..end]) {
+                out.push(b'#');
+                i = end;
+                continue;
+            }
+        }
+        if b[i].is_ascii_digit() {
+            out.push(b'#');
+            while i < keep && b[i].is_ascii_digit() {
+                i += 1;
+            }
+            continue;
+        }
+        out.push(b[i]);
+        i += 1;
+    }
+    out.extend_from_slice(&b[i.min(b.len())..]);
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1060,6 +1512,7 @@ mod tests {
     use crate::tree::{TreeBuilder, TreeInfo};
 
     const MB: u64 = 1 << 20;
+    const NOW: u32 = crate::demo::NOW;
 
     fn demo() -> (Tree, Analysis) {
         let (t, env) = crate::demo::build(42);
@@ -1101,7 +1554,7 @@ mod tests {
     #[test]
     fn the_demo_adds_up() {
         let (t, a) = demo();
-        let full = inventory(&t, t.root, &a, &all(), &mut Anon::new(false));
+        let full = inventory(&t, t.root, &a, &all(), NOW, &mut Anon::new(false));
         let kb: u64 = full.kinds.iter().map(|k| k.bytes).sum();
         let eb: u64 = full.extensions.iter().map(|e| e.bytes).sum();
         let kf: u64 = full.kinds.iter().map(|k| k.files).sum();
@@ -1111,7 +1564,7 @@ mod tests {
         assert_eq!(full.extensions.len(), full.extensions_total);
         assert!(full.files > 100_000 && full.dirs > 1000, "{} files, {} dirs", full.files, full.dirs);
 
-        let inv = inventory(&t, t.root, &a, &Limits::default(), &mut Anon::new(false));
+        let inv = inventory(&t, t.root, &a, &Limits::default(), NOW, &mut Anon::new(false));
         assert!(sorted_desc(&inv.kinds.iter().map(|k| k.bytes).collect::<Vec<_>>()));
         assert!(sorted_desc(&inv.extensions.iter().map(|k| k.bytes).collect::<Vec<_>>()));
         assert!(sorted_desc(&inv.unknown_extensions.iter().map(|k| k.bytes).collect::<Vec<_>>()));
@@ -1146,7 +1599,7 @@ mod tests {
     fn unmatched_folders_are_unexplained() {
         let (t, a) = demo();
         let roots = covered_roots(&t, &a);
-        let inv = inventory(&t, t.root, &a, &Limits::default(), &mut Anon::new(false));
+        let inv = inventory(&t, t.root, &a, &Limits::default(), NOW, &mut Anon::new(false));
         assert!(!inv.unmatched.is_empty());
         assert!(sorted_desc(&inv.unmatched.iter().map(|r| r.bytes).collect::<Vec<_>>()));
         for r in &inv.unmatched {
@@ -1171,7 +1624,7 @@ mod tests {
         // the unused space inside the disk is explained
         let vhdx = t.grafts[0].container;
         let slack: u64 = t.children(vhdx).iter().filter(|&&c| t.node(c).flags & flags::SLACK != 0).map(|&c| t.node(c).alloc).sum();
-        let disk = inventory(&t, vhdx, &a, &Limits::default(), &mut Anon::new(false));
+        let disk = inventory(&t, vhdx, &a, &Limits::default(), NOW, &mut Anon::new(false));
         assert!(slack > 0 && disk.unexplained > 0 && disk.unexplained + slack <= disk.bytes, "{} + {slack} of {}", disk.unexplained, disk.bytes);
         assert!(disk.unexplained <= inv.unexplained);
     }
@@ -1199,7 +1652,7 @@ mod tests {
             file(b, lc, "x.bin", 2 * MB);
             file(b, lc, "y.dat", 2 * MB);
         });
-        let inv = inventory(&t, t.root, &a, &Limits::default(), &mut Anon::new(false));
+        let inv = inventory(&t, t.root, &a, &Limits::default(), NOW, &mut Anon::new(false));
         let row = |p: &str| inv.unmatched.iter().find(|r| r.path == p);
         assert_eq!(row("C:\\A").map(|r| r.bytes), Some(20 * MB));
         assert!(row("C:\\B\\C").is_some() && row("C:\\B").is_none(), "{:#?}", inv.unmatched);
@@ -1216,7 +1669,7 @@ mod tests {
         assert_eq!(inv.unexplained, inv.bytes - 50 * MB);
         // a report on the node_modules folder itself
         let nm = t.resolve("proj\\node_modules").unwrap();
-        let inside = inventory(&t, nm, &a, &Limits::default(), &mut Anon::new(false));
+        let inside = inventory(&t, nm, &a, &Limits::default(), NOW, &mut Anon::new(false));
         assert!(inside.known && inside.unexplained == 0 && inside.unmatched.is_empty() && inside.names.is_empty());
         assert!(inside.rules.iter().any(|r| r.group == "node_modules") && inside.insights.iter().any(|i| i.id == "node_modules"));
     }
@@ -1231,7 +1684,7 @@ mod tests {
             file(b, other, "LICENSE", MB);
             file(b, other, "data.qqq", 2 * MB);
         });
-        let inv = inventory(&t, t.root, &a, &Limits::default(), &mut Anon::new(false));
+        let inv = inventory(&t, t.root, &a, &Limits::default(), NOW, &mut Anon::new(false));
         let row = |rows: &[ExtRow], e: &str| rows.iter().find(|r| r.ext == e).map(|r| (r.kind.clone(), r.files, r.bytes));
         // the extension's row has every file, typed as most of its bytes are; the unknown one only the files of no type
         assert_eq!(row(&inv.extensions, ""), Some(("Model".into(), 3, 61 * MB)));
@@ -1256,7 +1709,7 @@ mod tests {
                 file(b, c, "blob", 5 * MB);
             }
         });
-        let inv = inventory(&t, t.root, &a, &Limits::default(), &mut Anon::new(false));
+        let inv = inventory(&t, t.root, &a, &Limits::default(), NOW, &mut Anon::new(false));
         let name = |n: &str| inv.names.iter().find(|r| r.name.eq_ignore_ascii_case(n));
         let c = name("cachey").expect("cachey");
         assert_eq!((c.count, c.bytes, c.files, c.hint), (3, 6 * MB, 3, "cache"));
@@ -1267,7 +1720,7 @@ mod tests {
         assert_eq!(name("stuff").map(|r| (r.bytes, r.hint)), Some((15 * MB, "")));
         assert!(name("pair").is_none() && name("__pycache__").is_none(), "{:#?}", inv.names);
         // cache-like names keep their slots when the list is short
-        let one = inventory(&t, t.root, &a, &Limits { names: 1, ..Default::default() }, &mut Anon::new(false));
+        let one = inventory(&t, t.root, &a, &Limits { names: 1, ..Default::default() }, NOW, &mut Anon::new(false));
         assert_eq!(one.names.len(), 1);
         assert!(!one.names[0].hint.is_empty());
     }
@@ -1276,7 +1729,7 @@ mod tests {
     fn a_folder_inventory_stays_inside() {
         let (t, a) = demo();
         let scope = t.resolve("Users\\sam\\code\\trace2sdk").unwrap();
-        let inv = inventory(&t, scope, &a, &all(), &mut Anon::new(false));
+        let inv = inventory(&t, scope, &a, &all(), NOW, &mut Anon::new(false));
         let base = format!("{}\\", t.path(scope));
         assert_eq!(inv.path, t.path(scope));
         let mut paths: Vec<&str> = Vec::new();
@@ -1339,7 +1792,7 @@ mod tests {
         seeded.seed(&t);
         assert_eq!(seeded.name("sam"), "<user1>");
 
-        let inv = inventory(&t, t.root, &a, &Limits::default(), &mut an);
+        let inv = inventory(&t, t.root, &a, &Limits::default(), NOW, &mut an);
         let json = serde_json::to_string(&inv).unwrap();
         for leak in ["\\\\sam\\\\", "/sam/", "\"sam\"", "\\\\sam\""] {
             let at = json.find(leak).map(|i| &json[i.saturating_sub(200)..(i + 50).min(json.len())]);
@@ -1388,5 +1841,196 @@ mod tests {
         an.learn("J\u{fc}rgen");
         assert_eq!(an.text("\u{130}x J\u{dc}RGEN \u{130}"), format!("\u{130}x {} \u{130}", an.name("j\u{fc}rgen")));
         assert_eq!(Anon::new(false).text("/home/alec"), "/home/alec");
+    }
+
+    fn pattern(name: &str, users: &[&str]) -> String {
+        let mut an = Anon::new(true);
+        for u in users {
+            an.learn(u);
+        }
+        let mut out = Vec::new();
+        name_pattern(name, &Users::new(&an), &mut out);
+        String::from_utf8(out).unwrap()
+    }
+
+    #[test]
+    fn file_names_become_patterns() {
+        for (name, want) in [
+            ("RdClientAutoTrace-20261224-055751.etl", "RdClientAutoTrace-#-#.etl"),
+            ("MSRDCEventProcessor_2.etl", "MSRDCEventProcessor_#.etl"),
+            ("backup 2026-12-24.zip", "backup #-#-#.zip"),
+            ("{3F2504E0-4F89-11D3-9A0C-0305E82C3301}.tmp", "{<guid>}.tmp"),
+            ("sha256-9f86d081884c7d65", "sha#-#"),
+            ("f_00a1b2", "f_#"),
+            ("f_001234", "f_#"),
+            // words and short names stay
+            ("facade.txt", "facade.txt"),
+            ("abc123.txt", "abc#.txt"),
+            ("feedback_added.md", "feedback_added.md"),
+            // the extension of a known type stays, a counter in its place does not
+            ("clip 12.mp4", "clip #.mp4"),
+            ("disc.7z", "disc.7z"),
+            ("disc.7z.001", "disc.#z.#"),
+            ("disc.r07", "disc.r#"),
+            (".5", ".#"),
+            ("Übung 7 ✓.pdf", "Übung # ✓.pdf"),
+            ("é1é.x2", "é#é.x#"),
+            ("", ""),
+        ] {
+            assert_eq!(pattern(name, &[]), want, "{name}");
+        }
+    }
+
+    #[test]
+    fn user_names_inside_file_names_are_replaced() {
+        let users = ["sam", "samuel", "Jürgen", "kim2", "alice"];
+        for (name, want) in [
+            ("sam_notes_1.txt", "<user1>_notes_#.txt"),
+            ("Backup-SAM-2024.zip", "Backup-<user1>-#.zip"),
+            ("SamBackup.zip", "<user1>Backup.zip"),
+            ("mySam.zip", "my<user1>.zip"),
+            ("sam2.log", "<user1>#.log"),
+            ("samuel.log", "<user2>.log"),
+            ("samples.txt", "samples.txt"),
+            ("flotsam.txt", "flotsam.txt"),
+            ("JÜRGEN 3.doc", "<user3> #.doc"),
+            // a digit of the name is no counter
+            ("kim2_4.log", "<user4>_#.log"),
+            ("kim25.log", "kim#.log"),
+            // long names inside words too
+            ("aliceresume.pdf", "<user5>resume.pdf"),
+            ("1.sam", "#.<user1>"),
+        ] {
+            assert_eq!(pattern(name, &users), want, "{name}");
+        }
+        assert_eq!(pattern("Ali\u{212A}e.txt", &["alike"]), "<user1>.txt", "a letter with an ASCII lowercase form");
+        // "İ" is two characters in lowercase: no match of nothing, no half a character
+        assert_eq!(pattern("İ.txt", &["i"]), "İ.txt");
+        assert_eq!(pattern("alİ.txt", &["ali"]), "alİ.txt");
+        assert_eq!(pattern("İ.txt", &["İ"]), "<user1>.txt");
+
+        // an extension is part of the name, also where only it is listed
+        let (t, a) = synthetic(|b, r| {
+            let d = mkdirs(b, r, "odd");
+            b.push(d, "backup.sam", flags::HIDDEN, 5 * MB, 5 * MB, NOW);
+        });
+        let mut an = Anon::new(true);
+        an.learn("sam");
+        let inv = inventory(&t, t.root, &a, &Limits::default(), NOW, &mut an);
+        assert!(!serde_json::to_string(&inv).unwrap().contains("sam"));
+        assert_eq!((inv.extensions[0].ext.as_str(), inv.unmatched[0].exts[0].ext.as_str()), ("<user1>", "<user1>"));
+
+        let mut off = Anon::new(false);
+        off.learn("sam");
+        assert_eq!(Users::new(&off).hide("sam_1"), "sam_1");
+    }
+
+    /// Issue #26: a flat folder of traces inside Temp, which a rule explains.
+    #[test]
+    fn a_flat_folder_in_a_known_place_is_described() {
+        const DAY: u32 = 1440;
+        let (t, a) = synthetic(|b, r| {
+            let temp = mkdirs(b, r, "Users\\me\\AppData\\Local\\Temp");
+            let d = mkdirs(b, temp, "DiagOutputDir");
+            for i in 0..208u32 {
+                let age = if i < 5 { 2 } else { 20 };
+                b.push(d, &format!("RdClientAutoTrace-202612{:02}-{:06}.etl", i % 28 + 1, i * 37), 0, 10 * MB + i as u64, 10 * MB, NOW - age * DAY);
+            }
+            for i in 0..3 {
+                b.push(d, &format!("MSRDCEventProcessor_{i}.etl"), 0, 100, 0, NOW - 400 * DAY);
+            }
+            b.push(d, "divorce papers.pdf", flags::HIDDEN | flags::READONLY, 5 * MB, 5 * MB, 0);
+            b.push(d, "salary me 1.pdf", 0, MB, MB, NOW - 100 * DAY);
+            b.push(d, "salary me 2.pdf", 0, MB, MB, NOW - 200 * DAY);
+            for (n, sz) in [("me-cache", 9), ("Other", 20)] {
+                let o = mkdirs(b, temp, n);
+                file(b, o, "x.bin", sz * MB);
+            }
+        });
+        let scope = t.resolve("Users\\me\\AppData\\Local\\Temp\\DiagOutputDir").unwrap();
+        let mut an = Anon::new(true);
+        an.learn("me");
+        let inv = inventory(&t, scope, &a, &Limits::default(), NOW, &mut an);
+        assert!(inv.known && inv.unexplained == 0 && inv.unmatched.is_empty());
+        let f = &inv.folder;
+        assert_eq!((f.files, f.bytes, f.path.as_str()), (inv.files, inv.bytes, "C:\\Users\\<user1>\\AppData\\Local\\Temp\\DiagOutputDir"));
+        let rows: Vec<_> = f.patterns.iter().map(|p| (p.name.as_str(), p.files, p.bytes, p.min, p.max)).collect();
+        assert_eq!(rows, [("RdClientAutoTrace-#-#.etl", 208, 2080 * MB, 10 * MB, 10 * MB + 207), ("MSRDCEventProcessor_#.etl", 3, 0, 100, 100)]);
+        assert_eq!((f.patterns_more, f.patterns_rare), (None, Some(LeftOut { patterns: 2, files: 3, bytes: 7 * MB })));
+        let ages: Vec<_> = f.ages.iter().map(|x| (x.age, x.files, x.bytes)).collect();
+        assert_eq!(ages, [("<7d", 5, 50 * MB), ("<30d", 203, 2030 * MB), ("<6mo", 1, MB), ("<1y", 1, MB), ("older", 3, 0), ("unknown", 1, 5 * MB)]);
+        assert_eq!((f.oldest.clone(), f.newest.clone()), (fmt::date(NOW - 400 * DAY), fmt::date(NOW - 2 * DAY)));
+        assert_eq!(f.sizes, Some(Sizes { min: 100, median: 10 * MB + 100, max: 10 * MB + 207 }));
+        // next to it, by size
+        assert_eq!(f.neighbours, ["Other", "<user1>-cache"]);
+        // no name of one or two files anywhere, also not as the example of a flag
+        let json = serde_json::to_string(&inv).unwrap();
+        assert!(!json.contains("divorce") && !json.contains("salary"), "{json}");
+        let hidden = inv.flags.iter().find(|r| r.flag == "hidden").unwrap();
+        assert_eq!(hidden.examples, [format!("{}\\*.pdf", f.path)]);
+    }
+
+    #[test]
+    fn age_groups_end_where_they_say() {
+        let (t, a) = synthetic(|b, r| {
+            let d = mkdirs(b, r, "ages");
+            for (i, days) in [0, 6, 7, 29, 30, 182, 183, 364, 365, 9000].into_iter().enumerate() {
+                b.push(d, &format!("f{i}.dat"), 0, 1, 1, NOW - days * 1440);
+            }
+            // a clock that runs ahead
+            b.push(d, "f10.dat", 0, 1, 1, NOW + 5000);
+        });
+        let inv = inventory(&t, t.resolve("ages").unwrap(), &a, &Limits::default(), NOW, &mut Anon::new(false));
+        let ages: Vec<_> = inv.folder.ages.iter().map(|x| (x.age, x.files)).collect();
+        assert_eq!(ages, [("<7d", 3), ("<30d", 2), ("<6mo", 2), ("<1y", 2), ("older", 2)]);
+    }
+
+    #[test]
+    fn markers_name_the_project_around() {
+        let (t, a) = synthetic(|b, r| {
+            file(b, r, "package.json", 10);
+            let g = mkdirs(b, r, "games\\Secret");
+            file(b, g, "SecretGame.uproject", 10);
+            let s = mkdirs(b, g, "Stuff\\Deep");
+            file(b, s, "a.bin", 5 * MB);
+            let me = mkdirs(b, r, "Users\\me");
+            file(b, me, "package.json", 10);
+            let o = mkdirs(b, me, "odd");
+            file(b, o, "b.bin", 4 * MB);
+        });
+        let inv = inventory(&t, t.root, &a, &Limits::default(), NOW, &mut Anon::new(false));
+        let row = |p: &str| inv.unmatched.iter().find(|r| r.path == p).unwrap_or_else(|| panic!("{p}: {:#?}", inv.unmatched));
+        assert_eq!(row("C:\\games\\Secret\\Stuff\\Deep").markers, Some(Markers { path: "C:\\games\\Secret".into(), files: vec!["*.uproject"] }));
+        // a stray file in the profile or the drive says nothing about the folders below
+        assert_eq!(row("C:\\Users\\me\\odd").markers, None);
+        assert!(!serde_json::to_string(&inv).unwrap().contains("SecretGame"));
+    }
+
+    #[test]
+    fn described_folders_add_up() {
+        let (t, a) = demo();
+        let mut an = Anon::new(true);
+        an.learn("sam");
+        an.seed(&t);
+        let lim = Limits::default();
+        let inv = inventory(&t, t.root, &a, &lim, NOW, &mut an);
+        let slack: Vec<u64> = t.nodes.iter().filter(|n| n.flags & flags::SLACK != 0).map(|n| n.alloc).collect();
+        assert_eq!((inv.folder.files + slack.len() as u64, inv.folder.bytes + slack.iter().sum::<u64>()), (inv.files, inv.bytes));
+        for f in std::iter::once(&inv.folder).chain(&inv.unmatched) {
+            assert_eq!(f.ages.iter().fold((0, 0), |s, x| (s.0 + x.files, s.1 + x.bytes)), (f.files, f.bytes), "{}", f.path);
+            let left = [f.patterns_more, f.patterns_rare].into_iter().flatten().fold((0, 0), |s, x| (s.0 + x.files, s.1 + x.bytes));
+            assert_eq!(f.patterns.iter().fold(left, |s, x| (s.0 + x.files, s.1 + x.bytes)), (f.files, f.bytes), "{}", f.path);
+            assert!(f.patterns.len() <= lim.patterns && f.patterns.iter().all(|p| p.files >= 3 && p.min <= p.max));
+            assert!(sorted_desc(&f.patterns.iter().map(|p| p.bytes).collect::<Vec<_>>()));
+            assert!(f.neighbours.len() <= lim.neighbours);
+            let s = f.sizes.expect("files");
+            assert!(s.min <= s.median && s.median <= s.max);
+        }
+        // no path ends in the name of a file
+        let inv = inventory(&t, t.root, &a, &lim, NOW, &mut Anon::new(false));
+        let paths = inv.flags.iter().flat_map(|f| &f.examples).chain(inv.rules.iter().map(|r| &r.largest));
+        for p in paths {
+            assert!(t.resolve(p).map_or(p.contains('*'), |id| t.is_dir(id)), "{p}");
+        }
     }
 }
