@@ -87,6 +87,8 @@ pub enum Act {
     Delete(usize, Vec<u32>, bool),
     ScanFolder,
     ScanPath(String),
+    /// A place a start of Strata sent here (Explorer's menu, the command line).
+    ScanSent(String),
     CloseVolume(usize),
     RestartAdmin,
     /// Leave search mode, keeping the selection (Enter on a result).
@@ -99,10 +101,15 @@ pub enum Act {
     Report(crate::report::ReportScope),
 }
 
+#[derive(Default)]
 pub struct Opts {
     pub demo: bool,
     pub scan_paths: Vec<String>,
     pub no_autoscan: bool,
+    /// The listening side of the single instance, when this process is it.
+    pub instance: Option<crate::instance::Instance>,
+    /// The flags this process was started with, for a restart as administrator.
+    pub flags: Vec<String>,
 }
 
 pub struct StrataApp {
@@ -173,7 +180,19 @@ pub struct StrataApp {
     /// Places a cleanup's commands work on, offered for a rescan in the status
     /// bar once its dialog is closed: (volume, path).
     pub(crate) rescan_offer: Vec<(usize, String)>,
+    /// Starts hand the places they were asked to scan to this instance through it.
+    pub(crate) instance: Option<crate::instance::Instance>,
+    flags: Vec<String>,
+    /// Explorer's menu entry as the registry has it, read while Settings are open.
+    pub(crate) shell_menu: Option<strata_core::launch::MenuState>,
+    /// Folder tabs waiting for the scan of their drive, to be taken from its
+    /// tree: (folder, drive).
+    pub(crate) on_drive: Vec<(usize, usize)>,
 }
+
+/// Scans that start by themselves run this many at a time; several folders
+/// sent from Explorer at once would otherwise all walk the disk together.
+const SCANS_AT_ONCE: usize = 3;
 
 /// Limits of "Expand all within", so a click on a drive root stays quick.
 const EXPAND_MAX_DIRS: usize = 5_000;
@@ -266,7 +285,14 @@ impl StrataApp {
             report_busy: false,
             rescan_seq: 0,
             rescan_offer: Vec::new(),
+            instance: opts.instance,
+            flags: opts.flags,
+            shell_menu: None,
+            on_drive: Vec::new(),
         };
+        if let Some(i) = &app.instance {
+            i.attach(&ctx);
+        }
         if let Some(h) = app.hwnd {
             platform::set_dark_titlebar(h, dark);
         }
@@ -296,23 +322,21 @@ impl StrataApp {
             if let Some(i) = app.vols.iter().position(|v| v.name.eq_ignore_ascii_case(&sys)) {
                 app.cur = i;
             }
+            // a drive named on the command line is its tab, a folder gets one
+            let mut asked: Vec<usize> = Vec::new();
             for p in &opts.scan_paths {
-                // "C:\\Data\\" and "C:\\Data" are one folder (one tab, one history)
-                let p = &normalize_folder(p);
-                if !std::path::Path::new(p).is_dir() {
-                    app.toast(format!("Folder not found: {p}"), false);
-                    continue;
+                if let Some(i) = app.open_tab(p) {
+                    asked.retain(|&a| a != i);
+                    asked.push(i);
+                    app.cur = i;
                 }
-                let label = p.trim_end_matches(['\\', '/']).rsplit(['\\', '/']).next().unwrap_or(p).to_string();
-                app.vols.push(Volume::new(label, p.clone(), None, VolKind::Folder, p.clone()));
-                app.cur = app.vols.len() - 1;
             }
             // the drive on screen first; other fixed drives one after another,
             // so they don't compete with it for the disk and the CPU
-            // a folder given on the command line is all that gets scanned
+            // what is named on the command line is all that gets scanned
             let autoscan = app.settings.scan_on_start && !opts.no_autoscan && opts.scan_paths.is_empty();
             let first = app.cur;
-            if autoscan || app.vols.get(first).is_some_and(|v| v.kind == VolKind::Folder) {
+            if autoscan || asked.contains(&first) {
                 app.start_scan(first);
             }
             for i in 0..app.vols.len() {
@@ -320,7 +344,7 @@ impl StrataApp {
                     continue;
                 }
                 let fixed = app.vols[i].drive.as_ref().map(|d| d.kind == DriveKind::Fixed).unwrap_or(true);
-                if (autoscan && fixed) || app.vols[i].kind == VolKind::Folder {
+                if (autoscan && fixed) || asked.contains(&i) {
                     app.scan_queue.push(i);
                 }
             }
@@ -437,10 +461,125 @@ impl StrataApp {
     // ------------------------------------------------------------------
     // Jobs
 
+    /// Scans volume `i`. A folder on a drive scanned already is taken from
+    /// the drive's tree; when the drive can be read from its MFT (NTFS, with
+    /// administrator rights) the drive is scanned and the folder taken from
+    /// it, which is faster than walking the folder.
     pub(crate) fn start_scan(&mut self, i: usize) {
         if self.vols[i].scan.busy() || self.vols[i].kind == VolKind::Demo {
             return;
         }
+        if let Some(d) = self.drive_of(i) {
+            // a rescan of the folder (F5) wants it as it is now
+            if self.vols[d].tree.is_some() && self.vols[i].tree.is_none() {
+                self.take_from_drive(i, d, false);
+                return;
+            }
+            if self.reads_mft(d) {
+                self.wait_for_drive(i, d);
+                return;
+            }
+        }
+        self.spawn_scan(i);
+    }
+
+    /// The drive tab that holds folder tab `i`.
+    fn drive_of(&self, i: usize) -> Option<usize> {
+        let v = &self.vols[i];
+        if v.kind != VolKind::Folder {
+            return None;
+        }
+        let path = v.root_path.as_str();
+        self.vols.iter().position(|d| {
+            let root = d.root_path.trim_end_matches(['\\', '/']);
+            d.kind == VolKind::Drive
+                && d.drive.is_some()
+                && !root.is_empty()
+                && path.get(..root.len()).is_some_and(|h| h.eq_ignore_ascii_case(root))
+                && path[root.len()..].starts_with(['\\', '/'])
+        })
+    }
+
+    /// Whether a scan of drive tab `d` reads its MFT (see `platform::scan_drive`).
+    fn reads_mft(&self, d: usize) -> bool {
+        cfg!(windows) && self.elevated && self.vols[d].drive.as_ref().is_some_and(|dr| dr.fs.eq_ignore_ascii_case("NTFS") && dr.kind != DriveKind::Network)
+    }
+
+    /// Folder tab `i` waits for a scan of drive tab `d`, started now unless
+    /// one runs, and shows its progress.
+    fn wait_for_drive(&mut self, i: usize, d: usize) {
+        self.scan_queue.retain(|&q| q != i);
+        if !self.vols[d].scan.busy() {
+            self.spawn_scan(d);
+        }
+        let ScanState::Scanning { prog, .. } = &self.vols[d].scan else {
+            self.spawn_scan(i);
+            return;
+        };
+        self.vols[i].scan = ScanState::Scanning { prog: prog.clone(), started: Instant::now() };
+        self.on_drive.retain(|w| w.0 != i);
+        self.on_drive.push((i, d));
+    }
+
+    /// Folder tab `i` no longer waits for its drive. False if it did not.
+    fn stop_waiting(&mut self, i: usize) -> bool {
+        let before = self.on_drive.len();
+        self.on_drive.retain(|w| w.0 != i);
+        if self.on_drive.len() == before {
+            return false;
+        }
+        self.vols[i].scan = if self.vols[i].tree.is_some() { ScanState::Done } else { ScanState::Idle };
+        true
+    }
+
+    /// Folder tab `i` gets its part of drive tab `d`'s tree. `fresh`: the
+    /// drive was scanned for it; a folder the tree does not have is then
+    /// walked, otherwise the drive is scanned again when that is fast.
+    fn take_from_drive(&mut self, i: usize, d: usize, fresh: bool) {
+        let Some(t) = self.vols[d].tree.clone() else {
+            return self.spawn_scan(i);
+        };
+        let path = self.vols[i].root_path.clone();
+        let Some(n) = t.resolve(&path).filter(|&n| t.is_dir(n) && n != t.root) else {
+            self.vols[i].scan = ScanState::Idle;
+            return if !fresh && self.reads_mft(d) { self.wait_for_drive(i, d) } else { self.spawn_scan(i) };
+        };
+        self.scan_queue.retain(|&q| q != i);
+        // waiting for the drive counts in the time the scan took
+        let started = match &self.vols[i].scan {
+            ScanState::Scanning { started, .. } => *started,
+            _ => Instant::now(),
+        };
+        self.vols[i].scan = ScanState::Scanning { prog: Arc::new(Progress::default()), started };
+        let name = self.vols[i].name.clone();
+        let tx = self.tx.clone();
+        let ctx = self.ctx.clone();
+        std::thread::Builder::new()
+            .name(format!("scan-{i}"))
+            .spawn(move || {
+                let info = strata_core::tree::TreeInfo {
+                    label: name.clone(),
+                    root_path: path,
+                    fs: t.info.fs.clone(),
+                    method: t.info.method,
+                    scanned_at: t.info.scanned_at,
+                    linux: t.info.linux,
+                    ..Default::default()
+                };
+                let mut sub = t.subtree(n, &name, info);
+                sub.info.scan_ms = started.elapsed().as_millis() as u64;
+                let _ = tx.send(Msg::Scanned(i, Ok(sub)));
+                ctx.request_repaint();
+            })
+            .ok();
+    }
+
+    /// Scans volume `i` itself: a drive as `platform::scan_drive` does, a folder walked.
+    fn spawn_scan(&mut self, i: usize) {
+        if self.vols[i].scan.busy() || self.vols[i].kind == VolKind::Demo {
+            return;
+        }
+        self.scan_queue.retain(|&q| q != i);
         let prog = Arc::new(Progress::default());
         self.vols[i].scan = ScanState::Scanning { prog: prog.clone(), started: Instant::now() };
         let tx = self.tx.clone();
@@ -913,13 +1052,16 @@ impl StrataApp {
         while let Ok(m) = self.rx.try_recv() {
             match m {
                 Msg::Scanned(i, r) => {
-                    // next queued volume
-                    if !self.scan_queue.is_empty() {
+                    // next queued volume (one that was closed meanwhile is not scanned)
+                    while !self.scan_queue.is_empty() {
                         let next = self.scan_queue.remove(0);
-                        if self.vols[next].tree.is_none() {
+                        if self.vols[next].tree.is_none() && !self.vols[next].hidden {
                             self.start_scan(next);
+                            break;
                         }
                     }
+                    let ok = r.is_ok();
+                    let cancelled = r.as_ref().err().is_some_and(|e| e == "cancelled");
                     match r {
                         Ok(t) => {
                             let ms = t.info.scan_ms;
@@ -937,6 +1079,23 @@ impl StrataApp {
                         Err(e) => {
                             self.vols[i].scan = ScanState::Failed(e);
                             self.settle(i);
+                        }
+                    }
+                    // folders waiting for this drive: taken from its tree, walked if it failed
+                    let waiting: Vec<usize> = self.on_drive.iter().filter(|w| w.1 == i).map(|w| w.0).collect();
+                    self.on_drive.retain(|w| w.1 != i);
+                    for f in waiting {
+                        if self.vols[f].hidden {
+                            continue;
+                        }
+                        if ok {
+                            self.take_from_drive(f, i, true);
+                        } else if cancelled {
+                            self.vols[f].scan = if self.vols[f].tree.is_some() { ScanState::Done } else { ScanState::Idle };
+                            self.settle(f);
+                        } else {
+                            self.vols[f].scan = ScanState::Idle;
+                            self.spawn_scan(f);
                         }
                     }
                 }
@@ -1072,7 +1231,7 @@ impl StrataApp {
                         self.run_analysis(i);
                     }
                 }
-                Msg::Picked(p) => self.scan_path(p),
+                Msg::Picked(p) => self.scan_path(p, true),
                 // only the latest walk asked for: an older one finishing late would show another folder
                 Msg::TypeStats(key, kinds, exts) => {
                     if self.types_pending == Some(key) {
@@ -1500,7 +1659,10 @@ impl StrataApp {
                 Act::RescanItems(i, paths) => self.rescan_items(i, paths),
                 Act::CancelRescan(i) => self.cancel_rescan(i),
                 Act::Cancel(i) => {
-                    if let ScanState::Scanning { prog, .. } = &self.vols[i].scan {
+                    // a folder waiting for its drive lets the drive's scan go on
+                    if self.stop_waiting(i) {
+                        self.toast(format!("Scan of {} cancelled", self.vols[i].name), false);
+                    } else if let ScanState::Scanning { prog, .. } = &self.vols[i].scan {
                         prog.cancel.store(true, Ordering::Relaxed);
                     }
                 }
@@ -1559,10 +1721,13 @@ impl StrataApp {
                     Err(e) => self.toast(e, false),
                 },
                 Act::ScanFolder => self.pick_folder(),
-                Act::ScanPath(p) => self.scan_path(p),
+                Act::ScanPath(p) => self.scan_path(p, true),
+                Act::ScanSent(p) => self.scan_path(p, false),
                 Act::CloseVolume(i) => {
                     if self.vols[i].kind != VolKind::Drive || self.vols.iter().filter(|v| !v.hidden).count() > 1 {
-                        if let ScanState::Scanning { prog, .. } = &self.vols[i].scan {
+                        if self.stop_waiting(i) {
+                            // the drive's scan goes on
+                        } else if let ScanState::Scanning { prog, .. } = &self.vols[i].scan {
                             prog.cancel.store(true, std::sync::atomic::Ordering::Relaxed);
                         }
                         // ticks wait by path for the folder to be opened again
@@ -1589,7 +1754,7 @@ impl StrataApp {
                     }
                 }
                 Act::RestartAdmin => {
-                    if platform::relaunch_elevated() {
+                    if self.restart_elevated() {
                         self.settings.admin_declined = false;
                         self.settings.save();
                         self.ctx.send_viewport_cmd(egui::ViewportCommand::Close);
@@ -1628,26 +1793,87 @@ impl StrataApp {
         }
     }
 
-    /// Scans a folder as its own volume tab (reusing the tab if it is open).
-    fn scan_path(&mut self, p: String) {
-        let p = normalize_folder(&p);
+    /// The tab of a drive or folder, opened if it has none: a drive's own tab
+    /// for its root, a folder tab otherwise. None (and a toast) for anything else.
+    fn open_tab(&mut self, p: &str) -> Option<usize> {
+        // "C:\\Data\\" and "C:\\Data" are one folder (one tab, one history)
+        let p = normalize_folder(p);
         if !std::path::Path::new(&p).is_dir() {
             self.toast(format!("Folder not found: {p}"), false);
-            return;
+            return None;
         }
         if let Some(i) = self.vols.iter().position(|v| v.root_path.trim_end_matches(['\\', '/']).eq_ignore_ascii_case(p.trim_end_matches(['\\', '/']))) {
             self.vols[i].hidden = false;
-            self.cur = i;
-            if !self.vols[i].scan.busy() {
-                self.start_scan(i);
-            }
-            return;
+            return Some(i);
         }
         let label = p.trim_end_matches(['\\', '/']).rsplit(['\\', '/']).next().unwrap_or(&p).to_string();
         self.vols.push(Volume::new(label, p.clone(), None, VolKind::Folder, p));
-        let i = self.vols.len() - 1;
+        Some(self.vols.len() - 1)
+    }
+
+    /// Shows the tab of a drive or folder and scans it. `now`: the user is
+    /// here and picked it; otherwise it waits while enough other scans run.
+    fn scan_path(&mut self, p: String, now: bool) {
+        let Some(i) = self.open_tab(&p) else {
+            return;
+        };
         self.cur = i;
-        self.start_scan(i);
+        if self.vols[i].scan.busy() {
+            return;
+        }
+        let running = self.vols.iter().filter(|v| v.scan.busy()).count();
+        if now || running < SCANS_AT_ONCE {
+            self.start_scan(i);
+        } else if self.vols[i].tree.is_none() && !self.scan_queue.contains(&i) {
+            self.scan_queue.push(i);
+        }
+    }
+
+    /// What starts of Strata handed to this instance: their places become
+    /// tabs, and the window comes to the front.
+    fn take_handed(&mut self, ctx: &egui::Context) {
+        let Some(inst) = &self.instance else {
+            return;
+        };
+        let reqs = inst.take();
+        if reqs.is_empty() {
+            return;
+        }
+        for it in reqs.iter().flat_map(|r| &r.items) {
+            self.acts.push(Act::ScanSent(crate::instance::place(it)));
+        }
+        if ctx.input(|i| i.viewport().minimized) == Some(true) {
+            ctx.send_viewport_cmd(egui::ViewportCommand::Minimized(false));
+        }
+        ctx.send_viewport_cmd(egui::ViewportCommand::Focus);
+    }
+
+    /// The arguments of a copy that takes over from this one: its flags, and
+    /// the tabs that are scanned or being scanned, the one on screen last
+    /// (the last named is the one shown).
+    fn takeover_args(&self) -> Vec<String> {
+        let own = ["--elevated", "--takeover", "--no-elevate"];
+        let mut a: Vec<String> = self.flags.iter().filter(|f| !own.contains(&f.as_str()) && !f.starts_with("--for=")).cloned().collect();
+        let open = |i: &usize| {
+            let v = &self.vols[*i];
+            !v.hidden && v.kind != VolKind::Demo && (v.tree.is_some() || v.scan.busy())
+        };
+        let cur = self.cur;
+        // the copy has administrator rights, and with them none of this user's mapped drive letters
+        let place = |i: usize| platform::share_path(&self.vols[i].root_path).unwrap_or_else(|| self.vols[i].root_path.clone());
+        a.extend((0..self.vols.len()).filter(|i| *i != cur).chain([cur]).filter(open).map(place));
+        a
+    }
+
+    /// Starts an elevated copy that takes this one's place. False if the
+    /// user refused.
+    fn restart_elevated(&mut self) -> bool {
+        let args = self.takeover_args();
+        match &mut self.instance {
+            Some(inst) => inst.restart_elevated(&args),
+            // on its own: the copy is on its own too, or becomes the instance
+            None => platform::relaunch_elevated(&[args, vec!["--elevated".into()]].concat()).is_some(),
+        }
     }
 
     pub(crate) fn plan_for_nodes(&self, vi: usize, nodes: &[u32], permanent: bool) -> Result<CleanPlan, String> {
@@ -2048,15 +2274,21 @@ impl StrataApp {
         let t_now = ui.input(|i| i.time);
         let limit = rect.max.x - (240.0 + 3.0 * 34.0 + 30.0) - 40.0;
         let mut overflow: Vec<(String, Act)> = Vec::new();
+        let chip = |ui: &Ui, v: &Volume| {
+            let name = if v.kind == VolKind::Drive { format!("{}  {}", v.name, v.title) } else { v.title.clone() };
+            let tw = ui.fonts_mut(|f| f.layout_no_wrap(name.clone(), font_semi(12.5), Color32::PLACEHOLDER).size().x);
+            (name, (tw + 64.0).clamp(120.0, 200.0))
+        };
+        // the tab on screen always shows: the ones before it leave it room
+        let cur_w = self.vols.get(self.cur).map(|v| chip(ui, v).1 + 6.0).unwrap_or(0.0);
         for i in 0..self.vols.len() {
             if self.vols[i].hidden {
                 continue;
             }
             let v = &self.vols[i];
-            let name = if v.kind == VolKind::Drive { format!("{}  {}", v.name, v.title) } else { v.title.clone() };
-            let tw = ui.fonts_mut(|f| f.layout_no_wrap(name.clone(), font_semi(12.5), Color32::PLACEHOLDER).size().x);
-            let chip_w = (tw + 64.0).clamp(120.0, 200.0);
-            if x + chip_w > limit && i != self.cur {
+            let (name, chip_w) = chip(ui, v);
+            let room = if i < self.cur { cur_w } else { 0.0 };
+            if x + chip_w + room > limit && i != self.cur {
                 overflow.push((name, Act::SetVolume(i)));
                 continue;
             }
@@ -2761,6 +2993,12 @@ fn xxhash_rust_lite(b: &[u8]) -> u64 {
 }
 
 impl eframe::App for StrataApp {
+    /// Runs before each `ui`, and alone while the window is minimized: a
+    /// start that hands places over brings the window back.
+    fn logic(&mut self, ctx: &egui::Context, _frame: &mut eframe::Frame) {
+        self.take_handed(ctx);
+    }
+
     fn ui(&mut self, ui: &mut Ui, _frame: &mut eframe::Frame) {
         let ctx = ui.ctx().clone();
         self.hover_node = None;
@@ -2907,9 +3145,108 @@ mod tests {
     }
 
     #[test]
+    fn places_other_starts_send_wait_while_enough_scans_run() {
+        let cc = eframe::CreationContext::_new_kittest(egui::Context::default());
+        let mut app = StrataApp::new(&cc, Opts { demo: true, no_autoscan: true, ..Default::default() });
+        let dir = std::env::temp_dir().join(format!("strata-queue-{}", std::process::id()));
+        let sub = |n: &str| {
+            let d = dir.join(n);
+            std::fs::create_dir_all(&d).unwrap();
+            d.to_string_lossy().into_owned()
+        };
+        // as many scans as start by themselves are running (nothing will answer for them)
+        let mut running = Vec::new();
+        for n in ["a", "b", "c"] {
+            let i = app.open_tab(&sub(n)).unwrap();
+            app.vols[i].scan = ScanState::Scanning { prog: Arc::new(Progress::default()), started: Instant::now() };
+            running.push(i);
+        }
+        assert_eq!(running.len(), SCANS_AT_ONCE);
+        // a place sent now gets its tab, shown, and a turn
+        let d = sub("d");
+        app.scan_path(d.clone(), false);
+        let i = app.cur;
+        assert!(app.vols[i].root_path.eq_ignore_ascii_case(&d) && app.vols[i].kind == VolKind::Folder);
+        assert!(!app.vols[i].scan.busy());
+        assert_eq!(app.scan_queue, vec![i]);
+        // sent again, with or without its last backslash: the same tab, one turn
+        app.scan_path(format!("{d}\\"), false);
+        assert_eq!((app.cur, &app.scan_queue), (i, &vec![i]));
+        // one of the scans ends: its turn has come
+        app.tx.send(Msg::Scanned(running[0], Err("cancelled".into()))).unwrap();
+        app.process_msgs();
+        assert!(app.vols[i].scan.busy() && app.scan_queue.is_empty());
+        // a folder the user dropped or picked is scanned at once, whatever runs
+        app.scan_path(sub("e"), true);
+        assert!(app.vols[app.cur].scan.busy() && app.scan_queue.is_empty());
+        // what is not a folder gets no tab
+        let tabs = app.vols.len();
+        app.scan_path(dir.join("missing").to_string_lossy().into_owned(), false);
+        assert_eq!(app.vols.len(), tabs);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn a_folder_on_a_scanned_drive_is_taken_from_its_tree() {
+        use strata_core::tree::{TreeBuilder, TreeInfo, NONE};
+        let cc = eframe::CreationContext::_new_kittest(egui::Context::default());
+        let mut app = StrataApp::new(&cc, Opts { demo: true, no_autoscan: true, ..Default::default() });
+        let drive_tree = |big: u64| {
+            let mut b = TreeBuilder::new(true);
+            let root = b.push(NONE, "X:", flags::DIR | flags::FS_ROOT, 0, 0, 0);
+            b.root = root;
+            let data = b.push(root, "Data", flags::DIR, 0, 0, 0);
+            b.push(data, "big.iso", 0, big, big, 0);
+            b.push(root, "other.bin", 0, 7, 4096, 0);
+            b.finalize(TreeInfo { root_path: "X:\\".into(), fs: "NTFS".into(), method: strata_core::tree::ScanMethod::Mft, ..Default::default() })
+        };
+        let dr = platform::Drive { letter: 'X', root: "X:\\".into(), label: String::new(), fs: "NTFS".into(), total: 0, free: 0, kind: DriveKind::Fixed, serial: 0 };
+        app.vols.push(Volume::new("X:".into(), "Local Disk".into(), Some(dr), VolKind::Drive, "X:\\".into()));
+        let d = app.vols.len() - 1;
+        app.install_tree(d, drive_tree(1 << 20), false);
+        // as Explorer writes it, in another case
+        app.vols.push(Volume::new("data".into(), "x:\\data".into(), None, VolKind::Folder, "x:\\data".into()));
+        let f = app.vols.len() - 1;
+        // what arrives for the folder tab is handled, the demo's own messages are not
+        let take = |app: &mut StrataApp| loop {
+            match app.rx.recv_timeout(std::time::Duration::from_secs(60)) {
+                Ok(Msg::Scanned(i, r)) if i == f => {
+                    app.tx.send(Msg::Scanned(i, r)).unwrap();
+                    app.process_msgs();
+                    break app.vols[f].tree.clone().unwrap();
+                }
+                Ok(_) => {}
+                Err(e) => panic!("{e}"),
+            }
+        };
+        assert_eq!(app.drive_of(f), Some(d));
+        app.start_scan(f);
+        let t = take(&mut app);
+        assert_eq!((t.info.method, t.node(t.root).size, t.info.root_path.as_str()), (strata_core::tree::ScanMethod::Mft, 1 << 20, "x:\\data"));
+        assert!(t.resolve("x:\\data\\big.iso").is_some() && t.resolve("x:\\data\\other.bin").is_none());
+        // a folder waiting for its drive gets its part of the new scan
+        app.vols[f].scan = ScanState::Scanning { prog: Arc::new(Progress::default()), started: Instant::now() };
+        app.on_drive.push((f, d));
+        app.tx.send(Msg::Scanned(d, Ok(drive_tree(2 << 20)))).unwrap();
+        app.process_msgs();
+        assert!(app.on_drive.is_empty());
+        assert_eq!(take(&mut app).node(app.vols[f].tree.as_ref().unwrap().root).size, 2 << 20);
+        // cancelled while waiting: the drive's scan goes on
+        let prog = Arc::new(Progress::default());
+        app.vols[d].scan = ScanState::Scanning { prog: prog.clone(), started: Instant::now() };
+        app.vols[f].scan = ScanState::Scanning { prog: prog.clone(), started: Instant::now() };
+        app.on_drive.push((f, d));
+        app.acts.push(Act::Cancel(f));
+        app.apply_acts();
+        assert!(!prog.cancelled() && app.on_drive.is_empty() && !app.vols[f].scan.busy() && app.vols[d].scan.busy());
+        // a folder on no drive tab is walked
+        assert_eq!(app.drive_of(0), None);
+    }
+
+    #[test]
     fn duplicates_found_for_an_older_tree_are_looked_for_again() {
         let cc = eframe::CreationContext::_new_kittest(egui::Context::default());
-        let mut app = StrataApp::new(&cc, Opts { demo: true, scan_paths: Vec::new(), no_autoscan: true });
+        let mut app = StrataApp::new(&cc, Opts { demo: true, no_autoscan: true, ..Default::default() });
         // the first analysis arrives (and is left unhandled: no run of duplicates starts here)
         while !matches!(app.rx.recv_timeout(std::time::Duration::from_secs(120)), Ok(Msg::Analyzed(..)) | Err(_)) {}
         let stale = |app: &mut StrataApp, analyzing: bool| {

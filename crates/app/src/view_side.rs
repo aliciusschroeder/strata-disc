@@ -2404,7 +2404,7 @@ mod tests {
     /// The demo app with its analysis in place (the app runs it on a worker).
     fn demo_app() -> (StrataApp, Arc<Tree>, Arc<insights::Analysis>) {
         let cc = eframe::CreationContext::_new_kittest(egui::Context::default());
-        let mut app = StrataApp::new(&cc, crate::app::Opts { demo: true, scan_paths: Vec::new(), no_autoscan: true });
+        let mut app = StrataApp::new(&cc, crate::app::Opts { demo: true, no_autoscan: true, ..Default::default() });
         let t = app.vols[0].tree.clone().unwrap();
         let a = Arc::new(insights::analyze(&t, &app.vols[0].env));
         app.vols[0].analysis = Some(a.clone());

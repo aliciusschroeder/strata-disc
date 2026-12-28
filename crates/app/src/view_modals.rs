@@ -991,6 +991,10 @@ impl StrataApp {
         });
         let history_error = self.cleanlog.error.lock().clone();
         let data_dir = crate::platform::data_dir();
+        // Explorer's menu entry as the registry has it, read once per opening
+        let menu = self.shell_menu.get_or_insert_with(crate::shellmenu::state).clone();
+        let other_account = self.instance.as_ref().is_some_and(|i| i.other_account());
+        let mut menu_set = None;
         // the report of the tab on screen, named so the button says which one
         let mut report = None;
         let busy = self.report_busy;
@@ -1052,6 +1056,30 @@ impl StrataApp {
                 widgets::check_row(ui, &pal, &mut s.ask_admin, "Ask for administrator rights at startup (raw MFT scan, ~10× faster)", 13.0);
                 widgets::check_row(ui, &pal, &mut s.wsl_auto, "Look inside running WSL distros automatically", 13.0);
                 widgets::check_row(ui, &pal, &mut s.wsl_start_stopped, "Also start stopped distros to scan them", 13.0);
+                if cfg!(windows) {
+                    use strata_core::launch::MenuState;
+                    section(ui, &pal, "Explorer");
+                    let mut on = menu != MenuState::Off;
+                    ui.add_enabled_ui(!other_account, |ui| {
+                        if widgets::check_row(ui, &pal, &mut on, "Show \u{201c}Analyze with Strata\u{201d} in the right-click menu of folders and drives", 13.0).changed() {
+                            menu_set = Some(on);
+                        }
+                    });
+                    let hint = if other_account {
+                        "Strata was given another account's administrator rights, so this is not your menu. Start Strata without them to change it."
+                    } else {
+                        "It opens a tab in the Strata window that is open; with none open, Strata starts and asks for administrator rights. \
+                         Windows 11 lists the entry under \u{201c}Show more options\u{201d}, which Shift + right-click opens directly."
+                    };
+                    ui.add(egui::Label::new(egui::RichText::new(hint).font(font(11.5)).color(pal.text3)).wrap());
+                    if let MenuState::Elsewhere(other) = &menu {
+                        ui.add_space(2.0);
+                        ui.add(egui::Label::new(egui::RichText::new(format!("The entry starts another copy of Strata: {other}")).font(font(11.5)).color(pal.review)).wrap());
+                        if !other_account && widgets::button(ui, &pal, None, "Use this copy", 0, true).clicked() {
+                            menu_set = Some(true);
+                        }
+                    }
+                }
                 section(ui, &pal, "Cleaning");
                 widgets::check_row(ui, &pal, &mut s.permanent_default, "Deletes from the tree, treemap and search skip the Recycle Bin", 13.0);
                 ui.label(
@@ -1191,6 +1219,12 @@ impl StrataApp {
         if export_diag {
             self.export_diagnostics();
         }
+        if let Some(on) = menu_set {
+            if let Err(e) = if on { crate::shellmenu::register() } else { crate::shellmenu::unregister() } {
+                self.toast(format!("Explorer's menu was not changed: {e}"), false);
+            }
+            self.shell_menu = Some(crate::shellmenu::state());
+        }
         if let Some(r) = report {
             self.start_report(r);
         }
@@ -1209,6 +1243,7 @@ impl StrataApp {
         }
         if close {
             self.show_settings = false;
+            self.shell_menu = None;
             self.settings.save();
         }
     }

@@ -488,6 +488,15 @@ impl StrataApp {
                     self.acts.push(Act::Rescan(vi));
                 }
             }
+            // in line behind the scans that run
+            _ if self.scan_queue.contains(&vi) => {
+                ui.painter().text(c, Align2::CENTER_CENTER, format!("{name} is waiting"), font_semi(20.0), pal.text);
+                ui.painter().text(pos2(c.x, c.y + 28.0), Align2::CENTER_CENTER, "Its scan starts as soon as one of the running scans is done", font(13.0), pal.text3);
+                let br = Rect::from_center_size(pos2(c.x, c.y + 74.0), vec2(130.0, 32.0));
+                if ui.put(br, |ui: &mut Ui| widgets::button(ui, &pal, Some(Icon::Refresh), "Scan now", 0, true)).clicked() {
+                    self.acts.push(Act::Rescan(vi));
+                }
+            }
             _ => {
                 ui.painter().text(c, Align2::CENTER_CENTER, "Nothing scanned yet", font_semi(20.0), pal.text);
                 ui.painter().text(pos2(c.x, c.y + 28.0), Align2::CENTER_CENTER, "Pick a drive above, press F5, or scan a single folder", font(13.0), pal.text3);

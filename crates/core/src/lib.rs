@@ -7,6 +7,7 @@ pub mod history;
 pub mod insights;
 pub mod inventory;
 pub mod kind;
+pub mod launch;
 pub mod ntfs;
 pub mod paged;
 pub mod query;

@@ -808,7 +808,7 @@ mod tests {
     #[test]
     fn the_demo_growth_card_follows_a_rescan_of_its_wsl_disk() {
         let cc = eframe::CreationContext::_new_kittest(egui::Context::default());
-        let app = StrataApp::new(&cc, crate::app::Opts { demo: true, scan_paths: Vec::new(), no_autoscan: true });
+        let app = StrataApp::new(&cc, crate::app::Opts { demo: true, no_autoscan: true, ..Default::default() });
         let base = app.vols[0].baseline.clone().unwrap();
         let mut t = Tree::clone(app.vols[0].tree.as_deref().unwrap());
         let vhdx = app.distros[0].vhdx.clone();
@@ -862,7 +862,7 @@ mod tests {
     fn a_cleanup_offers_rescanning_what_its_commands_work_on() {
         use crate::state::PlanKind;
         let cc = eframe::CreationContext::_new_kittest(egui::Context::default());
-        let mut app = StrataApp::new(&cc, crate::app::Opts { demo: true, scan_paths: Vec::new(), no_autoscan: true });
+        let mut app = StrataApp::new(&cc, crate::app::Opts { demo: true, no_autoscan: true, ..Default::default() });
         // as on a real PC, where the commands run
         app.demo = false;
         let t = app.vols[0].tree.clone().unwrap();
