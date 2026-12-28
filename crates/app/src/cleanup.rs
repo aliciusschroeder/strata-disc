@@ -1231,10 +1231,9 @@ fn prepare(job: &Job, n: usize, ids: &[usize], out: &mut Out) -> Option<Prepared
         out.docker = Some(DockerRec { before: platform::docker_df(), after: None });
     }
     let drives: Vec<(usize, String)> = job.log.volumes.iter().filter(|v| v.live && vols.contains(&v.vol)).map(|v| (v.vol, v.root.clone())).collect();
-    #[cfg(windows)]
     for (v, root) in &drives {
-        if let Some(i) = strata_core::win::volume_info(root) {
-            out.cmd_free.entry(*v).or_insert(i.free);
+        if let Some(s) = platform::disk_space(root) {
+            out.cmd_free.entry(*v).or_insert(s.free);
         }
     }
     if prog.stopped() {

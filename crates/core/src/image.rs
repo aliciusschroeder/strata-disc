@@ -210,7 +210,7 @@ pub fn scan_disk(disk: &dyn Disk, label: &str, root_path: &str, source: &str, pr
             if gap > 0 {
                 tree.add_virtual_child(at, "Filesystem metadata & reserved", flags::META, 0, gap);
             }
-        } else if gap > (256 << 20) && gap * 100 > used {
+        } else if crate::sizecheck::notable(gap, used) {
             tree.add_virtual_child(at, "Unaccounted space", flags::UNACCOUNTED, 0, gap);
         }
         if free > 0 {

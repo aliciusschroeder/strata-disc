@@ -110,8 +110,7 @@ const WAITS: Waits = Waits { poll: Duration::from_millis(400), open: Duration::f
 /// gone: what has no result then stays unknown. Its files are removed.
 pub fn watch(w: &Window, tell: impl FnMut(Seen)) {
     let end = |s: &mut Seen| {
-        #[cfg(windows)]
-        s.free.extend(w.drives.iter().filter_map(|(v, root)| Some((*v, strata_core::win::volume_info(root)?.free))));
+        s.free.extend(w.drives.iter().filter_map(|(v, root)| Some((*v, platform::disk_space(root)?.free))));
         // the figures as they are now, unless the script read them before a shutdown
         if w.docker && s.docker.is_none() && !w.shutdown {
             s.docker = platform::docker_df();
