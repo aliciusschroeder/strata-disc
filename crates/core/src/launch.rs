@@ -165,8 +165,16 @@ pub const MENU_VERB: &str = "Strata.Analyze";
 pub const MENU_TEXT: &str = "Analyze with Strata";
 
 /// The classes that get the entry (a folder, the background of an open
-/// folder, a drive), each with what Explorer puts in for the place clicked.
-pub const MENU_CLASSES: [(&str, &str); 3] = [("Directory", "%1"), ("Directory\\Background", "%V"), ("Drive", "%1")];
+/// folder, a drive, the disk images `image::scan` reads whatever program
+/// opens them), each with what Explorer puts in for the place clicked.
+pub const MENU_CLASSES: [(&str, &str); 6] = [
+    ("Directory", "%1"),
+    ("Directory\\Background", "%V"),
+    ("Drive", "%1"),
+    ("SystemFileAssociations\\.vhdx", "%1"),
+    ("SystemFileAssociations\\.avhdx", "%1"),
+    ("SystemFileAssociations\\.vmdk", "%1"),
+];
 
 /// The entry's key below HKEY_CURRENT_USER.
 pub fn menu_key(class: &str) -> String {
@@ -325,11 +333,19 @@ mod tests {
         assert_eq!(command_exe(&menu_command(exe, "%1")), Some(exe));
         assert_eq!(command_exe("notepad.exe %1"), None);
         let ours: Vec<Option<String>> = MENU_CLASSES.iter().map(|(_, place)| Some(menu_command(exe, place))).collect();
-        assert_eq!(menu_state(&[None, None, None], exe), MenuState::Off);
+        assert_eq!(menu_key("SystemFileAssociations\\.vhdx"), "Software\\Classes\\SystemFileAssociations\\.vhdx\\shell\\Strata.Analyze");
+        // every kind of image that is read has its entry
+        for ext in crate::image::EXTENSIONS {
+            assert!(MENU_CLASSES.iter().any(|(class, place)| class.strip_prefix("SystemFileAssociations\\.") == Some(ext) && *place == "%1"), "{ext}");
+        }
+        assert_eq!(menu_state(&vec![None; MENU_CLASSES.len()], exe), MenuState::Off);
         assert_eq!(menu_state(&ours, exe), MenuState::On);
         // the same file, written another way
         assert_eq!(menu_state(&ours, &exe.to_ascii_lowercase()), MenuState::Stale);
-        // an entry is missing, or is an older version's
+        // an entry is missing (a version before disk images wrote three), or is an older version's
+        let mut before: Vec<Option<String>> = ours.clone();
+        before[3..].fill(None);
+        assert_eq!(menu_state(&before, exe), MenuState::Stale);
         let mut part = ours.clone();
         part[1] = None;
         assert_eq!(menu_state(&part, exe), MenuState::Stale);

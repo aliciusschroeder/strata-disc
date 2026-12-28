@@ -413,6 +413,31 @@ impl Analysis {
     }
 }
 
+/// Makes an analysis one that only informs: nothing in it can be ticked,
+/// cleaned or run. For what is out of reach from this PC (the inside of a
+/// disk image): the cards still say what is there and how large it is. A
+/// Linux volume in an image is no WSL distro, so its cards are not named after one.
+pub fn inform_only(a: &mut Analysis) {
+    for ins in &mut a.insights {
+        if let Some(d) = ins.distro.take() {
+            if let Some(plain) = ins.title.strip_suffix(format!(" \u{b7} WSL {d}").as_str()) {
+                ins.title = plain.to_string();
+            }
+        }
+        ins.cmd = None;
+        ins.cmds.clear();
+        ins.link = None;
+        for it in &mut ins.items {
+            it.selected = false;
+            it.clean = Clean::None;
+            it.cmd = None;
+            it.admin = false;
+            it.alts.clear();
+            it.mode_label.clear();
+        }
+    }
+}
+
 pub fn analyze(t: &Tree, env: &Env) -> Analysis {
     let t0 = std::time::Instant::now();
     let mut cx = Ctx::new(t, env);
@@ -2806,6 +2831,9 @@ pub fn explain(t: &Tree, id: u32, a: &Analysis) -> Option<Explanation> {
     if nd.flags & flags::FREE != 0 {
         return Some(Explanation { title: "Free space".into(), what: "Unallocated space on this volume.".into(), how: String::new(), safety: None });
     }
+    if nd.flags & flags::UNACCOUNTED != 0 && t.info.method == crate::tree::ScanMethod::Image && t.name(id) != "Unaccounted space" {
+        return Some(Explanation { title: "Partition not read".into(), what: kb::UNREAD_VOLUME_WHAT.into(), how: String::new(), safety: Some(Safety::Info) });
+    }
     if nd.flags & flags::UNACCOUNTED != 0 {
         return Some(Explanation { title: "Not attributed to files".into(), what: kb::UNACCOUNTED_WHAT.into(), how: String::new(), safety: Some(Safety::Info) });
     }
@@ -3937,5 +3965,25 @@ mod tests {
         let old = older_than(&t, tmp, 7, 30_000_000);
         assert_eq!(old.len(), 1);
         assert_eq!(t.name(old[0]), "old.log");
+    }
+
+    #[test]
+    fn an_analysis_that_only_informs_keeps_its_figures_and_offers_nothing() {
+        let (t, env) = crate::demo::build(42);
+        let full = analyze(&t, &env);
+        assert!(full.insights.iter().any(|i| i.distro.is_some()) && full.insights.iter().any(|i| !i.cmds.is_empty()));
+        let mut a = full.clone();
+        inform_only(&mut a);
+        assert_eq!(a.insights.len(), full.insights.len());
+        for (ins, was) in a.insights.iter().zip(&full.insights) {
+            assert_eq!((ins.bytes, ins.items.len(), &ins.id, ins.safety), (was.bytes, was.items.len(), &was.id, was.safety));
+            assert!(ins.cmd.is_none() && ins.cmds.is_empty() && ins.link.is_none() && ins.distro.is_none(), "{}", ins.id);
+            assert!(!ins.title.contains(" \u{b7} WSL "), "{}", ins.title);
+            assert_eq!(ins.title, was.plain_title());
+            for (it, old) in ins.items.iter().zip(&was.items) {
+                assert!(it.clean == Clean::None && it.cmd.is_none() && it.alts.is_empty() && !it.selected && !it.admin, "{}", it.label);
+                assert_eq!((it.node, it.bytes, it.size), (old.node, old.bytes, old.size));
+            }
+        }
     }
 }

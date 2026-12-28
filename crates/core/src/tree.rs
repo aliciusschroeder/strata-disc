@@ -106,6 +106,8 @@ pub enum ScanMethod {
     Walk,
     WslHelper,
     Snapshot,
+    /// Read out of a virtual disk image (see `image::scan`): nothing in it is a file on this PC.
+    Image,
 }
 
 #[derive(Clone, Debug, Default, Serialize, Deserialize)]
@@ -125,6 +127,9 @@ pub struct TreeInfo {
     pub serial: u64,
     pub scanned_at: i64,
     pub linux: bool,
+    /// What an image scan read: "VHDX, dynamic, GPT".
+    #[serde(default)]
+    pub source: String,
 }
 
 /// A Linux filesystem grafted into a host tree under a virtual-disk container.
@@ -929,8 +934,9 @@ impl Tree {
             if nd.flags & flags::LINK_DUP != 0 {
                 continue;
             }
-            pn.size += nd.size;
-            pn.alloc += nd.alloc;
+            // (a damaged volume can claim sizes no disk has: the totals stop at the top, they do not wrap)
+            pn.size = pn.size.saturating_add(nd.size);
+            pn.alloc = pn.alloc.saturating_add(nd.alloc);
         }
     }
 
@@ -1121,8 +1127,8 @@ impl Tree {
             let mut cur = Some(parent);
             while let Some(c) = cur {
                 let cn = &mut self.nodes[c as usize];
-                cn.size += size;
-                cn.alloc += alloc;
+                cn.size = cn.size.saturating_add(size);
+                cn.alloc = cn.alloc.saturating_add(alloc);
                 cur = self.parent(c);
             }
         }
@@ -1866,6 +1872,10 @@ impl Tree {
     /// (U+FFFD) or holds a `\` (a Linux name a path cannot carry).
     pub fn rescannable(&self, id: u32) -> bool {
         if id == self.root || id as usize >= self.nodes.len() || self.nodes[id as usize].flags & (flags::FS_ROOT | flags::MOUNT) != 0 {
+            return false;
+        }
+        // what is inside a disk image has no path on this PC
+        if self.info.method == ScanMethod::Image {
             return false;
         }
         let drive = !self.info.linux && self.info.root_path.ends_with(":\\");

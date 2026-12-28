@@ -999,9 +999,9 @@ impl StrataApp {
         let mut report = None;
         let busy = self.report_busy;
         let (cur, tab) = (self.cur, &self.vols[self.cur]);
-        let folder_tab = tab.kind == VolKind::Folder;
+        let noun = tab.kind.noun();
         let short: String = if tab.name.chars().count() > 24 { tab.name.chars().take(23).chain(['…']).collect() } else { tab.name.clone() };
-        let tab_report = format!("Export {} report ({short})", if folder_tab { "folder" } else { "drive" });
+        let tab_report = format!("Export {noun} report ({short})");
         let tab_ready = tab.tree.is_some();
         // as tall as the window allows; the dialog grows to it (an area only grows
         // when its content overflows, which a scroll area never does by itself)
@@ -1061,7 +1061,7 @@ impl StrataApp {
                     section(ui, &pal, "Explorer");
                     let mut on = menu != MenuState::Off;
                     ui.add_enabled_ui(!other_account, |ui| {
-                        if widgets::check_row(ui, &pal, &mut on, "Show \u{201c}Analyze with Strata\u{201d} in the right-click menu of folders and drives", 13.0).changed() {
+                        if widgets::check_row(ui, &pal, &mut on, "Show \u{201c}Analyze with Strata\u{201d} in the right-click menu of folders, drives and virtual disks", 13.0).changed() {
                             menu_set = Some(on);
                         }
                     });
@@ -1069,6 +1069,7 @@ impl StrataApp {
                         "Strata was given another account's administrator rights, so this is not your menu. Start Strata without them to change it."
                     } else {
                         "It opens a tab in the Strata window that is open; with none open, Strata starts and asks for administrator rights. \
+                         Virtual disks are VHDX and VMDK files, which Strata looks inside without mounting them. \
                          Windows 11 lists the entry under \u{201c}Show more options\u{201d}, which Shift + right-click opens directly."
                     };
                     ui.add(egui::Label::new(egui::RichText::new(hint).font(font(11.5)).color(pal.text3)).wrap());
@@ -1167,8 +1168,13 @@ impl StrataApp {
                         report = Some(crate::report::ReportScope::System);
                     }
                     let ok = tab_ready && !busy;
-                    let tip = if ok { crate::report::tip(!folder_tab) } else { why.to_string() };
-                    if widgets::button(ui, &pal, Some(if folder_tab { Icon::Folder } else { Icon::Drive }), &tab_report, 0, ok).on_hover_text(tip).clicked() {
+                    let tip = if ok { crate::report::tip(noun) } else { why.to_string() };
+                    let icon = match tab.kind {
+                        VolKind::Folder => Icon::Folder,
+                        VolKind::Image => Icon::Disk,
+                        _ => Icon::Drive,
+                    };
+                    if widgets::button(ui, &pal, Some(icon), &tab_report, 0, ok).on_hover_text(tip).clicked() {
                         report = Some(crate::report::ReportScope::Drive(cur));
                     }
                 });

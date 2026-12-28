@@ -532,6 +532,61 @@ pub fn read_layout(rdr: &dyn VolumeReader) -> io::Result<MftLayout> {
     Ok(MftLayout { boot, record_size: rs as u32, runs, total_records, bitmap })
 }
 
+/// What a volume says about itself besides its files.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct VolumeFacts {
+    pub label: String,
+    /// Bytes in clusters no file uses; None when the cluster bitmap could not be read whole.
+    pub free_bytes: Option<u64>,
+}
+
+/// The volume's name (`$Volume`) and free space (`$Bitmap`), for volumes the
+/// operating system is not asked about (a partition inside a disk image).
+pub fn volume_facts(rdr: &dyn VolumeReader) -> io::Result<VolumeFacts> {
+    let layout = read_layout(rdr)?;
+    let rs = layout.record_size as u64;
+    let record = |n: u64| -> io::Result<Option<Vec<u8>>> {
+        let mut rec = vec![0u8; rs as usize];
+        layout.read_range(rdr, n * rs, rs, &mut rec)?;
+        Ok((&rec[0..4] == b"FILE" && apply_fixup(&mut rec)).then_some(rec))
+    };
+    let mut facts = VolumeFacts::default();
+    if let Some(rec) = record(3)? {
+        if let Some(v) = attrs(&rec).find(|a| a.ty == 0x60).and_then(|a| a.value()) {
+            let w: Vec<u16> = v.as_chunks::<2>().0.iter().map(|c| u16::from_le_bytes(*c)).collect();
+            facts.label = String::from_utf16_lossy(&w);
+        }
+    }
+    if let Some(rec) = record(6)? {
+        if let Some(a) = attrs(&rec).find(|a| a.ty == 0x80 && a.name_len == 0) {
+            let boot = &layout.boot;
+            let clusters = boot.total_sectors * boot.bytes_per_sector as u64 / boot.cluster_size as u64;
+            let need = clusters.div_ceil(8);
+            // a bitmap spread over extension records is not followed: then the free space is not known
+            let held = if a.non_res { a.runs().iter().map(|r| r.len).sum::<u64>() * boot.cluster_size as u64 } else { u64::MAX };
+            if held >= need && need <= 1 << 32 {
+                let bits = read_attr_data(rdr, boot, &a, need)?;
+                if bits.len() as u64 >= need {
+                    let used: u64 = (0..clusters)
+                        .step_by(64)
+                        .map(|c| {
+                            let i = (c / 8) as usize;
+                            let mut w = [0u8; 8];
+                            let n = (bits.len() - i).min(8);
+                            w[..n].copy_from_slice(&bits[i..i + n]);
+                            let w = u64::from_le_bytes(w);
+                            let left = clusters - c;
+                            (if left < 64 { w & ((1u64 << left) - 1) } else { w }).count_ones() as u64
+                        })
+                        .sum();
+                    facts.free_bytes = Some((clusters - used) * boot.cluster_size as u64);
+                }
+            }
+        }
+    }
+    Ok(facts)
+}
+
 #[derive(Default)]
 struct ExtRec {
     base: u32,

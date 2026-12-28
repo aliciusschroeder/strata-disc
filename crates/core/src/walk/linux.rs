@@ -174,7 +174,7 @@ impl Backend for LinuxFs {
         true
     }
 
-    fn child(&self, parent: &DirPath, name: &[u8]) -> DirPath {
+    fn child(&self, parent: &DirPath, name: &[u8], _: &Entry) -> DirPath {
         let plen = parent.len() - 1; // without NUL
         let mut v = Vec::with_capacity(plen + name.len() + 2);
         v.extend_from_slice(&parent[..plen]);

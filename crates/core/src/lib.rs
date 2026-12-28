@@ -1,9 +1,11 @@
 pub mod codec;
 pub mod demo;
 pub mod dupes;
+pub mod ext4;
 pub mod fmt;
 pub mod hash;
 pub mod history;
+pub mod image;
 pub mod insights;
 pub mod inventory;
 pub mod kind;
@@ -14,6 +16,7 @@ pub mod query;
 pub mod rmtree;
 pub mod tree;
 pub mod treemap;
+pub mod vdisk;
 pub mod walk;
 pub mod wsl;
 

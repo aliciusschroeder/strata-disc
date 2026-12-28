@@ -373,7 +373,7 @@ impl StrataApp {
         let count = tg.count();
         if count == 0 {
             if tg.look_inside.is_empty() {
-                self.toast("Nothing there can be rescanned; F5 rescans the whole drive".into(), false);
+                self.toast(format!("Nothing there can be rescanned; F5 rescans the whole {}", self.vols[vi].kind.noun()), false);
             }
             return;
         }

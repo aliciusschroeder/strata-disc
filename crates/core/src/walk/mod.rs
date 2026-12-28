@@ -43,6 +43,8 @@ pub struct Entry {
     /// Non-zero identity for files that may be hard links.
     pub key: u64,
     pub descend: bool,
+    /// What the backend finds a folder by when its name is not enough (an inode number).
+    pub id: u64,
 }
 
 pub trait Backend: Sync {
@@ -50,7 +52,8 @@ pub trait Backend: Sync {
     /// Reads one directory. Names are appended to `names` as UTF-8.
     /// Returns false if the directory could not be opened.
     fn read_dir(&self, dir: &Self::Dir, entries: &mut Vec<Entry>, names: &mut Vec<u8>) -> bool;
-    fn child(&self, parent: &Self::Dir, name: &[u8]) -> Self::Dir;
+    /// The folder `e` (named `name`) that `read_dir` listed in `parent`.
+    fn child(&self, parent: &Self::Dir, name: &[u8], e: &Entry) -> Self::Dir;
 }
 
 struct Shared {
@@ -209,7 +212,7 @@ fn visit<'s, B: Backend>(s: &rayon::Scope<'s>, sh: &'s Shared, be: &'s B, dir: B
                 bytes += e.alloc;
             }
             if e.descend {
-                subdirs.push((nid, be.child(&dir, nm)));
+                subdirs.push((nid, be.child(&dir, nm, e)));
             }
         }
         drop(arena);

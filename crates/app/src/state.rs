@@ -185,7 +185,21 @@ pub struct WslSlot {
 pub enum VolKind {
     Drive,
     Folder,
+    /// A virtual disk image looked inside: its tree is read from the image
+    /// file, and nothing in it is a file on this PC.
+    Image,
     Demo,
+}
+
+impl VolKind {
+    /// What a tab of this kind shows, as texts call it ("Rescan the drive").
+    pub fn noun(&self) -> &'static str {
+        match self {
+            VolKind::Drive | VolKind::Demo => "drive",
+            VolKind::Folder => "folder",
+            VolKind::Image => "disk image",
+        }
+    }
 }
 
 pub struct Volume {

@@ -184,7 +184,7 @@ impl Backend for WinFs {
         true
     }
 
-    fn child(&self, parent: &WidePath, name: &[u8]) -> WidePath {
+    fn child(&self, parent: &WidePath, name: &[u8], _: &Entry) -> WidePath {
         let plen = parent.len() - 1;
         let mut v = Vec::with_capacity(plen + name.len() + 2);
         v.extend_from_slice(&parent[..plen]);
