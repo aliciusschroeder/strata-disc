@@ -180,21 +180,31 @@ pub fn volume_info(root: &str) -> Option<VolumeInfo> {
 pub fn disk_space(root: &str) -> Option<Space> {
     let (mut total, mut free) = (0u64, 0u64);
     let ok = unsafe { GetDiskFreeSpaceExW(wide(root).as_ptr(), std::ptr::null_mut(), &mut total, &mut free) };
-    (ok != 0 && total > 0).then_some(Space { total, free })
+    if ok == 0 || total == 0 {
+        return None;
+    }
+    // that total ends at the user's disk quota, the free space does not
+    let whole = space_info(root).map_or(0, |(d, unit)| d.ActualTotalAllocationUnits.saturating_mul(unit));
+    Some(Space { total: total.max(whole), free })
 }
 
 /// Bytes of the volume at `root` the file system holds back, reserved storage
 /// of Windows among them: neither free nor in a file. None when it cannot be
-/// read (Windows before 10 1809).
+/// read (older versions of Windows).
 pub fn reserved_bytes(root: &str) -> Option<u64> {
+    space_info(root).map(|(d, unit)| d.TotalReservedAllocationUnits.saturating_mul(unit))
+}
+
+/// The space figures of the volume at `root` and the bytes of the unit they count in.
+fn space_info(root: &str) -> Option<(DISK_SPACE_INFORMATION, u64)> {
     type Query = unsafe extern "system" fn(*const u16, *mut DISK_SPACE_INFORMATION) -> i32;
     // looked up, not linked: Strata would not start where Windows does not have it
     let f = unsafe { GetProcAddress(GetModuleHandleW(wide("kernel32.dll").as_ptr()), c"GetDiskSpaceInformationW".as_ptr().cast()) }?;
     let query: Query = unsafe { std::mem::transmute(f) };
     let mut d = DISK_SPACE_INFORMATION::default();
-    let unit = |d: &DISK_SPACE_INFORMATION| d.SectorsPerAllocationUnit as u64 * d.BytesPerSector as u64;
-    let ok = unsafe { query(wide(root).as_ptr(), &mut d) } >= 0 && unit(&d) > 0;
-    ok.then(|| d.TotalReservedAllocationUnits.saturating_mul(unit(&d)))
+    let ok = unsafe { query(wide(root).as_ptr(), &mut d) } >= 0;
+    let unit = d.SectorsPerAllocationUnit as u64 * d.BytesPerSector as u64;
+    (ok && unit > 0).then_some((d, unit))
 }
 
 /// Local volumes. Network, optical and unknown drives are skipped: querying

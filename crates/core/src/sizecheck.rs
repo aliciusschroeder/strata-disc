@@ -62,6 +62,12 @@ pub fn notable(bytes: u64, used: u64) -> bool {
     bytes > (256 << 20) && bytes as u128 * 100 > used as u128
 }
 
+/// `bytes` as a signed figure. A damaged volume can claim sizes no disk has:
+/// they stop where sums of a few of them still fit.
+fn signed(bytes: u64) -> i64 {
+    bytes.min(1 << 60) as i64
+}
+
 /// The part of `rest` that a cause worth up to `most` accounts for: never
 /// more than there is, and nothing when it points the other way.
 fn part(rest: i64, most: i64) -> i64 {
@@ -80,20 +86,20 @@ impl SizeCheck {
 
     /// How much the used space grew (or shrank) while the scan ran.
     pub fn used_change(&self) -> Option<i64> {
-        Some(self.after?.used() as i64 - self.before?.used() as i64)
+        Some(signed(self.after?.used()) - signed(self.before?.used()))
     }
 
     pub fn difference(&self) -> Option<Difference> {
-        let bytes = self.counted as i64 - self.used()? as i64;
+        let bytes = signed(self.counted) - signed(self.used()?);
         // certain: used for the system, in no file
-        let reserved = -(self.reserved.unwrap_or(0) as i64);
+        let reserved = -signed(self.reserved.unwrap_or(0));
         let mut rest = bytes - reserved;
         // files that came or went during the scan may be on one side only
         let free_change = part(rest, -self.used_change().unwrap_or(0));
         rest -= free_change;
         // counted already, so nothing is missing because of them; but a file deleted
         // during the scan can look like one, and is then counted without being there
-        let orphans = part(rest, self.orphans.map_or(0, |o| o.bytes as i64));
+        let orphans = part(rest, self.orphans.map_or(0, |o| signed(o.bytes)));
         Some(Difference { bytes, reserved, free_change, orphans, unexplained: rest - orphans })
     }
 
@@ -319,6 +325,15 @@ mod tests {
         // growth during the scan is no reason to count too much
         let c = SizeCheck { counted: 115 * GB, orphans: None, ..c };
         assert_eq!(adds_up(c.difference().unwrap()), Difference { bytes: 5 * G, unexplained: 5 * G, ..Default::default() });
+    }
+
+    #[test]
+    fn impossible_sizes_still_count_as_too_much() {
+        // a damaged record: the totals of a tree stop at the top
+        for counted in [u64::MAX, 1 << 63] {
+            let c = SizeCheck { after: used(100 * GB), counted, orphans: Some(Orphans { files: 1, bytes: u64::MAX }), reserved: Some(u64::MAX), ..Default::default() };
+            assert!(adds_up(c.difference().unwrap()).bytes > 0 && c.surplus_note().is_some());
+        }
     }
 
     #[test]
