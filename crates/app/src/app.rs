@@ -796,12 +796,15 @@ impl StrataApp {
             && !v.analysis_dirty
     }
 
-    fn start_dupes(&mut self, i: usize) {
+    pub(crate) fn start_dupes(&mut self, i: usize) {
         let Some(tree) = self.vols[i].tree.clone() else {
             return;
         };
         let gen = self.vols[i].gen;
+        let started = Instant::now();
         self.vols[i].dupes_running = true;
+        self.vols[i].dupes_started = Some(started);
+        self.vols[i].dupes_stopped = None;
         // a newer tree makes this run pointless; it stops reading when told
         let cancel = Arc::new(std::sync::atomic::AtomicBool::new(false));
         self.vols[i].dupes_cancel = cancel.clone();
@@ -812,14 +815,22 @@ impl StrataApp {
             .name("dupes".into())
             .spawn(move || {
                 use strata_core::dupes;
-                let groups = dupes::size_groups(&tree, 32 << 20, 6000);
-                let folders = dupes::folder_groups(&tree, 32 << 20, 100_000);
+                let mut stats = strata_core::dupstats::Stats::default();
+                let groups = dupes::size_groups_counted(&tree, 32 << 20, 6000, &mut stats);
+                let folders = dupes::folder_groups_counted(&tree, 32 << 20, 100_000, &mut stats);
                 let (files, dirs) = if demo {
+                    // (nothing is read: every file counts as compared)
+                    stats.sampled(&tree, &groups, &dupes::folder_files(&tree, &groups, &folders), |_| true);
                     (dupes::by_name_and_size(&tree, &groups), dupes::folders_by_name(&tree, &folders))
                 } else {
-                    crate::cleanup::find_duplicates(&tree, &groups, &folders, &cancel)
+                    crate::cleanup::find_duplicates(&tree, &groups, &folders, crate::cleanup::READ_BUDGET, &cancel, &mut stats)
                 };
-                let _ = tx.send(Msg::Dupes(i, gen, dupes::index(&tree, &files, &dirs)));
+                let mut idx = dupes::index(&tree, &files, &dirs);
+                stats.found(&idx);
+                stats.ms = started.elapsed().as_millis() as u64;
+                stats.stopped = cancel.load(Ordering::Relaxed);
+                idx.stats = stats;
+                let _ = tx.send(Msg::Dupes(i, gen, idx));
                 ctx.request_repaint();
             })
             .ok();
@@ -1076,7 +1087,7 @@ impl StrataApp {
     // ------------------------------------------------------------------
     // Messages
 
-    fn process_msgs(&mut self) {
+    pub(crate) fn process_msgs(&mut self) {
         while let Ok(m) = self.rx.try_recv() {
             match m {
                 Msg::Scanned(i, r) => {
@@ -1276,6 +1287,7 @@ impl StrataApp {
                 Msg::Dupes(i, gen, idx) => {
                     let v = &mut self.vols[i];
                     v.dupes_running = false;
+                    v.dupes_stopped = idx.stats.stopped.then_some(idx.stats.ms);
                     if v.gen == gen {
                         v.dupes = Some(Arc::new(idx));
                         v.dupes_gen = gen;

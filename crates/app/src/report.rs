@@ -9,6 +9,8 @@ use serde::Serialize;
 use std::path::PathBuf;
 use std::sync::Arc;
 use std::time::Instant;
+use strata_core::dupes::DupIndex;
+use strata_core::dupstats::{Figures, Within};
 use strata_core::fmt;
 use strata_core::insights::{self, kb, Env, WslDistro};
 use strata_core::inventory::{inventory, Anon, Inventory, Limits};
@@ -72,6 +74,56 @@ struct Part {
     inventory_ms: u64,
     #[serde(flatten)]
     inventory: Inventory,
+    duplicates: Duplicates,
+}
+
+/// How far the search for duplicates got in the tree a report is made from.
+#[derive(Clone, Debug)]
+enum DupeState {
+    /// Not started yet, or never: a disk image is not compared.
+    NotRun,
+    /// For so many milliseconds.
+    Running(u64),
+    /// The tree changed under it, after so many milliseconds; no new search has started.
+    Stopped(u64),
+    Done(Arc<DupIndex>),
+}
+
+/// The duplicate search in a report: figures only once it is done.
+#[derive(Serialize)]
+struct Duplicates {
+    state: &'static str,
+    /// Of the search, so far while it is running.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    duration_ms: Option<u64>,
+    /// Everything the volume's scan holds, also in a report on one folder of it.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    whole_volume: Option<Figures>,
+    /// The files of the folder reported on, when that is not the whole volume.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    this_folder: Option<Within>,
+}
+
+impl Duplicates {
+    fn new(s: &DupeState, t: &Tree, scope: u32) -> Self {
+        let (state, duration_ms) = match s {
+            DupeState::NotRun => ("not_run", None),
+            DupeState::Running(ms) => ("running", Some(*ms)),
+            DupeState::Stopped(ms) => ("stopped", Some(*ms)),
+            DupeState::Done(d) => ("done", Some(d.stats.ms)),
+        };
+        let stats = if let DupeState::Done(d) = s { Some(&d.stats) } else { None };
+        Duplicates { state, duration_ms, whole_volume: stats.map(|s| s.figures.clone()), this_folder: stats.filter(|_| scope != t.root).map(|s| s.within(t, scope)) }
+    }
+}
+
+/// One volume to report on.
+struct Job {
+    volume: String,
+    tree: Arc<Tree>,
+    env: Env,
+    scope: u32,
+    dupes: DupeState,
 }
 
 /// The report file.
@@ -112,13 +164,14 @@ fn last_segment(p: &str) -> &str {
     p.rsplit(['\\', '/']).next().unwrap_or(p)
 }
 
-/// Fills in the inventory of each job: (volume name, tree, analysis env, scope).
-fn build(mut doc: Doc, jobs: Vec<(String, Arc<Tree>, Env, u32)>, anon: &mut Anon) -> Doc {
-    for (volume, t, env, scope) in jobs {
+/// Fills in the inventory of each job.
+fn build(mut doc: Doc, jobs: Vec<Job>, anon: &mut Anon) -> Doc {
+    for Job { volume, tree: t, env, scope, dupes } in jobs {
         let a = insights::analyze(&t, &env);
         let t0 = Instant::now();
         let inv = inventory(&t, scope, &a, &doc.limits, anon);
-        doc.inventories.push(Part { volume, analysis_ms: a.ms, inventory_ms: t0.elapsed().as_millis() as u64, inventory: inv });
+        let inventory_ms = t0.elapsed().as_millis() as u64;
+        doc.inventories.push(Part { volume, analysis_ms: a.ms, inventory_ms, inventory: inv, duplicates: Duplicates::new(&dupes, &t, scope) });
     }
     doc
 }
@@ -177,7 +230,7 @@ impl StrataApp {
         };
         let prefix = file_prefix(kind, &tag);
         let system = self.system_json(&mut anon);
-        let jobs: Vec<_> = jobs.into_iter().map(|(vi, t, env, scope)| (anon.path(&self.vols[vi].name), t, env, scope)).collect();
+        let jobs: Vec<Job> = jobs.into_iter().map(|(vi, tree, env, scope)| Job { volume: anon.path(&self.vols[vi].name), tree, env, scope, dupes: self.dupe_state(vi) }).collect();
         let offset = cleanlog::utc_offset();
         let now = fmt::now_secs();
         let head = Doc {
@@ -207,6 +260,21 @@ impl StrataApp {
         });
         if let Err(e) = spawned {
             self.report_done(title, Err(e.to_string()));
+        }
+    }
+
+    /// How far the search for duplicates got in the tree volume `vi` has now.
+    fn dupe_state(&self, vi: usize) -> DupeState {
+        let v = &self.vols[vi];
+        if v.dupes_running {
+            let ms = v.dupes_started.map_or(0, |s| s.elapsed().as_millis() as u64);
+            // told to stop, but still finishing what it reads
+            return if v.dupes_cancel.load(std::sync::atomic::Ordering::Relaxed) { DupeState::Stopped(ms) } else { DupeState::Running(ms) };
+        }
+        match (&v.dupes, v.dupes_stopped) {
+            (Some(d), _) if v.dupes_gen == v.gen => DupeState::Done(d.clone()),
+            (_, Some(ms)) => DupeState::Stopped(ms),
+            _ => DupeState::NotRun,
         }
     }
 
@@ -294,7 +362,12 @@ mod tests {
             inventories: Vec::new(),
         };
         let scope = t.resolve("C:\\Users\\sam\\code").unwrap();
-        let jobs = vec![("C:".to_string(), t.clone(), Env { min_bytes: 1, ..env.clone() }, t.root), ("C:".to_string(), t.clone(), Env { min_bytes: 1, ..env }, scope)];
+        let env = Env { min_bytes: 1, ..env };
+        let mut idx = DupIndex::default();
+        strata_core::dupes::size_groups_counted(&t, 32 << 20, 6000, &mut idx.stats);
+        let done = DupeState::Done(Arc::new(idx));
+        let job = |scope: u32, dupes: DupeState| Job { volume: "C:".into(), tree: t.clone(), env: env.clone(), scope, dupes };
+        let jobs = vec![job(t.root, done.clone()), job(scope, done)];
         let doc = build(head, jobs, &mut anon);
         let raw = serde_json::to_string_pretty(&doc).unwrap();
         // the volume and the inventory's own fields side by side, in their order
@@ -309,9 +382,56 @@ mod tests {
         }
         assert!(raw.find("\"volume\"").unwrap() < raw.find("\"path\"").unwrap());
         assert!(parts[1]["files"].as_u64().unwrap() < parts[0]["files"].as_u64().unwrap());
+        // the search covers the volume: the folder has its own files beside the same overall figures
+        let (drive, folder) = (&parts[0]["duplicates"], &parts[1]["duplicates"]);
+        assert_eq!((&drive["state"], drive.get("this_folder")), (&"done".into(), None));
+        assert_eq!(drive["whole_volume"], folder["whole_volume"]);
+        let n = |v: &serde_json::Value| v["considered"]["count"].as_u64().unwrap();
+        assert!(n(&folder["this_folder"]) > 0 && n(&folder["this_folder"]) < n(&drive["whole_volume"]["files"]));
+        assert!(folder["this_folder"]["left_out"].as_array().unwrap().iter().any(|r| r["reason"] == "too_small"));
         for needle in ["\\\\sam\\\\", "/sam/", "\"sam\""] {
             assert!(!raw.to_lowercase().contains(needle), "{needle}");
         }
+    }
+
+    /// Without a finished search a report names the state and has no figures.
+    #[test]
+    fn a_report_says_how_far_the_duplicate_search_got() {
+        use crate::app::Opts;
+        use std::sync::atomic::Ordering;
+        let cc = eframe::CreationContext::_new_kittest(egui::Context::default());
+        let mut app = StrataApp::new(&cc, Opts { demo: true, no_autoscan: true, ..Default::default() });
+        let t = app.vols[0].tree.clone().unwrap();
+        let export = |app: &StrataApp| serde_json::to_value(Duplicates::new(&app.dupe_state(0), &t, t.root)).unwrap();
+        let finish = |app: &mut StrataApp| {
+            let t0 = Instant::now();
+            while app.vols[0].dupes_running && t0.elapsed().as_secs() < 60 {
+                std::thread::sleep(std::time::Duration::from_millis(10));
+                app.process_msgs();
+            }
+        };
+        // (no message is handled yet, so no search started on its own)
+        assert_eq!(export(&app), serde_json::json!({ "state": "not_run" }));
+        app.start_dupes(0);
+        let js = export(&app);
+        assert_eq!((&js["state"], js["duration_ms"].is_u64(), js.get("whole_volume")), (&"running".into(), true, None));
+        finish(&mut app);
+        let js = export(&app);
+        assert_eq!(js["state"], "done");
+        assert!(js["whole_volume"]["files"]["considered"]["count"].as_u64() > Some(0) && js["whole_volume"]["likely"]["sets"].as_u64() > Some(0));
+        // a cleanup changed the tree since: the figures are not this tree's
+        app.vols[0].gen += 1;
+        assert_eq!(export(&app), serde_json::json!({ "state": "not_run" }));
+        // a search told to stop, while it still runs and once it ended
+        app.start_dupes(0);
+        app.vols[0].dupes_cancel.store(true, Ordering::Relaxed);
+        assert_eq!(export(&app)["state"], "stopped");
+        // (a change to the tree still being applied holds the next search back)
+        app.vols[0].gen += 1;
+        app.vols[0].mutating = true;
+        finish(&mut app);
+        let js = export(&app);
+        assert_eq!((&js["state"], js["duration_ms"].is_u64(), js.get("whole_volume")), (&"stopped".into(), true, None));
     }
 
     #[test]

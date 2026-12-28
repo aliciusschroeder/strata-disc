@@ -5,6 +5,7 @@
 //! by the hashes of every file inside (`confirm_folders`). `index` turns both
 //! into sets in which no file is counted twice, `cards` into insights.
 
+use crate::dupstats::{file_reason, is_file, weight, whole, Reason, Stats};
 use crate::fmt;
 use crate::insights::{hide_small, is_excluded, Analysis, Category, Clean, Cmd, DupCopy, Env, Insight, Item, Safety};
 use crate::tree::{flags, Tree};
@@ -64,10 +65,12 @@ pub struct DupIndex {
     pub sets: Vec<DupSet>,
     /// copy node -> its set (the first one when a node is in two)
     pub of: FxHashMap<u32, u32>,
+    /// How the search came to these sets.
+    pub stats: Stats,
 }
 
 /// OS and app install locations: duplicates there are owned by installers.
-fn skipped(t: &Tree) -> FxHashSet<u32> {
+pub(crate) fn skipped(t: &Tree) -> FxHashSet<u32> {
     let deny_win = ["windows", "program files", "program files (x86)", "$recycle.bin", "system volume information", "programdata", "recovery", "$winreagent"];
     let deny_linux = ["usr", "lib", "lib64", "bin", "sbin", "snap", "boot", "etc", "proc", "sys"];
     let mut skip: FxHashSet<u32> = FxHashSet::default();
@@ -91,44 +94,56 @@ fn skipped(t: &Tree) -> FxHashSet<u32> {
 
 /// Groups of at least two files with the same logical size, largest waste first.
 pub fn size_groups(t: &Tree, min: u64, max_files: usize) -> Vec<Vec<u32>> {
+    size_groups_counted(t, min, max_files, &mut Stats::default())
+}
+
+/// `size_groups`, counting in `stats` what was left out.
+pub fn size_groups_counted(t: &Tree, min: u64, max_files: usize, stats: &mut Stats) -> Vec<Vec<u32>> {
     let mut by: FxHashMap<u64, Vec<u32>> = FxHashMap::default();
     let skip = skipped(t);
     let mut stack = vec![t.root];
-    let mut files: Vec<u32> = Vec::new();
+    let s = &mut stats.figures.files;
+    (s.min_size, s.max_files) = (min, max_files as u64);
     while let Some(d) = stack.pop() {
         for &c in t.children(d) {
-            if skip.contains(&c) {
-                continue;
-            }
             let nd = t.node(c);
             if nd.flags & flags::DELETED != 0 {
+                continue;
+            }
+            if skip.contains(&c) {
+                let (n, bytes) = whole(nd);
+                s.considered.add(n, bytes);
+                s.left_out.add(Reason::SystemFolder, n, bytes);
                 continue;
             }
             if nd.child_count > 0 {
                 stack.push(c);
             }
-            if !nd.is_dir() {
-                files.push(c);
+            if !is_file(nd) {
+                continue;
+            }
+            s.considered.add(1, weight(nd));
+            match file_reason(nd, min) {
+                Some(r) => s.left_out.add(r, 1, weight(nd)),
+                None => by.entry(nd.size).or_default().push(c),
             }
         }
     }
-    for id in files {
-        let nd = t.node(id);
-        if nd.size < min {
-            continue;
+    let mut groups: Vec<Vec<u32>> = Vec::new();
+    for (size, g) in by {
+        if g.len() >= 2 {
+            groups.push(g);
+        } else {
+            s.left_out.add(Reason::NoMatch, 1, size);
         }
-        // reading an online-only or offline file would recall it
-        if nd.flags & (flags::LINK_DUP | flags::CLOUD | flags::OFFLINE | flags::VIRTUAL | flags::SYSTEM | flags::SPARSE | flags::SYMLINK | flags::CONTAINER) != 0 {
-            continue;
-        }
-        by.entry(nd.size).or_default().push(id);
     }
-    let mut groups: Vec<Vec<u32>> = by.into_values().filter(|v| v.len() >= 2).collect();
     groups.sort_by_key(|g| Reverse(t.node(g[0]).size * (g.len() as u64 - 1)));
     let mut total = 0usize;
     groups.retain(|g| {
         total += g.len();
-        total <= max_files
+        let fits = total <= max_files;
+        stats.file_group(t, g, fits);
+        fits
     });
     groups
 }
@@ -198,6 +213,14 @@ struct Frame {
     bad: bool,
     /// strictly inside a tool's store
     inside_store: bool,
+    /// logical bytes of the files directly in it
+    bytes: u64,
+}
+
+impl Frame {
+    fn new(dir: u32, bad: bool, inside_store: bool) -> Self {
+        Frame { dir, next: 0, acc: 0, count: 0, bad, inside_store, bytes: 0 }
+    }
 }
 
 /// Folders that look like copies of each other: the same names and sizes all
@@ -207,11 +230,18 @@ struct Frame {
 /// kept (`index` reports the outermost). Largest waste first, as long as
 /// their files fit in `max_files` (files already counted for an enclosing group are free).
 pub fn folder_groups(t: &Tree, min: u64, max_files: usize) -> Vec<Vec<u32>> {
+    folder_groups_counted(t, min, max_files, &mut Stats::default())
+}
+
+/// `folder_groups`, counting in `stats` what was left out.
+pub fn folder_groups_counted(t: &Tree, min: u64, max_files: usize, stats: &mut Stats) -> Vec<Vec<u32>> {
     let skip = skipped(t);
     let mut buf: Vec<u8> = Vec::with_capacity(128);
-    // (signature, size, files, folder)
-    let mut cands: Vec<(u128, u64, u32, u32)> = Vec::new();
-    let mut stack = vec![Frame { dir: t.root, next: 0, acc: 0, count: 0, bad: false, inside_store: false }];
+    // (signature, size, files, folder, bytes of the files directly in it)
+    let mut cands: Vec<(u128, u64, u32, u32, u64)> = Vec::new();
+    let s = &mut stats.figures.folders;
+    (s.min_size, s.max_files) = (min, max_files as u64);
+    let mut stack = vec![Frame::new(t.root, false, false)];
     while let Some(top) = stack.len().checked_sub(1) {
         let dir = stack[top].dir;
         let kids = t.children(dir);
@@ -224,25 +254,48 @@ pub fn folder_groups(t: &Tree, min: u64, max_files: usize) -> Vec<Vec<u32>> {
             }
             if skip.contains(&c) {
                 stack[top].bad = true;
+                if nd.is_dir() {
+                    s.considered.add(1, nd.size);
+                    s.left_out.add(Reason::SystemFolder, 1, nd.size);
+                }
                 continue;
             }
             if nd.is_dir() || nd.child_count > 0 {
                 // a WSL disk is no candidate, but the folders inside it are
                 let inside_store = stack[top].inside_store || tool_store(t.name_bytes(dir));
-                stack.push(Frame { dir: c, next: 0, acc: 0, count: 0, bad: not_plain(nd.flags), inside_store });
+                stack.push(Frame::new(c, not_plain(nd.flags), inside_store));
             } else {
                 let f = &mut stack[top];
                 f.bad |= not_plain(nd.flags);
                 f.acc = f.acc.wrapping_add(h(&mut buf, 0, t.name_bytes(c), nd.size as u128, 0));
                 f.count += 1;
+                if is_file(nd) {
+                    f.bytes = f.bytes.saturating_add(weight(nd));
+                }
             }
             continue;
         }
         let Some(f) = stack.pop() else { break };
         let sig = seal(&mut buf, f.acc, f.count);
         let nd = t.node(f.dir);
-        if !f.bad && !f.inside_store && nd.alloc >= min && nd.files >= 2 && nd.flags & flags::FS_ROOT == 0 && f.dir != t.root {
-            cands.push((sig, nd.size, nd.files, f.dir));
+        // (a volume or a WSL disk is no folder)
+        if nd.is_dir() && nd.flags & (flags::FS_ROOT | flags::VIRTUAL | flags::CONTAINER) == 0 && f.dir != t.root {
+            s.considered.add(1, f.bytes);
+            let why = if f.bad {
+                Some(Reason::NotComparable)
+            } else if f.inside_store {
+                Some(Reason::ToolStore)
+            } else if nd.alloc < min {
+                Some(Reason::TooSmall)
+            } else if nd.files < 2 {
+                Some(Reason::SingleFile)
+            } else {
+                None
+            };
+            match why {
+                Some(r) => s.left_out.add(r, 1, f.bytes),
+                None => cands.push((sig, nd.size, nd.files, f.dir, f.bytes)),
+            }
         }
         if let Some(p) = stack.last_mut() {
             p.bad |= f.bad;
@@ -251,7 +304,7 @@ pub fn folder_groups(t: &Tree, min: u64, max_files: usize) -> Vec<Vec<u32>> {
         }
     }
     cands.sort_unstable();
-    let mut groups: Vec<Vec<u32>> = Vec::new();
+    let mut groups: Vec<&[(u128, u64, u32, u32, u64)]> = Vec::new();
     let mut i = 0;
     while i < cands.len() {
         let mut j = i + 1;
@@ -259,23 +312,58 @@ pub fn folder_groups(t: &Tree, min: u64, max_files: usize) -> Vec<Vec<u32>> {
             j += 1;
         }
         if j - i >= 2 {
-            groups.push(cands[i..j].iter().map(|c| c.3).collect());
+            groups.push(&cands[i..j]);
+        } else {
+            s.left_out.add(Reason::NoMatch, 1, cands[i].4);
         }
         i = j;
     }
-    groups.sort_by_key(|g| Reverse(t.node(g[0]).alloc * (g.len() as u64 - 1)));
+    groups.sort_by_key(|g| Reverse(t.node(g[0].3).alloc * (g.len() as u64 - 1)));
     let mut kept: FxHashSet<u32> = FxHashSet::default();
     let mut total = 0usize;
     groups.retain(|g| {
-        let cost: usize = g.iter().filter(|&&m| !t.ancestors(m).any(|a| kept.contains(&a))).map(|&m| t.node(m).files as usize).sum();
-        if total + cost > max_files {
-            return false;
+        let cost: usize = g.iter().map(|c| c.3).filter(|&m| !t.ancestors(m).any(|a| kept.contains(&a))).map(|m| t.node(m).files as usize).sum();
+        let fits = total + cost <= max_files;
+        g.iter().for_each(|c| stats.folder_member(c.3, c.4, fits));
+        let s = &mut stats.figures.folders;
+        if fits {
+            s.groups += 1;
+            total += cost;
+            kept.extend(g.iter().map(|c| c.3));
+        } else {
+            s.groups_over_limit += 1;
         }
-        total += cost;
-        kept.extend(g.iter().copied());
-        true
+        fits
     });
-    groups
+    groups.into_iter().map(|g| g.iter().map(|c| c.3).collect()).collect()
+}
+
+/// The files below the folder candidates that are in none of the size
+/// groups: they are read too, to compare the folders by content.
+pub fn folder_files(t: &Tree, groups: &[Vec<u32>], folders: &[Vec<u32>]) -> Vec<u32> {
+    let in_groups: FxHashSet<u32> = groups.iter().flatten().copied().collect();
+    let mut out = Vec::new();
+    let mut walked: FxHashSet<u32> = FxHashSet::default();
+    for &m in folders.iter().flatten() {
+        let mut stack = vec![m];
+        while let Some(d) = stack.pop() {
+            if !walked.insert(d) {
+                continue;
+            }
+            for &c in t.children(d) {
+                let nd = t.node(c);
+                if nd.flags & flags::DELETED != 0 {
+                    continue;
+                }
+                if nd.is_dir() || nd.child_count > 0 {
+                    stack.push(c);
+                } else if !in_groups.contains(&c) {
+                    out.push(c);
+                }
+            }
+        }
+    }
+    out
 }
 
 /// The content signature of folder `root` from each file's class (a content
@@ -293,7 +381,7 @@ fn content_sig(
         return m;
     }
     // (frame, all files read in full)
-    let mut stack: Vec<(Frame, bool)> = vec![(Frame { dir: root, next: 0, acc: 0, count: 0, bad: false, inside_store: false }, true)];
+    let mut stack: Vec<(Frame, bool)> = vec![(Frame::new(root, false, false), true)];
     while let Some(top) = stack.len().checked_sub(1) {
         let dir = stack[top].0.dir;
         let kids = t.children(dir);
@@ -320,7 +408,7 @@ fn content_sig(
                         memo.insert(root, None);
                         return None;
                     }
-                    None => stack.push((Frame { dir: c, next: 0, acc: 0, count: 0, bad: false, inside_store: false }, true)),
+                    None => stack.push((Frame::new(c, false, false), true)),
                 }
                 continue;
             }
@@ -942,16 +1030,16 @@ pub fn by_name_and_size(t: &Tree, groups: &[Vec<u32>]) -> Vec<DupGroup> {
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use super::*;
     use crate::tree::{TreeBuilder, TreeInfo, NONE};
 
-    const MB: u64 = 1 << 20;
+    pub(crate) const MB: u64 = 1 << 20;
 
     /// (path, size, flags, mtime); HARDLINK entries are all links of one file.
-    type F<'a> = (&'a str, u64, u32, u32);
+    pub(crate) type F<'a> = (&'a str, u64, u32, u32);
 
-    fn f(p: &str, size: u64) -> F<'_> {
+    pub(crate) fn f(p: &str, size: u64) -> F<'_> {
         (p, size, 0, 0)
     }
 
@@ -974,7 +1062,7 @@ mod tests {
         }
     }
 
-    fn win(files: &[F]) -> Tree {
+    pub(crate) fn win(files: &[F]) -> Tree {
         let mut b = TreeBuilder::new(true);
         b.root = b.push(NONE, "C:", flags::DIR | flags::FS_ROOT, 0, 0, 0);
         fill(&mut b, files);
@@ -982,7 +1070,7 @@ mod tests {
     }
 
     /// `files` on C: and `linux` in a WSL distro "Ubuntu".
-    fn with_wsl(files: &[F], linux: &[F]) -> Tree {
+    pub(crate) fn with_wsl(files: &[F], linux: &[F]) -> Tree {
         let mut all = files.to_vec();
         all.push(("wsl\\ext4.vhdx", 8 << 30, 0, 0));
         let mut t = win(&all);
