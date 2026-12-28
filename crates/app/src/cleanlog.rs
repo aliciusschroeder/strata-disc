@@ -624,16 +624,21 @@ pub fn export(runs: &[Run], mut info: serde_json::Value) -> Result<PathBuf, Stri
 /// Writes `v` as pretty JSON to a new file in the data folder,
 /// `<prefix>-<local date and time>.json`; returns its path.
 pub fn save_json(prefix: &str, v: &impl Serialize) -> Result<PathBuf, String> {
-    save_json_in(&crate::platform::data_dir(), prefix, v, fmt::now_secs() + utc_offset() * 60)
+    save_text(prefix, &serde_json::to_string_pretty(v).map_err(|e| e.to_string())?)
 }
 
-/// `save_json` into `dir`, stamped with `local` (local time in Unix seconds).
-fn save_json_in(dir: &Path, prefix: &str, v: &impl Serialize, local: i64) -> Result<PathBuf, String> {
+/// `save_json` for JSON that is written out already.
+pub fn save_text(prefix: &str, json: &str) -> Result<PathBuf, String> {
+    save_text_in(&crate::platform::data_dir(), prefix, json, fmt::now_secs() + utc_offset() * 60)
+}
+
+/// `save_text` into `dir`, stamped with `local` (local time in Unix seconds).
+fn save_text_in(dir: &Path, prefix: &str, json: &str, local: i64) -> Result<PathBuf, String> {
     std::fs::create_dir_all(dir).map_err(|e| e.to_string())?;
     // to the second, and numbered if that is taken: a file never replaces another
     let stamp = format!("{}-{:02}{:02}{:02}", fmt::date((local / 60).max(0) as u32), local / 3600 % 24, local / 60 % 60, local % 60);
     let p = (1..).map(|n| dir.join(if n == 1 { format!("{prefix}-{stamp}.json") } else { format!("{prefix}-{stamp}-{n}.json") })).find(|p| !p.exists()).unwrap_or_default();
-    std::fs::write(&p, serde_json::to_string_pretty(v).map_err(|e| e.to_string())?).map_err(|e| e.to_string())?;
+    std::fs::write(&p, json).map_err(|e| e.to_string())?;
     Ok(p)
 }
 
@@ -758,9 +763,9 @@ mod tests {
         let _ = std::fs::remove_dir_all(&dir);
         let v = serde_json::json!({ "runs": [] });
         // two saves in the same second: the second one is numbered
-        let a = save_json_in(&dir, "strata-diagnostics", &v, 1_760_000_007).unwrap();
-        let b = save_json_in(&dir, "strata-diagnostics", &v, 1_760_000_007).unwrap();
-        let c = save_json_in(&dir, "strata-system-report", &v, 1_760_000_007).unwrap();
+        let a = save_text_in(&dir, "strata-diagnostics", &v.to_string(), 1_760_000_007).unwrap();
+        let b = save_text_in(&dir, "strata-diagnostics", &v.to_string(), 1_760_000_007).unwrap();
+        let c = save_text_in(&dir, "strata-system-report", &v.to_string(), 1_760_000_007).unwrap();
         let name = |p: &Path| p.file_name().unwrap().to_string_lossy().into_owned();
         assert_eq!(name(&a), "strata-diagnostics-2025-10-09-085327.json");
         assert_eq!(name(&b), "strata-diagnostics-2025-10-09-085327-2.json");

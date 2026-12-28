@@ -173,7 +173,7 @@ fn treemap_bench(t: &strata_core::tree::Tree) {
 fn report(t: &Tree, env: &insights::Env) {
     let a = insights::analyze(t, &insights::Env { min_bytes: 1, excluded: Vec::new(), ..env.clone() });
     let t0 = Instant::now();
-    let inv = inventory::inventory(t, t.root, &a, &inventory::Limits::default(), &mut inventory::Anon::new(false));
+    let inv = inventory::inventory(t, t.root, &a, &inventory::Limits::default(), env.now, &mut inventory::Anon::new(false));
     let ms = t0.elapsed().as_millis();
     let size = serde_json::to_string(&inv).map_or(0, |s| s.len() as u64);
     println!("  inventory: {ms} ms (analysis of every size {} ms), {} unexplained of {}, report {}", a.ms, fmt::size(inv.unexplained), fmt::size(inv.bytes), fmt::size(size));
