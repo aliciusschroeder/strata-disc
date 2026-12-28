@@ -9,6 +9,7 @@ use strata_core::diag::Phases;
 #[cfg(windows)]
 use strata_core::diag::{Cause, Fallback, Step};
 use strata_core::insights::{Cmd, DockerDf, WslDistro};
+use strata_core::sizecheck::{finish_volume, Space};
 use strata_core::tree::{flags, ScanMethod, Tree, TreeBuilder, TreeInfo};
 use strata_core::walk::{self, Progress};
 
@@ -109,25 +110,6 @@ pub fn user_sid() -> Option<String> {
     {
         None
     }
-}
-
-/// Post-processing shared by all scan methods: free-space and unaccounted
-/// pseudo nodes so the root reflects the whole volume.
-fn finish_volume(mut tree: Tree, total: u64, free: u64) -> Tree {
-    tree.info.total_bytes = total;
-    tree.info.free_bytes = free;
-    let used = total.saturating_sub(free);
-    let counted = tree.used();
-    if used > counted {
-        let gap = used - counted;
-        if gap > (256 << 20) && gap * 100 > used {
-            tree.add_virtual_child(tree.root, "Unaccounted space", flags::UNACCOUNTED, 0, gap);
-        }
-    }
-    if free > 0 {
-        tree.add_virtual_child(tree.root, "Free space", flags::FREE, 0, free);
-    }
-    tree
 }
 
 pub fn now_secs() -> i64 {
@@ -435,13 +417,19 @@ pub fn drives() -> Vec<Drive> {
     }
     #[cfg(not(windows))]
     {
-        let (total, free) = statvfs("/").unwrap_or((0, 0));
+        let Space { total, free } = disk_space("/").unwrap_or(Space { total: 0, free: 0 });
         vec![Drive { letter: '/', root: "/".into(), label: "root".into(), fs: "ext4".into(), total, free, kind: DriveKind::Fixed, serial: 1 }]
     }
 }
 
+/// Size and free space of the volume at `root` now. None when it cannot be read.
+#[cfg(windows)]
+pub fn disk_space(root: &str) -> Option<Space> {
+    strata_core::win::disk_space(root)
+}
+
 #[cfg(not(windows))]
-fn statvfs(p: &str) -> Option<(u64, u64)> {
+pub fn disk_space(p: &str) -> Option<Space> {
     #[repr(C)]
     struct StatVfs {
         f_bsize: u64,
@@ -465,10 +453,11 @@ fn statvfs(p: &str) -> Option<(u64, u64)> {
     if unsafe { statvfs(c.as_ptr(), &mut s) } != 0 {
         return None;
     }
-    Some((s.f_blocks * s.f_frsize, s.f_bfree * s.f_frsize))
+    Some(Space { total: s.f_blocks * s.f_frsize, free: s.f_bfree * s.f_frsize })
 }
 
 /// Scans a drive: raw MFT when possible, parallel directory walk otherwise.
+/// Its size and free space are read again around the scan, not taken from `d`.
 pub fn scan_drive(d: &Drive, elevated: bool, prog: &Progress) -> Result<Tree, String> {
     let t0 = Instant::now();
     let threads = walk::default_threads();
@@ -483,6 +472,7 @@ pub fn scan_drive(d: &Drive, elevated: bool, prog: &Progress) -> Result<Tree, St
         linux: !cfg!(windows),
         ..Default::default()
     };
+    let before = disk_space(&d.root);
     #[cfg(windows)]
     let builder: TreeBuilder = {
         let mut b: Option<TreeBuilder> = None;
@@ -529,6 +519,11 @@ pub fn scan_drive(d: &Drive, elevated: bool, prog: &Progress) -> Result<Tree, St
     if prog.cancelled() {
         return Err("cancelled".into());
     }
+    let after = disk_space(&d.root);
+    #[cfg(windows)]
+    let reserved = strata_core::win::reserved_bytes(&d.root);
+    #[cfg(not(windows))]
+    let reserved = None;
     info.errors = prog.errors.load(Ordering::Relaxed);
     info.diag.unread = prog.take_unread(&d.root);
     let mut tree = finalize_timed(builder, info);
@@ -536,7 +531,7 @@ pub fn scan_drive(d: &Drive, elevated: bool, prog: &Progress) -> Result<Tree, St
     if tree.info.records == 0 {
         tree.info.records = tree.nodes.len() as u64;
     }
-    Ok(finish_volume(tree, d.total, d.free))
+    Ok(finish_volume(tree, before, after, reserved, Space { total: d.total, free: d.free }, elevated))
 }
 
 /// Reads the file table of drive `letter`.

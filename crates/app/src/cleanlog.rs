@@ -25,7 +25,8 @@ const SCHEMA: u32 = 1;
 
 /// Fields that hold Strata's or Windows' own words, never a name: left alone
 /// when names are replaced, or a user called "done" would garble them.
-pub(crate) const OWN_WORDS: &[&str] = &["app", "version", "os", "kind", "state", "status", "mode", "dest", "step", "scan_method", "fs", "theme", "color_mode", "wsl_cards"];
+pub(crate) const OWN_WORDS: &[&str] =
+    &["app", "version", "os", "kind", "state", "status", "mode", "dest", "step", "scan_method", "fs", "theme", "color_mode", "wsl_cards", "not_read"];
 
 /// A history snapshot that could not be saved.
 #[derive(Clone, Debug, Serialize)]
@@ -460,14 +461,15 @@ impl crate::app::StrataApp {
             // the scan's state is its latest one's; the rest is of the tree shown, which a failed rescan keeps
             let (state, error) = v.scan.told();
             let phases = diag.map(|d| d.phases).unwrap_or_default();
-            out.push(serde_json::json!({
+            let mut vol = serde_json::json!({
                 "name": v.name,
                 "title": v.title,
                 "kind": format!("{:?}", v.kind),
                 "root": v.root_path,
                 "fs": info.map(|i| i.fs.clone()),
-                "total": info.map(|i| i.total_bytes),
-                "free": v.drive.as_ref().map(|d| d.free).or(info.map(|i| i.free_bytes)),
+                // a scanned folder has no size of its own: null, not 0
+                "total": info.map(|i| i.total_bytes).filter(|&b| b > 0),
+                "free": v.drive.as_ref().map(|d| d.free).or(info.filter(|i| i.total_bytes > 0).map(|i| i.free_bytes)),
                 "state": state,
                 "error": error,
                 "scan_method": info.map(|i| format!("{:?}", i.method)),
@@ -499,7 +501,12 @@ impl crate::app::StrataApp {
                         "unreadable_folders": info.map(|i| &i.diag.unread),
                     })
                 }).collect::<Vec<_>>(),
-            }));
+            });
+            // drives only: nothing to compare a folder or a disk image with
+            if let Some((i, c)) = info.and_then(|i| Some((i, i.check.as_ref()?))) {
+                vol["size_check"] = c.json(i);
+            }
+            out.push(vol);
         }
         out
     }
@@ -849,6 +856,7 @@ mod tests {
         use crate::platform::{Drive, DriveKind};
         use crate::state::{ScanState, Volume};
         use strata_core::diag::{Fallback, MftCounts, Phases, ScanDiag, Step, Unread};
+        use strata_core::sizecheck::SizeCheck;
         use strata_core::tree::{flags, ScanMethod, TreeBuilder, TreeInfo, NONE};
         let cc = eframe::CreationContext::_new_kittest(egui::Context::default());
         let mut app = StrataApp::new(&cc, crate::app::Opts { demo: true, no_autoscan: true, ..Default::default() });
@@ -873,7 +881,8 @@ mod tests {
                     mft: Some(MftCounts { bad_fixups: 2, ..Default::default() }),
                     phases: Phases { read: Some(10), parse: None, assemble: Some(3) },
                 };
-                v.tree = Some(std::sync::Arc::new(b.finalize(TreeInfo { root_path: root, method: ScanMethod::Walk, errors: 7, diag, ..Default::default() })));
+                let check = Some(SizeCheck { before: None, after: None, counted: 0, orphans: None, shadow_copies: None, reserved: None, elevated: true });
+                v.tree = Some(std::sync::Arc::new(b.finalize(TreeInfo { root_path: root, method: ScanMethod::Walk, errors: 7, diag, check, ..Default::default() })));
             }
             v.scan = scan;
             app.vols.push(v);
@@ -934,6 +943,13 @@ mod tests {
         assert!(d["runs"][0]["entries"][0]["errors"][2]["msg"].as_str().unwrap().starts_with("no key <sid1>_Classes for <user1>"), "{:#}", d["runs"]);
         // what is no name stays
         assert_eq!((&d["runs"][0]["kind"], &d["volumes"][4]["fallback"]["step"]), (&"delete".into(), &"open_volume".into()));
+        // a user named like a word of Strata's own texts does not garble them
+        let not_read = |d: &serde_json::Value| d["volumes"][4]["size_check"]["not_read"].clone();
+        let as_is = not_read(&d);
+        assert!(as_is.to_string().contains("the system did not report it"), "{as_is}");
+        app.settings.excluded.push("C:\\Users\\system\\x".into());
+        let d = app.diagnostics();
+        assert_eq!((&d["settings"]["excluded"][2], not_read(&d)), (&"C:\\Users\\<user5>\\x".into(), as_is));
         // nor does the system report's list of volumes
         let mut anon = app.anon();
         let r = app.system_json(&mut anon);

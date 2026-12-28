@@ -22,6 +22,7 @@ Ships as one portable `strata.exe` with the WSL helper embedded. No installer.
 - Cleanup: a confirmed plan moves items to the Recycle Bin or deletes them (every folder of an item in parallel; the next item begins as the one before nears its end, small items together), deletes inside WSL through the helper, runs the cleaning commands some locations require, and optionally compacts affected WSL disks with `diskpart`. Runs can be stopped part-way (the items under way keep what is left of them, items not begun stay whole) and are logged to `%LOCALAPPDATA%\Strata\cleanups.jsonl` (last 300).
 - Diagnostics: Settings › Diagnostics saves a JSON file for a bug report: how each drive was scanned and why a scan failed or fell back to walking folders, what could not be read, the time per phase, and every logged cleanup. User names and account SIDs are replaced by default.
 - Reports: the right-click menu of a folder, a drive tab's menu and Settings › Diagnostics save a JSON inventory of a folder, a drive or every scanned drive to `%LOCALAPPDATA%\Strata`, made for extending Strata's rules: file types per extension, flags, the rules and insights that matched, and the largest folders and frequent folder names nothing identifies yet, plus volumes, WSL, Docker and relocated tool caches. Sizes, names and paths only; user names and account SIDs are replaced by default.
+- Size check: each drive scan is compared with the used space Windows reports. Missing space shows as "Unaccounted space", a surplus as a note in the status bar; diagnostics and reports list the difference with its known causes (reserved storage, changes during the scan, orphaned files).
 
 ## Search
 
@@ -94,7 +95,7 @@ Strata runs once per user and logon session. A second start passes its paths to 
 
 | Path | Contents |
 |---|---|
-| `crates/core` | `strata-core`: tree, NTFS reader, directory walkers, disk image readers (VHDX, VMDK, partition tables, ext4), tree deletion, tree codec, insights and knowledge base, duplicates, history, search, demo data, start arguments and the single-instance messages |
+| `crates/core` | `strata-core`: tree, NTFS reader, directory walkers, disk image readers (VHDX, VMDK, partition tables, ext4), tree deletion, tree codec, insights and knowledge base, duplicates, history, size check, search, demo data, start arguments and the single-instance messages |
 | `crates/wslhelper` | `strata-wslhelper`: static musl binary with the commands `scan`, `info`, `hash` and `rm` |
 | `crates/app` | `strata`: egui/eframe application |
 | `tools/` | Wine screenshot and interaction scripts, a Wine check of the single instance and Explorer's menu entries, NTFS test image builder, a check of the disk image readers against qemu-img and ntfs-3g |

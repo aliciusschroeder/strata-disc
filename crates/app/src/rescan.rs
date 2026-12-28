@@ -316,10 +316,7 @@ fn scan_again(tg: &RescanTargets, disks: &[String], prog: &Progress, drive: Opti
             Err(e) => errors.extend(places.iter().map(|p| (p.0.clone(), e.clone()))),
         }
     }
-    #[cfg(windows)]
-    let drive = drive.and_then(strata_core::win::volume_info).map(|v| (v.total, v.free));
-    #[cfg(not(windows))]
-    let drive = drive.and(None);
+    let drive = drive.and_then(platform::disk_space).map(|s| (s.total, s.free));
     (parts, errors, drive)
 }
 
