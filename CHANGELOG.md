@@ -9,6 +9,8 @@
 - Strata runs as one window per user: a start while it is running hands its folders, drives and disk images to that window, which opens each as a tab and comes to the front, also from minimized. Several folders selected in Explorer become several tabs; at most three scan at a time and a tab that waits says so. `--demo` stays a window of its own.
 - A drive named on the command line or sent from Explorer (`C:\`) opens the drive's own tab and is scanned as a drive (raw MFT when elevated, WSL disks, history) instead of a folder tab.
 - Folder, drive and system reports say how the duplicate search came to its result: whether it is done, its duration, the files and folders compared and left out per reason (too small, online-only, system folder, unreadable, over the file limit and so on), the files sampled and read in full on Windows and in each distro, the read budget and the groups it left unconfirmed, and the confirmed and likely sets. A folder report also says why the files of that folder were left out. Counts and sizes only.
+- Size check: every scan of a drive compares what it counted with what Windows reports as used, before and after the scan. The diagnostics export and the reports list the signed difference for each drive in bytes and percent, how much of it reserved storage, a change of free space during the scan and orphaned files account for, the shadow copies, the number of unreadable folders, and what is left without a cause (`size_check`). A figure that could not be read is `null` and named with the reason.
+- When a scan counts clearly too much (more than 256 MB and more than 1% of the used space, the limits "Unaccounted space" has), the status bar says so, with the possible causes on hover.
 
 ### Changed
 
@@ -19,6 +21,9 @@
 
 ### Fixed
 
+- F5 used the free space a drive had when Strata started, so after a large download or delete "Free space", "Unaccounted space", the drive's tab and the growth card were wrong until a restart. Size and free space are read again with every scan.
+- When a drive's free space could not be read after a cleanup or a rescan of single items, it was taken as 0; the last known value stays now.
+- The exports gave a scanned folder a size and free space of 0; both are `null` now.
 - A drive passed in quotes (`strata "C:\"`, as Explorer writes it) was read as `C:"` and not found.
 - With many folder tabs, the tab on screen no longer runs under the search box: the tabs before it move into the "…" menu.
 

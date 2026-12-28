@@ -130,6 +130,9 @@ pub struct TreeInfo {
     /// What an image scan read: "VHDX, dynamic, GPT".
     #[serde(default)]
     pub source: String,
+    /// What the scan of a drive counted against what the system reports as used, as of the scan.
+    #[serde(default)]
+    pub check: Option<crate::sizecheck::SizeCheck>,
 }
 
 /// A Linux filesystem grafted into a host tree under a virtual-disk container.
