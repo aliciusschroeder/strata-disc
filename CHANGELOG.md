@@ -16,6 +16,7 @@
 - WSLg's debug traces are recognized: the Temporary files card lists the Remote Desktop client traces in `%TEMP%\DiagOutputDir\RdClientAutoTrace`, of which every WSL start leaves about 10 MB behind. Cleaning leaves the newest one, which a running client still writes; "What is this?" tells how to stop them.
 - Size check: every scan of a drive compares what it counted with what Windows reports as used, before and after the scan. The diagnostics export and the reports list the signed difference for each drive in bytes and percent, how much of it reserved storage, a change of free space during the scan and orphaned files account for, the shadow copies, the number of unreadable folders, and what is left without a cause (`size_check`). A figure that could not be read is `null` and named with the reason.
 - When a scan counts clearly too much (more than 256 MB and more than 1% of the used space, the limits "Unaccounted space" has), the status bar says so, with the possible causes on hover.
+- Windows Update downloads: cumulative updates that are already installed are listed on their own ("Installed update 26100.9711", with its KB numbers), told by comparing their build with the running Windows. An unpacked one that waits to be installed is kept when the download folder is cleaned.
 
 ### Changed
 
@@ -28,6 +29,7 @@
 
 ### Fixed
 
+- A folder tab opened on the Windows folder or a folder inside it (`C:\Windows\SoftwareDistribution`) shows the insights a scan of the drive finds there; it showed none.
 - F5 used the free space a drive had when Strata started, so after a large download or delete "Free space", "Unaccounted space", the drive's tab and the growth card were wrong until a restart. Size and free space are read again with every scan.
 - When a drive's free space could not be read after a cleanup or a rescan of single items, it was taken as 0; the last known value stays now.
 - The exports gave a scanned folder a size and free space of 0; both are `null` now.
