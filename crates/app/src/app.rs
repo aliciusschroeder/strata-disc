@@ -1094,6 +1094,10 @@ impl StrataApp {
                         Ok(t) => {
                             let ms = t.info.scan_ms;
                             let n = t.info.records;
+                            // the tab shows the drive's space as the scan found it
+                            if let Some(d) = self.vols[i].drive.as_mut() {
+                                (d.total, d.free) = (t.info.total_bytes, t.info.free_bytes);
+                            }
                             self.install_tree(i, t, true);
                             if i == self.cur {
                                 self.toast(format!("Scanned {} in {} · {} entries", self.vols[i].name, fmt::duration_ms(ms), fmt::count(n)), true);
@@ -2245,12 +2249,10 @@ impl StrataApp {
             let gen = rep.gens.get(&vi).copied().unwrap_or(u64::MAX);
             // the volume's real free space after deleting
             let mut free = None;
-            #[cfg(windows)]
             if let Some(d) = self.vols[vi].drive.as_mut() {
-                if let Some(info) = strata_core::win::volume_info(&d.root) {
-                    d.free = info.free;
-                    d.total = info.total;
-                    free = Some(info.free);
+                if let Some((total, f)) = platform::drive_space(&d.root) {
+                    (d.total, d.free) = (total, f);
+                    free = Some(f);
                 }
             }
             let sid = self.sid_for(vi);
@@ -3309,6 +3311,48 @@ mod tests {
         assert!(!prog.cancelled() && app.on_drive.is_empty() && !app.vols[f].scan.busy() && app.vols[d].scan.busy());
         // a folder on no drive tab is walked
         assert_eq!(app.drive_of(0), None);
+    }
+
+    #[test]
+    fn a_scan_reads_the_drives_space_again() {
+        let cc = eframe::CreationContext::_new_kittest(egui::Context::default());
+        let mut app = StrataApp::new(&cc, Opts { demo: true, no_autoscan: true, ..Default::default() });
+        // walked, not read from an MFT
+        app.elevated = false;
+        // an empty folder stands in for the drive: a scan without files leaves no history behind
+        let dir = std::env::temp_dir().join(format!("strata-space-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let root = dir.to_string_lossy().into_owned();
+        let (total, _) = platform::drive_space(&root).unwrap();
+        // what the drive had when it was listed, long ago
+        let dr = platform::Drive { letter: 'X', root: root.clone(), label: String::new(), fs: "NTFS".into(), total: 5, free: 3, kind: DriveKind::Fixed, serial: 0 };
+        app.vols.push(Volume::new("X:".into(), "Local Disk".into(), Some(dr), VolKind::Drive, root.clone()));
+        let i = app.vols.len() - 1;
+        let scan = |app: &mut StrataApp| {
+            // (what F5 runs; `rescan_volume` would scan the demo)
+            app.start_scan(i);
+            loop {
+                match app.rx.recv_timeout(std::time::Duration::from_secs(60)) {
+                    Ok(Msg::Scanned(v, r)) if v == i => {
+                        app.tx.send(Msg::Scanned(v, r)).unwrap();
+                        app.process_msgs();
+                        break app.vols[i].tree.clone().unwrap();
+                    }
+                    Ok(_) => {}
+                    Err(e) => panic!("{e}"),
+                }
+            }
+        };
+        let t = scan(&mut app);
+        let d = app.vols[i].drive.clone().unwrap();
+        // the tree, its free space row, the tab and the snapshot agree on the new figures
+        assert_eq!((t.info.total_bytes, d.total), (total, total));
+        assert!(d.free != 3 && d.free == t.info.free_bytes);
+        assert_eq!(t.children(t.root).iter().map(|&c| t.node(c)).find(|n| n.flags & flags::FREE != 0).map_or(0, |n| n.alloc), d.free);
+        assert_eq!(history::take(&t, "x", 0, 32 << 20).drive_used, Some(total - d.free));
+        // a drive that no longer answers has no space, rather than none left
+        std::fs::remove_dir_all(&dir).unwrap();
+        assert_eq!(platform::drive_space(&root), None);
     }
 
     #[test]

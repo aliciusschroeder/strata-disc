@@ -19,6 +19,7 @@
 ### Fixed
 
 - A drive passed in quotes (`strata "C:\"`, as Explorer writes it) was read as `C:"` and not found.
+- F5 reads the drive's total and free space again instead of reusing the figures from when Strata was started. After files were added or deleted outside Strata, "Free space", "Unaccounted space", the drive tab, the growth card's headline and the saved history snapshot were off by their size until a restart.
 - With many folder tabs, the tab on screen no longer runs under the search box: the tabs before it move into the "…" menu.
 
 ## [1.3.0] - 2026-12-28

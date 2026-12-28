@@ -424,6 +424,16 @@ pub fn drives() -> Vec<Drive> {
     }
 }
 
+/// Total and free bytes of the drive at `root` as they are now. None if they
+/// cannot be read (the drive is gone, a server does not answer).
+pub fn drive_space(root: &str) -> Option<(u64, u64)> {
+    #[cfg(windows)]
+    let space = strata_core::win::volume_info(root).map(|v| (v.total, v.free));
+    #[cfg(not(windows))]
+    let space = statvfs(root);
+    space.filter(|s| s.0 > 0)
+}
+
 #[cfg(not(windows))]
 fn statvfs(p: &str) -> Option<(u64, u64)> {
     #[repr(C)]
@@ -453,6 +463,7 @@ fn statvfs(p: &str) -> Option<(u64, u64)> {
 }
 
 /// Scans a drive: raw MFT when possible, parallel directory walk otherwise.
+/// The tree has the drive's total and free space as they are after the scan.
 pub fn scan_drive(d: &Drive, elevated: bool, prog: &Progress) -> Result<Tree, String> {
     let t0 = Instant::now();
     let threads = walk::default_threads();
@@ -517,7 +528,9 @@ pub fn scan_drive(d: &Drive, elevated: bool, prog: &Progress) -> Result<Tree, St
     if tree.info.records == 0 {
         tree.info.records = tree.nodes.len() as u64;
     }
-    Ok(finish_volume(tree, d.total, d.free))
+    // `d` may be from long before the scan
+    let (total, free) = drive_space(&d.root).unwrap_or((d.total, d.free));
+    Ok(finish_volume(tree, total, free))
 }
 
 /// Scans an arbitrary folder with the directory walker.
