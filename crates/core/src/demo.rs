@@ -559,6 +559,12 @@ fn win_tree(seed: u64) -> (Tree, u32, u32) {
     ] {
         s.fl(wc, name, mb * MB, age, 0);
     }
+    // a trace of WSLg's Remote Desktop client per WSL start
+    let rd = s.path(temp, "DiagOutputDir\\RdClientAutoTrace");
+    for i in 0..140u32 {
+        let (day, start) = (i / 20, i % 20);
+        s.fl(rd, &format!("RdClientAutoTrace-WppAutoTrace-202510{:02}-{:02}1249-{:03}.etl", 10 - day, 22 - start, 100 + i), 10 * MB, 1 + day, 0);
+    }
     let uwer = s.path(local, "Microsoft\\Windows\\WER\\ReportArchive\\AppCrash_blender.exe_6f2c41d8e0a7b3c5");
     s.fl(uwer, "memory.hdmp", 310 * MB, 64, 0);
     s.fl(uwer, "Report.wer", 24 * 1024, 64, 0);

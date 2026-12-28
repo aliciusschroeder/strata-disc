@@ -66,6 +66,9 @@ pub struct LocRule {
     pub alts: &'static [AltRule],
     /// Children that cleaning always leaves in place, whatever else is excluded.
     pub keep: &'static [&'static str],
+    /// Globs for files directly inside: cleaning always leaves the newest match of each
+    /// in place, the one a running program still writes.
+    pub keep_newest: &'static [&'static str],
 }
 
 /// Another way to clean a location, e.g. deleting a whole store where the
@@ -87,6 +90,10 @@ impl LocRule {
     /// The rule with its own "What is this?" text instead of its group's.
     const fn about(self, what: &'static str, how: &'static str) -> LocRule {
         LocRule { what, how, ..self }
+    }
+    /// The rule leaving the newest file of each glob in place.
+    const fn keeping_newest(self, keep_newest: &'static [&'static str]) -> LocRule {
+        LocRule { keep_newest, ..self }
     }
 }
 
@@ -249,8 +256,8 @@ pub static GROUPS: &[Group] = &[
       "Re-downloadable, but large; delete what you no longer use.",
       None, false),
     g("temp", "Temporary files", Category::System, Safety::Safe,
-      "Leftovers of installers and apps in the Temp folders.",
-      "Strata only selects items older than 7 days; files in use cannot be deleted and are skipped.",
+      "Leftovers of installers and apps in the Temp folders, including debug traces of WSLg's Remote Desktop client.",
+      "Of the Temp folders themselves Strata only takes items older than 7 days; files in use cannot be deleted and are skipped.",
       None, false),
     g("windows-update", "Windows Update & upgrade leftovers", Category::System, Safety::Safe,
       "Downloaded update packages, Delivery Optimization cache and previous Windows installations.",
@@ -310,15 +317,15 @@ const W: Scope = Scope::Windows;
 const L: Scope = Scope::Linux;
 
 const fn loc(group: &'static str, path: &'static str, scope: Scope, label: &'static str, safety: Safety, clean: Clean) -> LocRule {
-    LocRule { group, path, scope, label, safety, clean, cmd: None, admin: false, what: "", how: "", mode: "", alts: &[], keep: &[] }
+    LocRule { group, path, scope, label, safety, clean, cmd: None, admin: false, what: "", how: "", mode: "", alts: &[], keep: &[], keep_newest: &[] }
 }
 
 const fn locc(group: &'static str, path: &'static str, scope: Scope, label: &'static str, safety: Safety, clean: Clean, cmd: &'static str, admin: bool) -> LocRule {
-    LocRule { group, path, scope, label, safety, clean, cmd: Some(cmd), admin, what: "", how: "", mode: "", alts: &[], keep: &[] }
+    LocRule { group, path, scope, label, safety, clean, cmd: Some(cmd), admin, what: "", how: "", mode: "", alts: &[], keep: &[], keep_newest: &[] }
 }
 
 const fn info(path: &'static str, scope: Scope, label: &'static str, what: &'static str, how: &'static str, safety: Safety) -> LocRule {
-    LocRule { group: "", path, scope, label, safety, clean: Clean::None, cmd: None, admin: false, what, how, mode: "", alts: &[], keep: &[] }
+    LocRule { group: "", path, scope, label, safety, clean: Clean::None, cmd: None, admin: false, what, how, mode: "", alts: &[], keep: &[], keep_newest: &[] }
 }
 
 use Clean::{Command as Cmd, Contents, Delete, OlderThan};
@@ -369,7 +376,7 @@ pub static LOCATIONS: &[LocRule] = &[
     locc("js-caches", "{local}\\ms-playwright", W, "Playwright browsers", Review, Delete, "npx playwright uninstall --all", false),
     LocRule { group: "js-caches", path: "{local}\\ms-playwright-go", scope: W, label: "Playwright-Go driver", safety: Safe, clean: Delete, cmd: None, admin: false,
       what: "The Node.js runtime and Playwright package that playwright-go downloads to drive browsers; the browsers themselves are in ms-playwright.",
-      how: "Programs that call playwright.Install() download it again; otherwise run `go run github.com/playwright-community/playwright-go/cmd/playwright@latest install`.", mode: "", alts: &[], keep: &[] },
+      how: "Programs that call playwright.Install() download it again; otherwise run `go run github.com/playwright-community/playwright-go/cmd/playwright@latest install`.", mode: "", alts: &[], keep: &[], keep_newest: &[] },
     loc("js-caches", "{home}\\.cache\\puppeteer", W, "Puppeteer browsers", Review, Delete),
     loc("js-caches", "{local}\\Cypress\\Cache", W, "Cypress binaries", Safe, Delete),
     loc("js-caches", "{local}\\electron\\Cache", W, "Electron downloads", Safe, Delete),
@@ -446,7 +453,7 @@ pub static LOCATIONS: &[LocRule] = &[
     loc("browser-caches", "{local}\\Google\\Chrome\\User Data\\optimization_guide_model_store", W, "Chrome › On-device models", Safe, Delete),
     LocRule { group: "browser-caches", path: "{local}\\Google\\Chrome\\User Data\\OptGuideOnDeviceModel", scope: W, label: "Chrome › Gemini Nano model", safety: Review, clean: Delete, cmd: None, admin: false,
       what: "The on-device AI model Chrome downloads for its built-in AI features (about 4 GB).",
-      how: "Chrome downloads it again unless the GenAILocalFoundationalModelSettings policy is set to 1, or the on-device AI option is turned off in chrome://settings/system.", mode: "", alts: &[], keep: &[] },
+      how: "Chrome downloads it again unless the GenAILocalFoundationalModelSettings policy is set to 1, or the on-device AI option is turned off in chrome://settings/system.", mode: "", alts: &[], keep: &[], keep_newest: &[] },
     loc("browser-caches", "{local}\\Microsoft\\Edge\\User Data\\*\\Cache", W, "Edge › {star} › HTTP cache", Safe, Delete),
     loc("browser-caches", "{local}\\Microsoft\\Edge\\User Data\\*\\Code Cache", W, "Edge › {star} › Code cache", Safe, Delete),
     loc("browser-caches", "{local}\\Microsoft\\Edge\\User Data\\*\\Service Worker\\CacheStorage", W, "Edge › {star} › Service worker cache", Safe, Delete),
@@ -516,6 +523,14 @@ pub static LOCATIONS: &[LocRule] = &[
     loc("temp", "{local}\\Microsoft\\Windows\\INetCache", W, "Internet cache", Safe, Contents),
     loc("temp", "{temp}\\WinGet", W, "winget downloads", Safe, Delete),
     loc("temp", "{temp}\\chocolatey", W, "Chocolatey downloads", Safe, Delete),
+    // msrdc.exe, which WSLg starts with every WSL start, leaves a trace of about 10 MB each time
+    loc("temp", "{temp}\\DiagOutputDir\\RdClientAutoTrace", W, "Remote Desktop client traces (WSLg)", Safe, Contents)
+        .about(
+            "Debug traces (.etl) of Microsoft's Remote Desktop client, which WSL runs in the background to show Linux GUI apps (WSLg); the Azure Virtual Desktop client writes them here too. Every start leaves a trace of about 10 MB behind, however short it was, so a PC where WSL starts and stops often collects many GB. They are mainly useful to Microsoft support.",
+            "Safe to delete; Strata leaves the newest trace, which a running client still writes. Hundreds from a few days mean that something, such as a scheduled task, keeps starting WSL. To stop the traces, set `WSLG_USE_MSTSC=true` under [system-distro-env] in %UserProfile%\\.wslgconfig (WSLg then uses the Remote Desktop client of Windows), or `guiApplications=false` under [wsl2] in %UserProfile%\\.wslconfig if you use no Linux GUI apps, then run `wsl --shutdown`.",
+        )
+        .keeping_newest(&["RdClientAutoTrace-*.etl", "MSRDCEventProcessor*.etl"]),
+    info("{temp}\\DiagOutputDir", W, "Remote Desktop client diagnostics", "Where Microsoft's Remote Desktop client writes its debug traces, also when WSL runs it to show Linux GUI apps (WSLg).", "The traces in RdClientAutoTrace are safe to delete; the Temporary files card lists them once they take up space.", Info),
     locc("windows-update", UPDATE_DOWNLOADS, W, "Windows Update downloads", Safe, Contents, "", true),
     locc("windows-update", "{windir}\\ServiceProfiles\\NetworkService\\AppData\\Local\\Microsoft\\Windows\\DeliveryOptimization\\Cache", W, "Delivery Optimization cache", Safe, Cmd, "Delete-DeliveryOptimizationCache -Force", true),
     locc("windows-update", "{windir}\\SoftwareDistribution\\DeliveryOptimization", W, "Delivery Optimization cache", Safe, Cmd, "Delete-DeliveryOptimizationCache -Force", true),
@@ -565,7 +580,7 @@ pub static LOCATIONS: &[LocRule] = &[
     // installer and vswhere no longer know Visual Studio is installed
     LocRule { group: "dev-installers", path: "{pd}\\Microsoft\\VisualStudio\\Packages", scope: W, label: "Visual Studio installer cache", safety: Safe, clean: Delete, cmd: None, admin: true,
       what: "Packages the Visual Studio Installer keeps after installing, for repairs and updates.",
-      how: "Safe to delete; the installer downloads payloads again when a repair or update needs them. The _Instances folder (its record of installed instances) is always kept. Run `vs_installer.exe --nocache` (or set the KeepDownloadedPayloads policy to 0) so it stops keeping them.", mode: "", alts: &[], keep: &["_Instances"] },
+      how: "Safe to delete; the installer downloads payloads again when a repair or update needs them. The _Instances folder (its record of installed instances) is always kept. Run `vs_installer.exe --nocache` (or set the KeepDownloadedPayloads policy to 0) so it stops keeping them.", mode: "", alts: &[], keep: &["_Instances"], keep_newest: &[] },
     info("{pd}\\Microsoft\\VisualStudio\\Packages\\_Instances", W, "Visual Studio instance records",
       "The Visual Studio Installer's record of every installed Visual Studio instance (state.json per instance), read by the installer, vswhere and build tools.",
       "Never delete it; Strata keeps it when cleaning the installer cache around it.", Info),

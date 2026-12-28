@@ -886,6 +886,12 @@ impl<'a> Ctx<'a> {
         // children that always stay, whether excluded from insights or tiny:
         // the cleanup goes around them and the item does not count them
         it.keep = r.keep.iter().filter_map(|k| self.t.find_child_ci(node, k)).filter(|&c| self.live(c)).collect();
+        let mut names: Vec<&str> = it.keep.iter().map(|&c| self.t.name(c)).collect();
+        let newest: Vec<u32> = r.keep_newest.iter().filter_map(|g| self.newest_file(node, g)).filter(|c| !it.keep.contains(c)).collect();
+        if !newest.is_empty() {
+            names.push("the newest");
+            it.keep.extend(newest);
+        }
         if !it.keep.is_empty() {
             let kept: u64 = it.keep.iter().map(|&c| self.t.exclusive_alloc(c)).sum();
             let sweeps = |c: &Clean| matches!(c, Clean::Delete | Clean::Contents);
@@ -895,11 +901,19 @@ impl<'a> Ctx<'a> {
             for a in it.alts.iter_mut().filter(|a| sweeps(&a.clean)) {
                 a.bytes = a.bytes.saturating_sub(kept);
             }
-            let names: Vec<&str> = it.keep.iter().map(|&c| self.t.name(c)).collect();
             let keeps = format!("keeps {}", names.join(", "));
             it.note = if it.note.is_empty() { keeps } else { format!("{} · {keeps}", it.note) };
         }
         it
+    }
+
+    /// The newest file directly in `dir` that matches `glob`. Times are whole
+    /// minutes, so files of the same minute go by name, which holds the time
+    /// a trace was started.
+    fn newest_file(&self, dir: u32, glob: &str) -> Option<u32> {
+        let t = self.t;
+        let files = t.children(dir).iter().copied().filter(|&c| !t.is_dir(c) && self.live(c) && glob_match(glob, t.name(c)));
+        files.max_by_key(|&c| (t.node(c).mtime, t.name_bytes(c)))
     }
 
     /// Which side of the machine an item is on: None on Windows, the distro
@@ -1226,7 +1240,11 @@ impl<'a> Ctx<'a> {
             let Some(i) = self.item_at(&keys, loc) else { continue };
             // a kept item (nothing to clean) stays behind when the folder around it is
             // swept; its size takes a walk of the subtree when it has hard links
-            let bytes = if i.clean == Clean::None && i.bytes == 0 { t.exclusive_alloc(i.node) } else { i.bytes };
+            let mut bytes = if i.clean == Clean::None && i.bytes == 0 { t.exclusive_alloc(i.node) } else { i.bytes };
+            // so does what a listed item always keeps (one with less to free is dropped, see finish)
+            if bytes >= 1 << 20 {
+                bytes += i.keep.iter().map(|&c| t.exclusive_alloc(c)).sum::<u64>();
+            }
             if bytes > 0 {
                 deductions.push((outer, bytes, mtime));
             }
@@ -3281,6 +3299,58 @@ mod tests {
         // a folder that only starts like it
         let t = scan("C:\\Windows.old\\SoftwareDistribution", &update_downloads);
         assert!(update_items(&analyze(&t, &running(9711))).is_empty());
+    }
+
+    /// Issue #22: WSLg's Remote Desktop client leaves a trace of 10 MB per start.
+    #[test]
+    fn remote_desktop_client_traces_keep_the_newest() {
+        const T: u32 = 29_000_000;
+        let trace = |s: &str| format!("RdClientAutoTrace-WppAutoTrace-{s}.etl");
+        let build = |traces: &[(&str, u32)]| {
+            let (mut b, r) = win_tree();
+            let temp = mkdirs(&mut b, r, "Users/me/AppData/Local/Temp");
+            file(&mut b, temp, "old.tmp", 50 * MB);
+            let d = mkdirs(&mut b, temp, "DiagOutputDir/RdClientAutoTrace");
+            for &(s, mtime) in traces {
+                b.push(d, &trace(s), 0, 10 * MB, 10 * MB, mtime);
+            }
+            b.push(d, "MSRDCEventProcessor_1.etl", 0, 4096, 4096, T - 9000);
+            b.push(d, "MSRDCEventProcessor_2.etl", 0, 4096, 4096, T);
+            b.finalize(TreeInfo { root_path: "C:\\".into(), ..Default::default() })
+        };
+        const DIR: &str = "Users\\me\\AppData\\Local\\Temp\\DiagOutputDir\\RdClientAutoTrace";
+        // the last two were started 30 seconds apart, in the same minute; the newest is neither first nor last
+        let t = build(&[("20261220-101249-100", T - 6000), ("20261224-055751-307", T), ("20261224-055721-900", T), ("20261222-094249-200", T - 3000)]);
+        let mut e = env();
+        e.now = T + 10;
+        let a = analyze(&t, &e);
+        let card = a.insights.iter().find(|i| i.id == "temp").expect("temp card");
+        let d = t.resolve(DIR).unwrap();
+        let it = card.items.iter().find(|i| i.node == d).expect("traces item");
+        assert!(it.selected && it.clean == Clean::Contents && !it.admin);
+        let mut kept: Vec<&str> = it.keep.iter().map(|&c| t.name(c)).collect();
+        kept.sort();
+        assert_eq!(kept, ["MSRDCEventProcessor_2.etl", &trace("20261224-055751-307")]);
+        assert_eq!(it.note, "keeps the newest");
+        assert_eq!((it.bytes, it.size), (30 * MB + 4096, 40 * MB + 8192));
+        // Temp by age (recent traces: only its own old file) does not count them
+        let temp = t.resolve("Users\\me\\AppData\\Local\\Temp").unwrap();
+        assert_eq!(item_at(&a, temp).bytes, 50 * MB);
+        // once all are older than a week the sweep goes around the folder, the kept traces included
+        e.now = T + 10 * DAY;
+        let a = analyze(&t, &e);
+        assert_eq!((item_at(&a, temp).bytes, item_at(&a, d).bytes), (50 * MB, 30 * MB + 4096));
+        // "What is this?" explains the folder and the one around it
+        let x = explain(&t, d, &a).unwrap();
+        assert!(x.what.contains("WSLg") && x.how.contains(".wslgconfig"));
+        assert_eq!(explain(&t, t.parent(d).unwrap(), &a).map(|x| x.title), Some("Remote Desktop client diagnostics".into()));
+
+        // a single trace is the running client's: nothing to offer
+        e.now = T + 10;
+        let t = build(&[("20261224-055751-307", T)]);
+        let a = analyze(&t, &e);
+        let d = t.resolve(DIR).unwrap();
+        assert!(a.insights.iter().flat_map(|i| &i.items).all(|i| i.node != d));
     }
 
     #[test]
