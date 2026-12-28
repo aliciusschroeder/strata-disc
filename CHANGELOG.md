@@ -10,6 +10,9 @@
 - A drive named on the command line or sent from Explorer (`C:\`) opens the drive's own tab and is scanned as a drive (raw MFT when elevated, WSL disks, history) instead of a folder tab.
 - Folder, drive and system reports describe the reported folder itself, also inside a location Strata knows, and every folder it cannot identify in more detail: file name patterns with digits, GUIDs, long hex strings and user names replaced (`Trace-#-#.etl`) and their count, bytes and size range, bytes and files per age group, smallest, median and largest file, neighbouring folders, and files that mark a tool or project. Only patterns of at least three files are listed; the others are counted.
 
+- Size check: every scan of a drive compares what it counted with what Windows reports as used, before and after the scan. The diagnostics export and the reports list the signed difference for each drive in bytes and percent, how much of it reserved storage, a change of free space during the scan and orphaned files account for, the shadow copies, the number of unreadable folders, and what is left without a cause (`size_check`). A figure that could not be read is `null` and named with the reason.
+- When a scan counts clearly too much (more than 256 MB and more than 1% of the used space, the limits "Unaccounted space" has), the status bar says so, with the possible causes on hover.
+
 ### Changed
 
 - A start that names a folder, drive or disk image always asks for administrator rights when no Strata is running, whatever the setting or an earlier refusal; a plain start follows them as before. Starts that come together ask once.
@@ -20,6 +23,9 @@
 
 ### Fixed
 
+- F5 used the free space a drive had when Strata started, so after a large download or delete "Free space", "Unaccounted space", the drive's tab and the growth card were wrong until a restart. Size and free space are read again with every scan.
+- When a drive's free space could not be read after a cleanup or a rescan of single items, it was taken as 0; the last known value stays now.
+- The exports gave a scanned folder a size and free space of 0; both are `null` now.
 - A drive passed in quotes (`strata "C:\"`, as Explorer writes it) was read as `C:"` and not found.
 - With many folder tabs, the tab on screen no longer runs under the search box: the tabs before it move into the "…" menu.
 
