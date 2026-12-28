@@ -444,21 +444,27 @@ impl crate::app::StrataApp {
         for v in self.vols.iter().filter(|v| !v.hidden) {
             let info = v.tree.as_ref().map(|t| &t.info);
             let tree = v.tree.as_deref().filter(|t| !t.is_empty());
-            out.push(serde_json::json!({
+            let mut vol = serde_json::json!({
                 "name": path(&v.name),
                 "title": path(&v.title),
                 "kind": format!("{:?}", v.kind),
                 "root": path(&v.root_path),
                 "fs": info.map(|i| i.fs.clone()),
-                "total": info.map(|i| i.total_bytes),
-                "free": v.drive.as_ref().map(|d| d.free).or(info.map(|i| i.free_bytes)),
+                // a scanned folder has no size of its own: null, not 0
+                "total": info.map(|i| i.total_bytes).filter(|&b| b > 0),
+                "free": v.drive.as_ref().map(|d| d.free).or(info.filter(|i| i.total_bytes > 0).map(|i| i.free_bytes)),
                 "scan_method": info.map(|i| format!("{:?}", i.method)),
                 "scanned": v.tree.is_some(),
                 "scan_ms": info.map(|i| i.scan_ms),
                 "files": tree.map(|t| t.node(t.root).files),
                 "nodes": tree.map(|t| t.len()),
                 "wsl": v.wsl.iter().map(|s| s.distro.name.clone()).collect::<Vec<_>>(),
-            }));
+            });
+            // drives only: nothing to compare a folder or a disk image with
+            if let Some((i, c)) = info.and_then(|i| Some((i, i.check.as_ref()?))) {
+                vol["size_check"] = c.json(i);
+            }
+            out.push(vol);
         }
         out
     }
