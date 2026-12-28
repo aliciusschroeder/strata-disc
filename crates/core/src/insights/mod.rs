@@ -126,6 +126,10 @@ pub struct Item {
     /// stay. The note reads `<n> copies · <places>`.
     #[serde(default)]
     pub copies: Vec<DupCopy>,
+    /// The rule that found it, as the inventory names it (`{local}\\npm-cache`,
+    /// `node_modules`); empty for what the analysis finds by itself.
+    #[serde(default)]
+    pub rule: String,
 }
 
 /// One copy of a duplicate item (see `Item::copies`).
@@ -288,7 +292,8 @@ pub struct WslDistro {
     pub sparse: Option<bool>,
 }
 
-#[derive(Clone, Debug, Default, Serialize, Deserialize)]
+#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
 pub struct DockerDf {
     pub images: u64,
     pub images_reclaimable: u64,
@@ -298,6 +303,18 @@ pub struct DockerDf {
     pub volumes_reclaimable: u64,
     pub build_cache: u64,
     pub build_cache_reclaimable: u64,
+}
+
+impl DockerDf {
+    /// What Docker keeps inside its data disk.
+    pub fn total(&self) -> u64 {
+        self.images + self.containers + self.volumes + self.build_cache
+    }
+
+    /// What pruning everything unused would free.
+    pub fn reclaimable(&self) -> u64 {
+        self.images_reclaimable + self.containers_reclaimable + self.volumes_reclaimable + self.build_cache_reclaimable
+    }
 }
 
 #[derive(Clone, Debug, Default)]
@@ -748,6 +765,7 @@ impl<'a> Ctx<'a> {
             alts: Vec::new(),
             keep: Vec::new(),
             copies: Vec::new(),
+            rule: String::new(),
         }
     }
 
@@ -849,6 +867,7 @@ impl<'a> Ctx<'a> {
         };
         let mut it = self.item(node, r.clean.clone(), label, note, selected);
         it.admin = r.admin;
+        it.rule = r.path.to_string();
         // commands name the item's own location, quoted for their shell
         let linux = r.scope == Scope::Linux;
         let shell = if linux { format!("wsl:{}", self.distro_of(node).unwrap_or_default()) } else { "powershell".to_string() };
@@ -1187,6 +1206,7 @@ impl<'a> Ctx<'a> {
         };
         let mut it = self.item(node, r.clean.clone(), label, note, selected);
         it.mtime = act;
+        it.rule = r.names.join(" ");
         it
     }
 
@@ -2816,21 +2836,30 @@ pub fn compact_script(distro: &str, path: &str) -> String {
 /// Compacts several disks in one go: every trim first, one shutdown, then
 /// diskpart for each disk in turn (WSL must stay down while it runs).
 pub fn compact_script_all(disks: &[(String, String)]) -> String {
+    let each: Vec<String> = disks.iter().map(|d| compact_disk(&d.1)).collect();
+    format!("{}; {}", compact_prepare(disks), each.join("; "))
+}
+
+/// What comes before `compact_disk`: the trims of the disks with a distro,
+/// then Docker Desktop and WSL are stopped.
+pub fn compact_prepare(disks: &[(String, String)]) -> String {
     let mut s = String::new();
     for (d, _) in disks {
         if !d.is_empty() {
             s.push_str(&format!("wsl -d {} -u root -- fstrim -av; ", ps_arg(d)));
         }
     }
-    s.push_str("Get-Process 'Docker Desktop','com.docker.backend','com.docker.build' -ErrorAction SilentlyContinue | Stop-Process -Force; wsl --shutdown; ");
-    for (_, p) in disks {
-        // a fresh temp file per disk, so two windows never share a diskpart script
-        s.push_str(&format!(
-            "$s = New-TemporaryFile; Set-Content -Encoding ascii $s \"select vdisk file=`\"{}`\"`nattach vdisk readonly`ncompact vdisk`ndetach vdisk\"; diskpart /s $s; Remove-Item $s; ",
-            ps_dq_escape(p)
-        ));
-    }
-    s.trim_end().trim_end_matches(';').to_string()
+    s.push_str("Get-Process 'Docker Desktop','com.docker.backend','com.docker.build' -ErrorAction SilentlyContinue | Stop-Process -Force; wsl --shutdown");
+    s
+}
+
+/// Compacts one virtual disk with diskpart, once nothing uses it.
+pub fn compact_disk(path: &str) -> String {
+    // a fresh temp file per disk, so two windows never share a diskpart script
+    format!(
+        "$s = New-TemporaryFile; Set-Content -Encoding ascii $s \"select vdisk file=`\"{}`\"`nattach vdisk readonly`ncompact vdisk`ndetach vdisk\"; diskpart /s $s; Remove-Item $s",
+        ps_dq_escape(path)
+    )
 }
 
 /// Only letters, digits and `._-/`: safe to put on any command line as is

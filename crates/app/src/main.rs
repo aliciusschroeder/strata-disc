@@ -5,10 +5,12 @@ mod bench;
 mod carry;
 mod cleanlog;
 mod cleanup;
+mod cmdrun;
 mod crash;
 #[cfg(windows)]
 mod dialogs;
 mod fold;
+mod follow;
 mod icons;
 mod instance;
 mod platform;

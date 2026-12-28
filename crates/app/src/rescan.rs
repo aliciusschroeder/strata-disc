@@ -19,7 +19,7 @@ use strata_core::tree::{flags, Spliced, Tree};
 use strata_core::walk::Progress;
 
 /// Hover text of the rescan offered once a cleanup's commands ran.
-pub(crate) const AFTER_TIP: &str = "Once the command has finished: scan these places again to see what it freed";
+pub(crate) const AFTER_TIP: &str = "Scan these places again to see what was freed; Strata could not tell by itself when the command finished";
 
 /// What a rescan of some nodes comes down to.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
@@ -223,11 +223,6 @@ pub(crate) fn demo_shown(plan: &CleanPlan) -> usize {
 /// it (None on the Windows side), and the figures.
 pub(crate) type Effect = (String, Option<String>, Spliced);
 
-/// What Docker can reclaim (`docker system df`).
-pub(crate) fn reclaimable(df: &DockerDf) -> u64 {
-    df.images_reclaimable + df.containers_reclaimable + df.volumes_reclaimable + df.build_cache_reclaimable
-}
-
 /// The toast after a rescan: what the places held before and hold now, and
 /// whether all went well. What places inside a WSL disk let go of stays in
 /// the disk file until it is compacted: the drive has not got it back. With
@@ -381,8 +376,9 @@ impl StrataApp {
         let docker = self.protected_disks().into_iter().find(|(disk, what)| what.starts_with("Docker") && tg.windows.iter().any(|p| p.eq_ignore_ascii_case(disk)));
         let docker = docker.and_then(|d| t.resolve(&d.0)).map(|n| t.name(n).to_string());
         let read_df = docker.is_some() && !self.demo;
-        self.vols[vi].rescan = Some(RescanJob { id, count, prog: prog.clone(), started: Instant::now(), docker });
+        self.vols[vi].rescan = Some(RescanJob { id, count, prog: prog.clone(), started: Instant::now(), docker, measure: None });
         self.vols[vi].rescan_docker = None;
+        self.vols[vi].rescan_told = false;
         let demo = self.demo;
         let drive = self.vols[vi].drive.as_ref().map(|d| d.root.clone());
         // WSL's and Docker's disks inside the folders, read on their own
@@ -421,11 +417,12 @@ impl StrataApp {
     }
 
     /// Stops the rescan of volume `vi`; what it would find is not taken.
-    pub(crate) fn cancel_rescan(&mut self, vi: usize) {
-        if let Some(r) = self.vols.get_mut(vi).and_then(|v| v.rescan.take()) {
-            r.prog.cancel.store(true, Ordering::Relaxed);
-            self.settle(vi);
-        }
+    /// Returns what it was to measure for a cleanup.
+    pub(crate) fn cancel_rescan(&mut self, vi: usize) -> Option<crate::follow::Measure> {
+        let r = self.vols.get_mut(vi)?.rescan.take()?;
+        r.prog.cancel.store(true, Ordering::Relaxed);
+        self.settle(vi);
+        r.measure
     }
 
     /// Shift+F5: the items picked, else the one selected, else the folder the
@@ -459,12 +456,14 @@ impl StrataApp {
         if v.rescan.as_ref().is_none_or(|r| r.id != id) {
             return;
         }
+        let job = v.rescan.take();
+        let measure = job.as_ref().and_then(|r| r.measure.clone());
         // the demo's as `docker system df` would say after its cleaning commands
-        let df = v.rescan.take().and_then(|r| r.docker).zip(if self.demo { self.docker.as_ref().map(strata_core::demo::docker_pruned) } else { df });
+        let df = job.and_then(|r| r.docker).zip(if self.demo { self.docker.as_ref().map(strata_core::demo::docker_pruned) } else { df });
         if let Some((disk, df)) = df {
             if let Some(was) = &self.docker {
                 // told with the splice's effect
-                self.vols[vi].rescan_docker = (!parts.is_empty()).then(|| (disk, reclaimable(was), reclaimable(&df)));
+                self.vols[vi].rescan_docker = (!parts.is_empty()).then(|| (disk, was.reclaimable(), df.reclaimable()));
             }
             if self.demo {
                 for d in self.vols.iter_mut().filter(|d| d.kind == VolKind::Demo) {
@@ -488,6 +487,9 @@ impl StrataApp {
         if let Some((p, why)) = errors.first() {
             let more = if errors.len() > 1 { format!(" (and {} more)", errors.len() - 1) } else { String::new() };
             self.toast(format!("Could not rescan {p}: {why}{more}"), false);
+        }
+        if let Some(m) = measure {
+            self.measured(vi, m, &parts);
         }
         if parts.is_empty() {
             self.settle(vi);
@@ -553,8 +555,8 @@ impl StrataApp {
         }
     }
 
-    /// The cleanup dialog's rescan: now, and since its commands may still be
-    /// running in their terminal, again from the status bar until dismissed
+    /// The cleanup dialog's rescan: now, and since its commands (links, a
+    /// window closed early) may not have ended, again from the status bar until dismissed
     /// (the demo runs nothing: now is all there is to see).
     pub(crate) fn rescan_from_dialog(&mut self, places: &[(usize, String)]) {
         self.rescan_places(places);

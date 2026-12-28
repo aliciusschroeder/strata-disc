@@ -27,11 +27,13 @@ impl StrataApp {
 
     /// Lifetime totals and every cleanup run, each with what it removed.
     fn history_modal(&mut self, ctx: &egui::Context) {
-        use crate::cleanlog::{self, Status};
+        use crate::cleanlog::{self, Live, Status};
         let pal = self.pal;
         let (mut close, mut copy, mut export) = (false, false, false);
         let offset = cleanlog::utc_offset();
         let demo = self.demo;
+        let lives = self.live_runs();
+        let idle = Live::default();
         self.cleanlog.runs();
         let file_error = self.cleanlog.error.lock().clone();
         let list_h = (ctx.content_rect().height() - 330.0).clamp(160.0, 560.0);
@@ -126,14 +128,16 @@ impl StrataApp {
                             continue;
                         }
                         // ---- one run in detail
+                        let live = lives.iter().find(|l| l.0 == r.id).map_or(&idle, |l| &l.1);
                         ui.add_space(2.0);
                         for e in &r.entries {
-                            let (rect, _) = ui.allocate_exact_size(vec2(ui.available_width(), 34.0), Sense::hover());
+                            let (rect, resp) = ui.allocate_exact_size(vec2(ui.available_width(), 34.0), Sense::hover());
                             let (dot, state) = match e.status {
                                 Status::Done => (pal.safe, ""),
                                 Status::Partial => (pal.review, "partly · "),
                                 Status::Failed => (pal.danger, "failed · "),
                                 Status::NotRun => (pal.text3, "not done · "),
+                                Status::Unknown => (pal.text3, ""),
                             };
                             let x = rect.min.x + 26.0;
                             ui.painter().circle_filled(pos2(x - 8.0, rect.min.y + 10.0), 3.5, dot);
@@ -145,7 +149,7 @@ impl StrataApp {
                             };
                             let br = ui.painter().text(pos2(rect.max.x - 8.0, rect.min.y + 3.0), Align2::RIGHT_TOP, what, font_semi(12.0), wc);
                             let tail = if e.mode == "command" {
-                                format!("{}command", state)
+                                cleanlog::command_state(r, e, live)
                             } else if let Some(w) = &e.within {
                                 format!("{state}with {w}")
                             } else {
@@ -160,10 +164,14 @@ impl StrataApp {
                             };
                             let short = widgets::middle_ellipsis(ui, &sub, &font(11.0), tr.min.x - x - 12.0);
                             ui.painter().text(pos2(x, rect.min.y + 18.0), Align2::LEFT_TOP, short, font(11.0), pal.text3);
+                            let origin = cleanlog::entry_origin(e);
+                            if !origin.is_empty() {
+                                resp.on_hover_text(origin);
+                            }
                             for er in e.errors.iter().take(2) {
                                 ui.horizontal(|ui| {
                                     ui.add_space(26.0);
-                                    ui.add(egui::Label::new(egui::RichText::new(format!("{}: {}", er.path, er.msg)).font(font(11.0)).color(pal.review)).wrap());
+                                    ui.add(egui::Label::new(egui::RichText::new(format!("{}: {}", er.path, er.text())).font(font(11.0)).color(pal.review)).wrap());
                                 });
                             }
                             if e.error_count() > 2 {
@@ -174,19 +182,21 @@ impl StrataApp {
                             }
                         }
                         let mut notes: Vec<(String, Color32)> = Vec::new();
-                        for c in &r.commands {
-                            notes.push((format!("{} {}", if c.started { "Started:" } else { "Not started:" }, c.text), pal.text3));
-                        }
-                        for d in &r.compact_asked {
+                        notes.extend(cleanlog::command_lines(r, live).into_iter().map(|(l, tone)| (l, tone_color(&pal, tone))));
+                        // (runs of earlier versions)
+                        for d in r.compact_asked.iter().filter(|_| r.commands.iter().all(|c| c.compact.is_none())) {
                             notes.push((format!("Compaction of {d} {}", if r.compacting.contains(d) { "started" } else { "not started" }), pal.text3));
                         }
                         for v in &r.volumes {
                             if let (Some(a), Some(b)) = (v.free_before, v.free_after) {
                                 notes.push((format!("{} free: {} → {}", v.name, fmt::size(a), fmt::size(b)), pal.text3));
                             }
+                            if let (Some(a), Some(b)) = (v.commands_free_before, v.commands_free_after) {
+                                notes.push((format!("{} free around the commands: {} → {}", v.name, fmt::size(a), fmt::size(b)), pal.text3));
+                            }
                         }
                         for er in &r.errors {
-                            notes.push((format!("{}: {}", er.path, er.msg), pal.review));
+                            notes.push((format!("{}: {}", er.path, er.text()), pal.review));
                         }
                         let mut how = vec![if r.permanent { "deleted permanently" } else { "Recycle Bin for Windows files" }.to_string()];
                         if r.elevated {
@@ -347,6 +357,14 @@ impl StrataApp {
             let f = t.find_child_ci(b, sid.as_deref()?)?;
             Some((f, t.path(f), t.node(f).alloc))
         });
+        // how its commands stand, and what they freed
+        use crate::cleanlog::{command_lines, Outcome, Tone};
+        let run = self.plan.as_ref().filter(|p| p.done.is_some()).map(|p| p.run.clone()).unwrap_or_default();
+        let live = self.live(&run);
+        let run = self.cleanlog.run(&run);
+        let cmd_lines: Vec<(String, Tone)> = run.filter(|r| !r.demo && r.commands.iter().any(|c| c.started)).map(|r| command_lines(r, &live)).unwrap_or_default();
+        let links = run.is_some_and(|r| r.commands.iter().any(|c| c.started && c.link()));
+        let outcomes: Vec<Outcome> = run.map(|r| r.commands.iter().filter(|c| c.started).map(|c| c.state.outcome).collect()).unwrap_or_default();
         let rescan_label = self.plan.as_ref().map(|p| self.places_label(&p.rescan)).unwrap_or_default();
         let resp = modal.show(ctx, |ui| {
             ui.set_width(600.0);
@@ -394,7 +412,12 @@ impl StrataApp {
                     if demo {
                         "Demo: nothing was run".to_string()
                     } else {
-                        "Started".to_string()
+                        match (outcomes.contains(&Outcome::Failed), outcomes.contains(&Outcome::Unknown)) {
+                            (true, _) => "Failed",
+                            (false, true) => "Started",
+                            (false, false) => "Finished",
+                        }
+                        .to_string()
                     }
                 } else {
                     // hard links and empty files go without freeing bytes
@@ -403,7 +426,7 @@ impl StrataApp {
                         n => format!("Removed {}", fmt::count_of(n as u64, "item", "items")),
                     }
                 };
-                let ok = done.errors.is_empty() && !done.cancelled;
+                let ok = done.errors.is_empty() && !done.cancelled && !outcomes.contains(&Outcome::Failed);
                 ui.add(
                     egui::Label::new(egui::RichText::new(headline).font(font_semi(if done.cancelled { 19.0 } else { 22.0 })).color(if ok { pal.safe } else { pal.text })).wrap(),
                 );
@@ -443,6 +466,7 @@ impl StrataApp {
                                 cmd: None,
                                 admin: false,
                                 group: String::new(),
+                                origin: Default::default(),
                                 on: true,
                                 danger: None,
                                 keep: Vec::new(),
@@ -457,8 +481,8 @@ impl StrataApp {
                 let offer = !plan.rescan.is_empty();
                 for (d, b) in &done.wsl {
                     if done.compacting.contains(d) {
-                        let then = if offer { "rescan it when that finishes" } else { "rescan (F5) when it finishes" };
-                        modal_note(ui, &pal, Icon::Penguin, &format!("{} freed inside {d}. The disk is being compacted in a terminal window; {then}.", fmt::size(*b)));
+                        let then = if demo { "" } else { " Its disk is compacted in a terminal window, which gives the space back to Windows." };
+                        modal_note(ui, &pal, Icon::Penguin, &format!("{} freed inside {d}.{then}", fmt::size(*b)));
                     } else {
                         modal_note(ui, &pal, Icon::Penguin, &format!("{} freed inside {d}. Windows gets this space back once the virtual disk is compacted.", fmt::size(*b)));
                         if let Some(wd) = self.distros.iter().find(|x| &x.name == d && !x.vhdx.is_empty() && x.sparse != Some(true)) {
@@ -467,6 +491,7 @@ impl StrataApp {
                                     format!("Compact the {d} disk"),
                                     strata_core::insights::Cmd { text: strata_core::insights::compact_script(d, &wd.vhdx), shell: "powershell".into(), admin: true },
                                     vec![wd.vhdx.clone()],
+                                    None,
                                 ));
                             }
                         }
@@ -495,20 +520,19 @@ impl StrataApp {
                         modal_note(ui, &pal, Icon::Terminal, &text);
                     }
                 }
-                if done.commands > 0 && !demo {
-                    let (one, how) = (done.commands == 1, if offer { "rescan" } else { "rescan (F5)" });
-                    modal_note(
-                        ui,
-                        &pal,
-                        Icon::Terminal,
-                        &format!(
-                            "{} running in a terminal window. When {} finish{}, {how} to see what {} freed.",
-                            if one { "1 command is".to_string() } else { format!("{} commands are", done.commands) },
-                            if one { "it" } else { "they" },
-                            if one { "es" } else { "" },
-                            if one { "it" } else { "they" },
-                        ),
-                    );
+                if !cmd_lines.is_empty() {
+                    egui::ScrollArea::vertical().id_salt("commands").max_height(150.0).show(ui, |ui| {
+                        for (l, tone) in &cmd_lines {
+                            ui.add(egui::Label::new(egui::RichText::new(l).font(font(12.0)).color(tone_color(&pal, *tone))).wrap());
+                        }
+                    });
+                    ui.add_space(4.0);
+                    if !live.cmds.is_empty() {
+                        modal_note(ui, &pal, Icon::Terminal, "Once a command finishes, its places are scanned again and what it freed shows here and in the cleanup history. This dialog can be closed.");
+                    }
+                    if links {
+                        modal_note(ui, &pal, Icon::Info, "Strata cannot see when an app opened by a link is done; rescan then to see what it freed.");
+                    }
                 }
                 if offer {
                     ui.add_space(2.0);
@@ -1274,6 +1298,7 @@ fn progress_view(ui: &mut egui::Ui, pal: &crate::theme::Pal, p: &crate::cleanup:
         Phase::Deleting => "Deleting…",
         Phase::Commands => "Starting commands…",
         Phase::Compacting => "Starting the compaction…",
+        Phase::Measuring => "Measuring before the commands…",
     };
     ui.label(egui::RichText::new(phase).font(font_semi(15.0)).color(pal.text));
     ui.add_space(10.0);
@@ -1343,6 +1368,15 @@ fn clock(secs: f64) -> String {
         format!("{}:{:02}:{:02}", s / 3600, s / 60 % 60, s % 60)
     } else {
         format!("{}:{:02}", s / 60, s % 60)
+    }
+}
+
+/// The color of a line about a run's commands.
+fn tone_color(pal: &crate::theme::Pal, tone: crate::cleanlog::Tone) -> Color32 {
+    match tone {
+        crate::cleanlog::Tone::Plain => pal.text3,
+        crate::cleanlog::Tone::Good => pal.safe,
+        crate::cleanlog::Tone::Bad => pal.review,
     }
 }
 

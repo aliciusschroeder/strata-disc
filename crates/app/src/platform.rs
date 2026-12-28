@@ -9,7 +9,7 @@ use strata_core::diag::Phases;
 #[cfg(windows)]
 use strata_core::diag::{Cause, Fallback, Step};
 use strata_core::helperlog::{self, Answer, Call};
-use strata_core::insights::{Cmd, DockerDf, WslDistro};
+use strata_core::insights::{DockerDf, WslDistro};
 use strata_core::sizecheck::{finish_volume, Space};
 use strata_core::tree::{flags, ScanMethod, Tree, TreeBuilder, TreeInfo};
 use strata_core::walk::{self, Progress};
@@ -315,13 +315,28 @@ unsafe fn libc_geteuid() -> u32 {
     unsafe { geteuid() }
 }
 
-/// A process started by `relaunch_elevated`.
+/// A process started in a window of its own (elevated, or a terminal).
 pub struct Child {
     #[cfg(windows)]
     h: windows::Win32::Foundation::HANDLE,
 }
 
+// a process handle may be used and closed from any thread
+#[cfg(windows)]
+unsafe impl Send for Child {}
+#[cfg(windows)]
+unsafe impl Sync for Child {}
+
 impl Child {
+    /// One without a handle.
+    #[cfg(test)]
+    pub fn unseen() -> Child {
+        Child {
+            #[cfg(windows)]
+            h: Default::default(),
+        }
+    }
+
     /// Waits up to `ms` for the process to end. False where it cannot be told.
     pub fn exited_within(&self, ms: u32) -> bool {
         #[cfg(windows)]
@@ -331,6 +346,21 @@ impl Child {
         }
         std::thread::sleep(std::time::Duration::from_millis(ms as u64));
         false
+    }
+
+    /// None where it cannot be told (Windows gave no handle), Some(None) while
+    /// the process runs, else its exit code.
+    pub fn exited(&self) -> Option<Option<u32>> {
+        #[cfg(windows)]
+        if !self.h.is_invalid() {
+            if !self.exited_within(0) {
+                return Some(None);
+            }
+            let mut code = 0u32;
+            let _ = unsafe { windows::Win32::System::Threading::GetExitCodeProcess(self.h, &mut code) };
+            return Some(Some(code));
+        }
+        None
     }
 }
 
@@ -1562,20 +1592,6 @@ fn base64(b: &[u8]) -> String {
     s
 }
 
-static SCRIPT_SEQ: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
-
-/// Writes a shell script for WSL to the Windows temp folder; returns (folder, file
-/// name). Each call gets its own file, so several terminals never share one.
-/// The script deletes itself; an interactive one waits for Enter at the end.
-pub fn write_wsl_script(text: &str, interactive: bool) -> Result<(String, String), String> {
-    let dir = std::env::temp_dir();
-    let name = format!("strata-{}-{}-{}.sh", std::process::id(), strata_core::fmt::now_secs(), SCRIPT_SEQ.fetch_add(1, Ordering::Relaxed));
-    let tail = if interactive { "echo\nrm -f -- \"$0\"\nread -rp 'Done. Press Enter to close.' _\n" } else { "rm -f -- \"$0\"\n" };
-    let script = format!("{}\n{tail}", text.replace("\r\n", "\n"));
-    std::fs::write(dir.join(&name), script).map_err(|e| e.to_string())?;
-    Ok((dir.to_string_lossy().trim_end_matches('\\').to_string(), name))
-}
-
 /// One argument quoted for the Windows command-line parser (CommandLineToArgvW rules).
 pub fn win_quote(s: &str) -> String {
     let mut out = String::with_capacity(s.len() + 2);
@@ -1601,37 +1617,102 @@ pub fn win_quote(s: &str) -> String {
     out
 }
 
-/// Opens a terminal window running `c`. The window gets a real console, so
-/// prompts work, and stays open at the end so the output can be read.
-pub fn run_command(c: &Cmd) -> Result<(), String> {
+/// Opens a link for another app (steam://uninstall/…).
+pub fn open_link(url: &str) -> Result<(), String> {
     #[cfg(windows)]
     {
-        // a link for another app (steam://uninstall/…): no terminal needed
-        if c.shell == "url" {
-            return if win::shell_open("open", &c.text, None) { Ok(()) } else { Err(format!("could not open {}", c.text)) };
+        if win::shell_open("open", url, None) {
+            return Ok(());
         }
-        if let Some(distro) = c.shell.strip_prefix("wsl:") {
-            // The script goes through a temp file: no quoting through cmd.exe/wsl.exe.
-            let (cd, name) = write_wsl_script(&c.text, true)?;
-            let user = if c.admin { "-u root " } else { "" };
-            let params = format!("-d {} {user}--cd {} -- bash {name}", win_quote(distro), win_quote(&cd));
-            return if win::shell_exec("open", "wsl.exe", &params, 0) { Ok(()) } else { Err("could not start wsl.exe".into()) };
+    }
+    Err(format!("could not open {url}"))
+}
+
+/// Opens a PowerShell window running `script`. The window gets a real console,
+/// so prompts work, and stays open at the end so the output can be read.
+pub fn powershell_window(script: &str, admin: bool) -> Result<Child, String> {
+    #[cfg(windows)]
+    {
+        // on the command line, not in a file another program could change before it runs elevated
+        let enc = encode_ps(script);
+        // the longest command line Windows takes, with room for the program and its switches
+        if enc.len() > 32_000 {
+            return Err("too many commands for one window; run fewer at a time".into());
         }
-        let wrapped = format!("{}\nWrite-Host ''; Write-Host 'Done.' -ForegroundColor Green", c.text);
-        let enc = encode_ps(&wrapped);
-        let verb = if c.admin && !is_elevated() { "runas" } else { "open" };
-        if win::shell_exec(verb, "powershell.exe", &format!("-NoExit -NoProfile -EncodedCommand {enc}"), 0) {
-            Ok(())
-        } else if verb == "runas" {
-            Err("elevation was cancelled".into())
-        } else {
-            Err("could not start PowerShell".into())
+        let verb = if admin && !is_elevated() { "runas" } else { "open" };
+        match win::shell_exec_process(verb, "powershell.exe", &format!("-NoExit -NoProfile -EncodedCommand {enc}")) {
+            Some(h) => Ok(Child { h }),
+            None if verb == "runas" => Err("elevation was cancelled".into()),
+            None => Err("could not start PowerShell".into()),
         }
     }
     #[cfg(not(windows))]
     {
-        let _ = c;
+        let _ = (script, admin);
         Err("commands run on Windows only".into())
+    }
+}
+
+/// Opens a terminal window running the bash script `name` in the Windows
+/// folder `dir` inside a distro: no quoting through cmd.exe/wsl.exe.
+pub fn wsl_window(distro: &str, root: bool, dir: &str, name: &str) -> Result<Child, String> {
+    #[cfg(windows)]
+    {
+        let user = if root { "-u root " } else { "" };
+        let params = format!("-d {} {user}--cd {} -- bash {name}", win_quote(distro), win_quote(dir));
+        win::shell_exec_process("open", "wsl.exe", &params).map(|h| Child { h }).ok_or_else(|| "could not start wsl.exe".into())
+    }
+    #[cfg(not(windows))]
+    {
+        let _ = (distro, root, dir, name);
+        Err("commands run on Windows only".into())
+    }
+}
+
+/// The names of the programs that hold any of `files` open, from the Windows
+/// Restart Manager (it knows files only, not folders).
+pub fn programs_using(files: &[String]) -> Vec<String> {
+    #[cfg(windows)]
+    unsafe {
+        use windows::core::{HSTRING, PCWSTR, PWSTR};
+        use windows::Win32::Foundation::{ERROR_MORE_DATA, ERROR_SUCCESS};
+        use windows::Win32::System::RestartManager::{RmEndSession, RmGetList, RmRegisterResources, RmStartSession, CCH_RM_SESSION_KEY, RM_PROCESS_INFO};
+        let mut session = 0u32;
+        let mut key = [0u16; CCH_RM_SESSION_KEY as usize + 1];
+        if files.is_empty() || RmStartSession(&mut session, None, PWSTR(key.as_mut_ptr())) != ERROR_SUCCESS {
+            return Vec::new();
+        }
+        let wide: Vec<HSTRING> = files.iter().map(|f| HSTRING::from(f.as_str())).collect();
+        let names: Vec<PCWSTR> = wide.iter().map(|w| PCWSTR(w.as_ptr())).collect();
+        let mut out: Vec<String> = Vec::new();
+        if RmRegisterResources(session, Some(&names), None, None) == ERROR_SUCCESS {
+            let mut list: Vec<RM_PROCESS_INFO> = Vec::new();
+            // the list may grow between the calls
+            for _ in 0..4 {
+                let (mut needed, mut count, mut why) = (0u32, list.len() as u32, 0u32);
+                let r = RmGetList(session, &mut needed, &mut count, (!list.is_empty()).then_some(list.as_mut_ptr()), &mut why);
+                if r == ERROR_MORE_DATA {
+                    list = vec![RM_PROCESS_INFO::default(); needed as usize + 4];
+                    continue;
+                }
+                list.truncate(if r == ERROR_SUCCESS { count as usize } else { 0 });
+                break;
+            }
+            for p in &list {
+                let n = &p.strAppName;
+                let name = String::from_utf16_lossy(&n[..n.iter().position(|&c| c == 0).unwrap_or(n.len())]).trim().to_string();
+                if !name.is_empty() && !out.contains(&name) {
+                    out.push(name);
+                }
+            }
+        }
+        let _ = RmEndSession(session);
+        out
+    }
+    #[cfg(not(windows))]
+    {
+        let _ = files;
+        Vec::new()
     }
 }
 
@@ -2644,6 +2725,22 @@ mod tests {
         assert_eq!(told[1..3], [Some(super::STILL_THERE.into()), Some(super::STILL_THERE.into())]);
         assert_eq!((told[3].is_some(), &told[4], &told[5]), (pending_opens, &None, &None));
         let _ = std::fs::remove_dir_all(&base);
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn a_window_tells_when_it_ended_and_how() {
+        use super::{powershell_window, win, Child};
+        use std::time::Instant;
+        let c = Child { h: win::shell_exec_process("open", "cmd.exe", "/c exit 7").unwrap() };
+        let t0 = Instant::now();
+        while c.exited() == Some(None) && t0.elapsed().as_secs() < 20 {
+            std::thread::sleep(std::time::Duration::from_millis(20));
+        }
+        assert_eq!(c.exited(), Some(Some(7)));
+        assert_eq!(Child::unseen().exited(), None);
+        // longer than a command line may be: said, not cut off
+        assert!(powershell_window(&"x".repeat(20_000), false).is_err_and(|e| e.contains("too many")));
     }
 
     #[test]

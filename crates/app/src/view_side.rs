@@ -1012,7 +1012,7 @@ impl StrataApp {
                     }
                     if widgets::button(ui, &pal, Some(Icon::Terminal), &label, 0, true).on_hover_text(&c.text).clicked() {
                         let places = crate::rescan::cmd_places(t, idx.iter().map(|&i| ins.items[i as usize].node), &c.shell);
-                        self.acts.push(Act::RunCmd(ins.title.clone(), c.clone(), places));
+                        self.acts.push(Act::RunCmd(ins.title.clone(), c.clone(), places, Some((ins.id.clone(), ins.safety))));
                     }
                     if widgets::icon_button(ui, &pal, Icon::Copy, "Copy command", 30.0).clicked() {
                         self.acts.push(Act::Copy(c.text.clone()));
@@ -1097,6 +1097,7 @@ impl StrataApp {
         }
         let mut e = self.entry_for(vi, t, it.node, bytes, mode_label(it, m), clean, cmd, it.admin);
         e.group = ins.title.clone();
+        e.origin = Origin { insight: ins.id.clone(), safety: Some(ins.safety), rule: it.rule.clone(), suggested: it.selected };
         if anywhere {
             e.danger = self.danger_of(t, it.node);
         }
@@ -1159,6 +1160,7 @@ impl StrataApp {
             }
             let mut e = self.entry_for(vi, t, c.node, c.bytes, label, clean, cmd, it.admin);
             e.group = ins.title.clone();
+            e.origin = Origin { insight: ins.id.clone(), safety: Some(ins.safety), rule: it.rule.clone(), suggested: it.selected && !c.keep };
             e.on = tick(c);
             if by_hand {
                 e.danger = self.danger_of(t, c.node);
@@ -1182,7 +1184,13 @@ impl StrataApp {
         // files picked by size alone, anywhere: deleted as by hand, with all its checks
         let nodes: Vec<u32> =
             (0..ins.items.len()).filter(|&i| sc.has(ii, i) && self.item_selected(vi, ins, i) && ins.items[i].clean != Clean::None).map(|i| ins.items[i].node).collect();
-        self.plan_for_nodes(vi, &nodes, self.settings.permanent_default)
+        let mut plan = self.plan_for_nodes(vi, &nodes, self.settings.permanent_default)?;
+        for e in &mut plan.entries {
+            let it = ins.items.iter().find(|it| it.node == e.node);
+            e.origin =
+                Origin { insight: ins.id.clone(), safety: Some(ins.safety), rule: it.map(|it| it.rule.clone()).unwrap_or_default(), suggested: it.is_some_and(|it| it.selected) };
+        }
+        Ok(plan)
     }
 
     /// Builds a cleanup plan from selected insight items in the sidebar scope
