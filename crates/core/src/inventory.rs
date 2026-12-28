@@ -1269,7 +1269,7 @@ impl Anon {
             } else if closed && !home && name.ends_with(char::is_alphanumeric) {
                 // a Windows profile may hold such a character itself ("Berg, Mia")
                 self.learn(name);
-            } else if guess && self.known_at(name, 0).is_none() {
+            } else if guess && !name.is_empty() && !Users::new(self).at(name, 0).is_some_and(|(_, end)| !name[end..].starts_with(char::is_alphanumeric)) {
                 let quote = |c: char| matches!(c, '\'' | '`' | ',' | ';' | '(' | ')');
                 let cut = |stop: &dyn Fn(char) -> bool| name.split(stop).next().unwrap_or("").trim_end_matches(['.', ' ']);
                 self.learn(cut(&|c| c.is_whitespace() || quote(c)));
@@ -1278,38 +1278,6 @@ impl Anon {
                 }
             }
         }
-    }
-
-    /// The longest learned name that stands at byte `at` of `s`, as a word of
-    /// its own: its index and its length there.
-    fn known_at(&self, s: &str, at: usize) -> Option<(usize, usize)> {
-        let word = |c: Option<char>| c.is_some_and(char::is_alphanumeric);
-        let fold = |c: char| c.to_lowercase().map(|c| if c == 'ς' { 'σ' } else { c });
-        let (before, rest) = (s[..at].chars().next_back(), &s[at..]);
-        if word(before) && word(rest.chars().next()) {
-            return None;
-        }
-        let mut best: Option<(usize, usize)> = None;
-        for (i, u) in self.users.iter().enumerate() {
-            let mut want = u.chars().flat_map(fold);
-            let mut next = want.next();
-            for (o, c) in rest.char_indices() {
-                if !fold(c).all(|l| std::mem::replace(&mut next, want.next()) == Some(l)) {
-                    break;
-                }
-                if next.is_none() {
-                    let len = o + c.len_utf8();
-                    let after = rest[len..].chars().next();
-                    // a one-letter name is no drive letter
-                    let drive = u.chars().count() == 1 && (after == Some(':') || s[..at].ends_with("/mnt/"));
-                    if !(word(Some(c)) && word(after)) && !drive && best.is_none_or(|b| b.1 < len) {
-                        best = Some((i, len));
-                    }
-                    break;
-                }
-            }
-        }
-        best
     }
 
     /// The account SID at the start of `s`, by its length; one that was cut
@@ -1322,27 +1290,28 @@ impl Anon {
         whole.or(Some(s[..end].trim_end_matches('-').len()).filter(|&e| e > head))
     }
 
-    /// Any text with every learned user name that stands in it as a word, and
-    /// every account SID, replaced: `path` for texts that are more than a path.
+    /// Any text with every learned user name in it (see `Users`) and every
+    /// account SID replaced: `path` for texts that are more than a path.
     pub fn text(&mut self, s: &str) -> String {
         if !self.on {
             return s.to_string();
         }
         self.learn_from(s, false);
         self.learn_from(s, true);
-        self.replace(s)
+        let users = Users::new(self);
+        self.replace(s, &users)
     }
 
-    fn replace(&mut self, s: &str) -> String {
+    fn replace(&mut self, s: &str, users: &Users) -> String {
         let mut out = String::with_capacity(s.len() + 16);
         let mut at = 0;
         while let Some(c) = s[at..].chars().next() {
             if let Some(n) = Self::sid_len(&s[at..]) {
                 out.push_str(&self.sid_as(&s[at..at + n]));
                 at += n;
-            } else if let Some((i, n)) = self.known_at(s, at) {
-                out.push_str(&Self::placeholder(i));
-                at += n;
+            } else if let Some((u, end)) = users.at(s, at) {
+                out.push_str(&Self::placeholder(u));
+                at = end;
             } else {
                 out.push(c);
                 at += c.len_utf8();
@@ -1366,7 +1335,8 @@ impl Anon {
         if self.on {
             each(v, own, &mut |s| self.learn_from(s, false));
             each(v, own, &mut |s| self.learn_from(s, true));
-            each(v, own, &mut |s| *s = self.replace(s));
+            let users = Users::new(self);
+            each(v, own, &mut |s| *s = self.replace(s, &users));
         }
     }
 }
@@ -1415,17 +1385,22 @@ fn word_edge(before: Option<char>, after: Option<char>) -> bool {
 /// word too ("aliceresume").
 const LONG_USER: usize = 5;
 
-/// The user names an `Anon` has learned, to be found inside other names.
+/// The user names an `Anon` has learned, to be found inside other names and texts.
 struct Users {
-    /// Lowercase; the index + 1 is the placeholder's number.
+    /// Lowercase (see `fold`); the index + 1 is the placeholder's number.
     names: Vec<Vec<char>>,
     /// Bytes a name can start with.
     first: [bool; 256],
 }
 
 impl Users {
+    /// The lowercase of `c`, the same wherever it stands in a word: a sigma has two.
+    fn fold(c: char) -> impl ExactSizeIterator<Item = char> {
+        c.to_lowercase().map(|c| if c == 'ς' { 'σ' } else { c })
+    }
+
     fn new(anon: &Anon) -> Users {
-        let names: Vec<Vec<char>> = if anon.on { anon.users.iter().map(|u| u.chars().collect()).collect() } else { Vec::new() };
+        let names: Vec<Vec<char>> = if anon.on { anon.users.iter().map(|u| u.chars().flat_map(Self::fold).collect()).collect() } else { Vec::new() };
         let mut first = [false; 256];
         for c in names.iter().filter_map(|n| n.first()) {
             if c.is_ascii() {
@@ -1449,7 +1424,7 @@ impl Users {
             let mut end = i;
             for c in name[i..].chars() {
                 // a character counts whole: "İ" is two in lowercase
-                let low = c.to_lowercase();
+                let low = Self::fold(c);
                 let n = low.len();
                 if left.is_empty() || left.len() < n || !low.eq(left[..n].iter().copied()) {
                     break;
@@ -1458,6 +1433,10 @@ impl Users {
                 end += c.len_utf8();
             }
             if !left.is_empty() || best.is_some_and(|b| b.1 >= end) {
+                continue;
+            }
+            // a one-letter name is no drive letter
+            if want.len() == 1 && (name[end..].starts_with(':') || name[..i].ends_with("/mnt/")) {
                 continue;
             }
             let edges = || word_edge(name[..i].chars().next_back(), name[i..].chars().next()) && word_edge(name[..end].chars().next_back(), name[end..].chars().next());
@@ -1834,7 +1813,7 @@ mod tests {
         let mut odd = Anon::new(true);
         odd.learn("İpek");
         assert_eq!(odd.text("/home/İPEK/ß"), "/home/<user1>/ß");
-        for t in ["\\users\\", "/home//", "é/users/é", ""] {
+        for t in ["\\users\\", "/home//", "é/users/é", "", "no such folder: C:\\Users\\", "cd /home/: denied"] {
             an.text(t);
         }
         assert_eq!(Anon::new(false).text("C:\\Users\\sam"), "C:\\Users\\sam");
@@ -2092,6 +2071,7 @@ mod tests {
             ("torchinductor_sam, sam.bak SAM", "torchinductor_<user1>, <user1>.bak <user1>"),
             // part of another word it is no name
             ("same samples in Samsung, flotsam", "same samples in Samsung, flotsam"),
+            ("D:\\SamBackup\\sam2.zip", "D:\\<user1>Backup\\<user1>2.zip"),
             ("rm -rf '/home/kim/.cache'", "rm -rf '/home/<user2>/.cache'"),
             ("cannot open /home/lee: denied", "cannot open /home/<user3>: denied"),
             ("folder not found: D:\\Users\\Ann Lee\\x", "folder not found: D:\\Users\\<user4>\\x"),
@@ -2163,7 +2143,7 @@ mod tests {
             ("open \\\\wsl.localhost\\Debian GNU\\home\\lee\\x failed", "open \\\\wsl.localhost\\Debian GNU\\home\\<user4>\\x failed"),
             ("HOME=/home/lee, /mnt/c/Users/Mia Berg/x", "HOME=/home/<user4>, /mnt/c/Users/<user5>/x"),
             ("bind /run/desktop/mnt/host/c/Users/noa/x", "bind /run/desktop/mnt/host/c/Users/<user6>/x"),
-            ("samples of sam2 in C:\\src\\views\\users\\components", "samples of sam2 in C:\\src\\views\\users\\components"),
+            ("samples of sam2 in C:\\src\\views\\users\\components", "samples of <user1>2 in C:\\src\\views\\users\\components"),
             ("C:\\Users\\Public\\x, /srv/www/home/index.tsx", "C:\\Users\\Public\\x, /srv/www/home/index.tsx"),
             ("Delete \u{201c}Sam\u{201d}", "Delete \u{201c}<user1>\u{201d}"),
             ("", ""),
