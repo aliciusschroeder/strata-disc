@@ -1189,7 +1189,8 @@ impl StrataApp {
                     )
                     .wrap(),
                 );
-                widgets::check_row(ui, &pal, &mut s.anonymize_reports, "Replace user names in report paths", 13.0);
+                widgets::check_row(ui, &pal, &mut s.anonymize_reports, "Replace user names in reports and crash reports", 13.0);
+                crate::crash::anonymize(s.anonymize_reports);
                 section(ui, &pal, "About");
                 ui.label(egui::RichText::new(format!("Strata {} · fonts: {} / {}", env!("CARGO_PKG_VERSION"), self.fonts.ui, self.fonts.mono)).font(font(12.0)).color(pal.text3));
                 ui.label(egui::RichText::new(format!("Data: {}", data_dir.display())).font(font(12.0)).color(pal.text3));

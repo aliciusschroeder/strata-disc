@@ -1,6 +1,6 @@
 //! Location bar, tree table, search results and treemap.
 
-use crate::app::{now_min, Act, Msg, StrataApp};
+use crate::app::{now_min, Act, Msg, StrataApp, Work};
 use crate::icons::{self, Icon};
 use crate::state::*;
 use crate::theme::{font, font_semi, ink_on, kind_color, kind_fill, lens_fill, lens_label, lens_mark, mix, swatch_edge, with_alpha, MapPal};
@@ -1496,7 +1496,7 @@ impl StrataApp {
                 self.tm.layout = Some(l);
             }
         }
-        if self.tm.key != Some(key) && self.tm.pending.is_none() && cleanup_ready {
+        if self.tm.key != Some(key) && self.tm.pending.is_none() && self.tm.broke != Some(key) && cleanup_ready {
             self.tm.pending = Some(key);
             let reuse = self.tm.layout.clone().filter(|_| self.tm.key.map(|k| k.vol == vi).unwrap_or(false));
             let now = self.now_m();
@@ -1523,13 +1523,12 @@ impl StrataApp {
             let dom_age = self.tm.dom_age.as_ref().filter(|d| d.0 == vi && d.1 == gen && d.2 == day).map(|d| d.3.clone());
             let kinds = self.tm.kinds.as_ref().filter(|d| d.0 == vi && d.1 == gen).map(|d| d.2.clone());
             let totals = self.tm.totals.as_ref().filter(|d| d.0 == vi && d.1 == gen && d.2 == loc).map(|d| d.3.clone());
-            rayon::spawn(move || {
+            crate::app::spawn_work(tx, ctx, Work::Treemap(key), move || {
                 let t0 = std::time::Instant::now();
                 let r = treemap::render(&t2, loc, w, h, &params, geo_key, shade_key, reuse, dom, dom_age, kinds, totals);
                 let ms = t0.elapsed().as_millis() as u64;
                 RENDER_MS.store(ms, std::sync::atomic::Ordering::Relaxed);
-                let _ = tx.send(Msg::Treemap(key, r));
-                ctx.request_repaint();
+                Some(Msg::Treemap(key, r))
             });
         }
         self.tm.render_ms = RENDER_MS.load(std::sync::atomic::Ordering::Relaxed);

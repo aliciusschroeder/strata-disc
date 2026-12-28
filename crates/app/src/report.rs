@@ -199,9 +199,12 @@ impl StrataApp {
         let ctx = self.ctx.clone();
         let spawned = std::thread::Builder::new().name("report".into()).spawn(move || {
             platform::background_priority();
-            let work = std::panic::AssertUnwindSafe(move || cleanlog::save_json(&prefix, &build(head, jobs, &mut anon)));
+            let work = move || {
+                let _job = crate::crash::job(format!("{} report", head.report));
+                cleanlog::save_json(&prefix, &build(head, jobs, &mut anon))
+            };
             // a failure ends the spinner too
-            let r = std::panic::catch_unwind(work).unwrap_or_else(|_| Err("internal error while building the report".into()));
+            let r = crate::crash::caught(work).unwrap_or_else(Err);
             let _ = tx.send(Msg::Report(title, r));
             ctx.request_repaint();
         });

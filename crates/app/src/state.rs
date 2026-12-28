@@ -216,6 +216,8 @@ pub struct Volume {
     /// Bumped whenever a new analysis is installed (the cleanup colors follow it).
     pub analysis_seq: u64,
     pub analyzing: bool,
+    /// Why the latest analysis broke off, if it did.
+    pub analysis_error: Option<String>,
     pub cleanup: Arc<FxHashMap<u32, Safety>>,
     pub growth: Option<Growth>,
     /// The snapshot the growth card compares against, to redo it after a cleanup.
@@ -308,6 +310,17 @@ pub enum Mutation {
     },
 }
 
+impl Mutation {
+    /// Its name in crash reports.
+    pub fn label(&self) -> String {
+        match self {
+            Mutation::Graft { distro, .. } => format!("graft of WSL {distro}"),
+            Mutation::Clean { removed, .. } => format!("{} cleaned", removed.len()),
+            Mutation::Splice { .. } => "rescan".into(),
+        }
+    }
+}
+
 impl Volume {
     pub fn new(name: String, title: String, drive: Option<Drive>, kind: VolKind, root_path: String) -> Self {
         Volume {
@@ -323,6 +336,7 @@ impl Volume {
             analysis_gen: 0,
             analysis_seq: 0,
             analyzing: false,
+            analysis_error: None,
             cleanup: Arc::new(FxHashMap::default()),
             growth: None,
             baseline: None,
@@ -407,6 +421,8 @@ pub struct TreemapState {
     pub layout: Option<Arc<Layout>>,
     pub key: Option<TmKey>,
     pub pending: Option<TmKey>,
+    /// The picture whose rendering broke off: it is not tried again.
+    pub broke: Option<TmKey>,
     pub anim: Option<Anim>,
     /// Zoom-out animation waiting for the parent's texture: (volume, node zoomed out of).
     pub pending_zoom_out: Option<(usize, u32)>,

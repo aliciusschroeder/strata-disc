@@ -9,6 +9,9 @@
 - Strata runs as one window per user: a start while it is running hands its folders, drives and disk images to that window, which opens each as a tab and comes to the front, also from minimized. Several folders selected in Explorer become several tabs; at most three scan at a time and a tab that waits says so. `--demo` stays a window of its own.
 - A drive named on the command line or sent from Explorer (`C:\`) opens the drive's own tab and is scanned as a drive (raw MFT when elevated, WSL disks, history) instead of a folder tab.
 
+- Crash reports: an internal error, a window that cannot be created and a run that ended without closing (a crash in a driver, a kill) each leave a `strata-crash-<date>.json` in `%LOCALAPPDATA%\Strata`: the message, where in the source, the backtrace, the version, the Windows build, and what was running and happened before. Nothing is sent. The next start offers the report once, with "Show report" and "Dismiss". User names and account SIDs are replaced as in the other reports, also inside the message. Releases come with their debug symbols, which `tools/symbolize.py` resolves a report's backtrace with.
+- `--crash-test=WHERE` forces an internal error, to see a report.
+
 ### Changed
 
 - A start that names a folder, drive or disk image always asks for administrator rights when no Strata is running, whatever the setting or an earlier refusal; a plain start follows them as before. Starts that come together ask once.
@@ -18,6 +21,9 @@
 
 ### Fixed
 
+- An internal error in the insights, the search, the treemap or the figures of the Details and Types tabs ended Strata without a word. It now ends that work only, and Strata says so.
+- A scan or duplicate search that hit an internal error left its drive on "Scanning" or busy for good, with F5 ignored. The scan now ends as failed, with the reason, and F5 scans again.
+- Without a working OpenGL driver Strata did not start and said nothing. A message box now gives the reason and the report's path.
 - A drive passed in quotes (`strata "C:\"`, as Explorer writes it) was read as `C:"` and not found.
 - With many folder tabs, the tab on screen no longer runs under the search box: the tabs before it move into the "…" menu.
 

@@ -934,6 +934,103 @@ impl Anon {
             None => self.sid(n).unwrap_or_else(|| n.to_string()),
         }
     }
+
+    /// Free text (an error message) with the user names and SIDs in it
+    /// replaced: every folder below a `Users` or `home` folder, wherever the
+    /// path stands and also with its backslashes doubled as `{:?}` writes
+    /// them, and every learned name that stands as a word of its own. Where
+    /// it cannot be told how far a name goes, more is replaced, not less.
+    pub fn text(&mut self, s: &str) -> String {
+        if !self.on {
+            return s.to_string();
+        }
+        let c: Vec<char> = s.chars().collect();
+        for i in 0..c.len() {
+            self.learn_profile(&c, i);
+        }
+        let word = |i: Option<usize>| i.and_then(|i| c.get(i)).is_some_and(|x| x.is_alphanumeric());
+        let mut out = String::with_capacity(s.len());
+        let mut i = 0;
+        while i < c.len() {
+            let before = i.checked_sub(1);
+            if !word(before) {
+                if let Some(n) = sid_at(&c[i..]) {
+                    let sid: String = c[i..i + n].iter().collect::<String>().to_ascii_uppercase();
+                    let k = self.sids.iter().position(|x| *x == sid).unwrap_or_else(|| {
+                        self.sids.push(sid);
+                        self.sids.len() - 1
+                    });
+                    out.push_str(&format!("<sid{}>", k + 1));
+                    i += n;
+                    continue;
+                }
+                // names of one or two letters are words of any message: only those in a path
+                let in_path = before.is_some_and(|b| is_sep(c[b]));
+                let known = self.users.iter().enumerate().filter(|(_, u)| in_path || u.chars().count() > 2);
+                let hit = known.filter_map(|(k, u)| Some((starts_ci(&c[i..], u)?, k))).filter(|&(n, _)| !word(Some(i + n))).max();
+                if let Some((n, k)) = hit {
+                    out.push_str(&Self::placeholder(k));
+                    i += n;
+                    continue;
+                }
+            }
+            out.push(c[i]);
+            i += 1;
+        }
+        out
+    }
+
+    /// Learns the name behind a `Users` or `home` folder that starts at `i`.
+    fn learn_profile(&mut self, c: &[char], i: usize) {
+        if i == 0 || !is_sep(c[i - 1]) {
+            return;
+        }
+        let Some(n) = ["users", "home"].iter().find_map(|h| starts_ci(&c[i..], h)) else {
+            return;
+        };
+        let seps = c[i + n..].iter().take_while(|&&x| is_sep(x)).count();
+        if seps == 0 {
+            return;
+        }
+        let rest = &c[i + n + seps..];
+        // no name has these; the others end a path in a message as often as they are part of a name
+        let hard = |x: char| is_sep(x) || x.is_control() || matches!(x, '"' | '<' | '>' | '|' | ':' | '*' | '?');
+        let soft = |x: char| matches!(x, '\'' | '`' | ',' | ';' | '(' | ')' | '[' | ']' | '{' | '}');
+        let end = rest.iter().position(|&x| hard(x)).unwrap_or(rest.len());
+        let name = |r: &[char]| r.iter().collect::<String>().trim().trim_end_matches('.').to_string();
+        // the whole of it when the path goes on, else (or as well) up to where it may have ended
+        if rest.get(end).is_some_and(|&x| is_sep(x)) {
+            self.learn(&name(&rest[..end]));
+        }
+        self.learn(&name(&rest[..rest[..end].iter().position(|&x| soft(x)).unwrap_or(end)]));
+    }
+}
+
+fn is_sep(c: char) -> bool {
+    matches!(c, '\\' | '/')
+}
+
+/// How many characters of `c` spell `low` (lowercase), compared without case.
+fn starts_ci(c: &[char], low: &str) -> Option<usize> {
+    let mut want = low.chars().peekable();
+    for (n, x) in c.iter().enumerate() {
+        if want.peek().is_none() {
+            return Some(n);
+        }
+        if !x.to_lowercase().all(|l| want.next() == Some(l)) {
+            return None;
+        }
+    }
+    want.peek().is_none().then_some(c.len())
+}
+
+/// The length of the account SID `c` starts with.
+fn sid_at(c: &[char]) -> Option<usize> {
+    let head = ["s-1-5-21-", "s-1-12-1-"].iter().find_map(|h| starts_ci(c, h))?;
+    let digits = c[head..].iter().take_while(|x| x.is_ascii_digit() || **x == '-').count();
+    let n = head + digits;
+    let n = n - c[..n].iter().rev().take_while(|&&x| x == '-').count();
+    (n > head).then_some(n)
 }
 
 #[cfg(test)]
@@ -1178,6 +1275,43 @@ mod tests {
         assert!(inv.insights.iter().any(|i| i.id == "rust-target"));
         assert!(inv.extensions.iter().any(|e| e.ext == "rlib"));
         assert_eq!(inv.within, "User profiles");
+    }
+
+    #[test]
+    fn names_inside_a_message_are_replaced() {
+        let mut an = Anon::new(true);
+        an.learn("Sam");
+        let sid = "S-1-5-21-1111111111-222222222-3333333333-1001";
+        for (raw, want) in [
+            ("cannot open C:\\Users\\sam\\x.txt: denied", "cannot open C:\\Users\\<user1>\\x.txt: denied"),
+            // as `{:?}` writes a path
+            ("Os { path: \"C:\\\\Users\\\\SAM\\\\a b\" }", "Os { path: \"C:\\\\Users\\\\<user1>\\\\a b\" }"),
+            // a word of its own, not a part of one
+            ("sam's samples, Sam_old", "<user1>'s samples, <user1>_old"),
+            // names not known yet, at the end of a path and before they show up behind one
+            ("bob: 'C:\\Users\\bob' is gone", "<user2>: 'C:\\Users\\<user2>' is gone"),
+            ("\\\\wsl.localhost\\Ubuntu\\home\\Jane Doe\\x", "\\\\wsl.localhost\\Ubuntu\\home\\<user3>\\x"),
+            ("D:\\Users\\O'Brien\\x", "D:\\Users\\<user4>\\x"),
+            ("C:\\Users\\Public\\x and /home", "C:\\Users\\Public\\x and /home"),
+            ("index out of bounds: the len is 3 but the index is 5", "index out of bounds: the len is 3 but the index is 5"),
+        ] {
+            assert_eq!(an.text(raw), want);
+        }
+        assert_eq!(an.text(&format!("HKU\\{sid}_Classes, {}", sid.to_lowercase())), "HKU\\<sid1>_Classes, <sid1>");
+        // well-known SIDs name no one, and a cut one is replaced as far as it goes
+        assert_eq!(an.text("S-1-5-18 S-1-5-21- S-1-5-21-77-"), "S-1-5-18 S-1-5-21- <sid2>-");
+        // a name of two letters is replaced in paths only
+        let mut short = Anon::new(true);
+        short.learn("is");
+        assert_eq!(short.text("this is C:\\Users\\is\\x"), "this is C:\\Users\\<user1>\\x");
+        // letters whose lowercase is longer, and text cut anywhere
+        let mut odd = Anon::new(true);
+        odd.learn("İpek");
+        assert_eq!(odd.text("/home/İPEK/ß"), "/home/<user1>/ß");
+        for t in ["\\users\\", "/home//", "é/users/é", ""] {
+            an.text(t);
+        }
+        assert_eq!(Anon::new(false).text("C:\\Users\\sam"), "C:\\Users\\sam");
     }
 
     #[test]

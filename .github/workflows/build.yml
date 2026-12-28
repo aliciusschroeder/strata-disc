@@ -29,15 +29,30 @@ jobs:
       - name: Build WSL helper
         run: cargo build --release --locked -p strata-wslhelper --target x86_64-unknown-linux-musl
       - name: Build app
+        env:
+          # the symbols are split off below; the program ships without them
+          CARGO_PROFILE_RELEASE_DEBUG: line-tables-only
+          CARGO_PROFILE_RELEASE_STRIP: none
         run: cargo build --release --locked -p strata --target x86_64-pc-windows-gnu
 
-      - run: |
-          mkdir dist
-          cp target/x86_64-pc-windows-gnu/release/strata.exe dist/
+      # both from one link, so the addresses in a crash report fit the symbols (tools/symbolize.py)
+      - name: Split off the debug symbols
+        run: |
+          mkdir dist symbols
+          exe=target/x86_64-pc-windows-gnu/release/strata.exe
+          debug="symbols/strata-${{ steps.version.outputs.version }}-windows-x64.debug"
+          x86_64-w64-mingw32-objcopy --only-keep-debug "$exe" "$debug"
+          gzip -9 "$debug"
+          x86_64-w64-mingw32-strip --strip-all -o dist/strata.exe "$exe"
           cd dist && sha256sum strata.exe > strata.exe.sha256
 
       - uses: actions/upload-artifact@v7
         with:
           name: strata-${{ steps.version.outputs.version }}-windows-x64
           path: dist/
+          if-no-files-found: error
+      - uses: actions/upload-artifact@v7
+        with:
+          name: strata-${{ steps.version.outputs.version }}-symbols
+          path: symbols/
           if-no-files-found: error

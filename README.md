@@ -21,6 +21,7 @@ Ships as one portable `strata.exe` with the WSL helper embedded. No installer.
 - History: scan snapshots in `%LOCALAPPDATA%\Strata\history` (40 by default), compared to show growth on the whole drive or the folder Insights cover. A drive's change is its used space as Windows reports it; folders only one of the two scans could open, and WSL contents unless both scans looked inside the distro, are not compared.
 - Cleanup: a confirmed plan moves items to the Recycle Bin or deletes them (every folder of an item in parallel; the next item begins as the one before nears its end, small items together), deletes inside WSL through the helper, runs the cleaning commands some locations require, and optionally compacts affected WSL disks with `diskpart`. Runs can be stopped part-way (the items under way keep what is left of them, items not begun stay whole) and are logged to `%LOCALAPPDATA%\Strata\cleanups.jsonl` (last 300), exportable as a diagnostics file.
 - Reports: the right-click menu of a folder, a drive tab's menu and Settings › Diagnostics save a JSON inventory of a folder, a drive or every scanned drive to `%LOCALAPPDATA%\Strata`, made for extending Strata's rules: file types per extension, flags, the rules and insights that matched, and the largest folders and frequent folder names nothing identifies yet, plus volumes, WSL, Docker and relocated tool caches. Sizes, names and paths only; user names and account SIDs are replaced by default.
+- Crash reports: an internal error leaves a JSON report in `%LOCALAPPDATA%\Strata` (`strata-crash-<date>.json`), and the next start offers it once. It holds the message, the place in the source, the backtrace, version, Windows build and elevation, the work in progress and the latest events (scans, analyses, cleanups, rescans). Nothing is sent; user names and account SIDs are replaced by default, as in the other reports. Where Strata can go on without the work that broke off, it does. A run that ended without closing (a crash in a driver, a hang that was ended, a kill) is noticed at the next start by the `running-*.json` it left and gets a report too, without a backtrace. A window that cannot be created is told in a message box.
 
 ## Search
 
@@ -70,7 +71,7 @@ Space-separated terms; all must match.
 
 ```
 strata [PATH...] [--demo] [--no-scan] [--no-elevate] [--register-shell | --unregister-shell]
-       [--bench [DRIVE]] [--bench-demo]
+       [--crash-test=WHERE] [--bench [DRIVE]] [--bench-demo]
        [--bench-delete DIR [FILES] [--threads N] [--like SRC]]
 ```
 
@@ -81,6 +82,7 @@ strata [PATH...] [--demo] [--no-scan] [--no-elevate] [--register-shell | --unreg
 | `--no-scan` | start without scanning |
 | `--no-elevate` | skip the administrator prompt |
 | `--register-shell`, `--unregister-shell` | add or remove the "Analyze with Strata" entries in Explorer's right-click menu, then exit |
+| `--crash-test=WHERE` | force an internal error the first time Strata gets to WHERE, to see its crash report: `scan`, `analysis`, `duplicates` or `window` (the window's thread, which ends Strata) |
 | `--bench [DRIVE]` | scan fixed drives (or `DRIVE`, e.g. `C:`) and print timings to the console |
 | `--bench-demo` | build the demo tree and time the insights analysis and a drive report |
 | `--bench-delete DIR [FILES] [--threads N] [--like SRC]` | build a node_modules-like folder of FILES files (100,000) in DIR three times and time deleting it with std, the 1.1 way and the current way; deletes only what it built. `--threads` sets the delete threads (two per core, at most 32); `--like SRC` copies the shape of a real folder (names and nesting, sizes capped at 64 KB) instead |
@@ -96,7 +98,7 @@ Strata runs once per user and logon session. A second start passes its paths to 
 | `crates/core` | `strata-core`: tree, NTFS reader, directory walkers, disk image readers (VHDX, VMDK, partition tables, ext4), tree deletion, tree codec, insights and knowledge base, duplicates, history, search, demo data, start arguments and the single-instance messages |
 | `crates/wslhelper` | `strata-wslhelper`: static musl binary with the commands `scan`, `info`, `hash` and `rm` |
 | `crates/app` | `strata`: egui/eframe application |
-| `tools/` | Wine screenshot and interaction scripts, a Wine check of the single instance and Explorer's menu entries, NTFS test image builder, a check of the disk image readers against qemu-img and ntfs-3g |
+| `tools/` | Wine screenshot and interaction scripts, Wine checks of the single instance and Explorer's menu entries and of crash reports, the resolver for their backtraces, NTFS test image builder, a check of the disk image readers against qemu-img and ntfs-3g |
 
 The tree stores 48-byte nodes in one vector with children in CSR form, sorted by allocated size, and names in one UTF-8 arena. The WSL helper sends its scan as a compact binary stream (`core/src/codec.rs`).
 
@@ -128,6 +130,13 @@ The app's tests are built for Windows and run there or under Wine:
 cargo test -p strata --target x86_64-pc-windows-gnu --no-run   # prints the test executable
 wine target/x86_64-pc-windows-gnu/debug/deps/strata-<hash>.exe
 bash tools/instance.sh target/x86_64-pc-windows-gnu/debug/strata.exe   # single instance and Explorer's menu entries, end to end
+bash tools/crash.sh target/x86_64-pc-windows-gnu/debug/strata.exe      # crash reports, end to end
+```
+
+A crash report's backtrace is resolved with the symbols of its release (`strata-<version>-windows-x64.debug.gz`):
+
+```sh
+python3 tools/symbolize.py strata-crash-<date>.json strata-<version>-windows-x64.debug.gz
 ```
 
 The disk image readers are checked against other tools' images: `tools/disk_images.sh` builds partitioned disks with NTFS and ext4 volumes, converts them with `qemu-img` into every format read, and checks that each holds the same bytes and scans to the same tree as the disk it was made from, and that the NTFS volume holds what ntfs-3g listed. It needs root (ntfs-3g mounts the volume it fills), `qemu-utils`, `ntfs-3g`, `gdisk` and `fdisk`; CI runs it.
@@ -146,5 +155,5 @@ Core examples (Linux):
 ## CI and releases
 
 - `CI` (pushes to `main`, pull requests): rustfmt, clippy and tests for the Linux crates, clippy for the Windows target.
-- `Build` (manual): `strata.exe` and its SHA-256 as a workflow artifact.
-- `Release` (`v*` tags, or manual as a draft): the tag must match the workspace version in `Cargo.toml`. Publishes `strata-<version>-windows-x64.exe` with generated release notes.
+- `Build` (manual): `strata.exe` and its SHA-256 as a workflow artifact, its debug symbols as another.
+- `Release` (`v*` tags, or manual as a draft): the tag must match the workspace version in `Cargo.toml`. Publishes `strata-<version>-windows-x64.exe` and its debug symbols (`.debug.gz`) with generated release notes.

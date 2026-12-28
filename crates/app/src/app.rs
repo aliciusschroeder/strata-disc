@@ -1,5 +1,6 @@
 //! Main application: state, background jobs, layout.
 
+use crate::crash;
 use crate::icons::{self, Icon};
 use crate::platform::{self, DriveKind};
 use crate::state::*;
@@ -45,8 +46,34 @@ pub enum Msg {
     TypeStats((usize, u64, u32), Vec<(strata_core::kind::Kind, u64, u64)>, Vec<(String, u64, u64)>),
     /// Freed-if-deleted and age buckets for the Details tab.
     DetailStats((usize, u64, u32), Option<u64>, [u64; 7]),
+    /// Work broke off with an internal error (a panic); nothing else answers for it.
+    Broke(Work, String),
     /// A report was written: (its title, the file or why not).
     Report(&'static str, Result<std::path::PathBuf, String>),
+}
+
+/// Background work whose failure has to be told apart from its results.
+#[derive(Clone, Copy)]
+pub enum Work {
+    /// (volume, gen)
+    Analysis(usize, u64),
+    /// (volume, gen)
+    Dupes(usize, u64),
+    Treemap(TmKey),
+    Search(u64),
+    /// The figures of the Types or Details tab.
+    Stats,
+}
+
+/// Runs `work` on the thread pool, which ends the whole process when a job
+/// panics: here a panic is an answer.
+pub(crate) fn spawn_work(tx: Sender<Msg>, ctx: egui::Context, what: Work, work: impl FnOnce() -> Option<Msg> + Send + 'static) {
+    rayon::spawn(move || {
+        if let Some(m) = crash::caught(work).unwrap_or_else(|why| Some(Msg::Broke(what, why))) {
+            let _ = tx.send(m);
+            ctx.request_repaint();
+        }
+    });
 }
 
 /// Deferred UI actions, applied after drawing.
@@ -188,6 +215,10 @@ pub struct StrataApp {
     /// Folder tabs waiting for the scan of their drive, to be taken from its
     /// tree: (folder, drive).
     pub(crate) on_drive: Vec<(usize, usize)>,
+    /// A frame was drawn.
+    drawn: bool,
+    /// Crash reports of earlier runs, until the user answers.
+    pub(crate) crash_offer: Option<crash::Offer>,
 }
 
 /// Scans that start by themselves run this many at a time; several folders
@@ -289,6 +320,8 @@ impl StrataApp {
             flags: opts.flags,
             shell_menu: None,
             on_drive: Vec::new(),
+            drawn: false,
+            crash_offer: None,
         };
         if let Some(i) = &app.instance {
             i.attach(&ctx);
@@ -435,16 +468,22 @@ impl StrataApp {
         let tx = self.tx.clone();
         let ctx = self.ctx.clone();
         std::thread::spawn(move || {
-            let (mut t, inner) = strata_core::demo::scan_parts(42);
-            t.info.scan_ms = 1240;
-            t.info.records = 1_683_220;
-            t.info.bytes_read = 1_683_220 * 1024;
-            t.info.method = strata_core::tree::ScanMethod::Mft;
-            let _ = tx.send(Msg::Scanned(i, Ok(t)));
+            let mut inside = None;
+            let r = crash::scan("scan of the demo".into(), || {
+                let (mut t, inner) = strata_core::demo::scan_parts(42);
+                t.info.scan_ms = 1240;
+                t.info.records = 1_683_220;
+                t.info.bytes_read = 1_683_220 * 1024;
+                t.info.method = strata_core::tree::ScanMethod::Mft;
+                inside = Some(inner);
+                Ok(t)
+            });
+            let inner = r.as_ref().err().cloned().map_or_else(|| inside.ok_or_else(String::new), Err);
+            let _ = tx.send(Msg::Scanned(i, r));
             ctx.request_repaint();
             std::thread::sleep(std::time::Duration::from_millis(1500));
             if let Some(d) = distro {
-                let _ = tx.send(Msg::WslScanned(d, Ok(inner)));
+                let _ = tx.send(Msg::WslScanned(d, inner));
                 ctx.request_repaint();
             }
         });
@@ -557,18 +596,21 @@ impl StrataApp {
         std::thread::Builder::new()
             .name(format!("scan-{i}"))
             .spawn(move || {
-                let info = strata_core::tree::TreeInfo {
-                    label: name.clone(),
-                    root_path: path,
-                    fs: t.info.fs.clone(),
-                    method: t.info.method,
-                    scanned_at: t.info.scanned_at,
-                    linux: t.info.linux,
-                    ..Default::default()
-                };
-                let mut sub = t.subtree(n, &name, info);
-                sub.info.scan_ms = started.elapsed().as_millis() as u64;
-                let _ = tx.send(Msg::Scanned(i, Ok(sub)));
+                let r = crash::scan(format!("part of a drive's scan: {path}"), || {
+                    let info = strata_core::tree::TreeInfo {
+                        label: name.clone(),
+                        root_path: path,
+                        fs: t.info.fs.clone(),
+                        method: t.info.method,
+                        scanned_at: t.info.scanned_at,
+                        linux: t.info.linux,
+                        ..Default::default()
+                    };
+                    let mut sub = t.subtree(n, &name, info);
+                    sub.info.scan_ms = started.elapsed().as_millis() as u64;
+                    Ok(sub)
+                });
+                let _ = tx.send(Msg::Scanned(i, r));
                 ctx.request_repaint();
             })
             .ok();
@@ -591,11 +633,11 @@ impl StrataApp {
         std::thread::Builder::new()
             .name(format!("scan-{i}"))
             .spawn(move || {
-                let r = match (drive, image) {
+                let r = crash::scan(format!("scan of {path}"), || match (drive, image) {
                     (Some(d), _) => platform::scan_drive(&d, elevated, &prog),
                     (None, Some(distros)) => platform::scan_image(&path, &distros, &prog),
                     (None, None) => platform::scan_folder(&path, &prog),
-                };
+                });
                 let _ = tx.send(Msg::Scanned(i, r));
                 ctx.request_repaint();
             })
@@ -627,7 +669,8 @@ impl StrataApp {
             .name(format!("wsl-{distro}"))
             .spawn(move || {
                 // the unused part of the disk file is added when grafting, against the file size in the tree
-                let r = platform::wsl_scan(&distro, &prog).map(|(b, info)| strata_core::wsl::wrap_for_graft(b, &info, 0, &distro));
+                let r =
+                    crash::scan(format!("scan inside WSL {distro}"), || platform::wsl_scan(&distro, &prog).map(|(b, info)| strata_core::wsl::wrap_for_graft(b, &info, 0, &distro)));
                 let _ = tx.send(Msg::WslScanned(distro, r));
                 ctx.request_repaint();
             })
@@ -711,13 +754,14 @@ impl StrataApp {
         std::thread::Builder::new()
             .name(format!("mutate-{vi}"))
             .spawn(move || {
-                let work = std::panic::AssertUnwindSafe(move || {
+                let work = move || {
+                    let _job = crash::job(format!("tree update: {}", batch.iter().map(Mutation::label).collect::<Vec<_>>().join(", ")));
                     let mut t = Arc::try_unwrap(tree).unwrap_or_else(|a| (*a).clone());
                     let (regrafted, cleaned, spliced) = apply_batch(&mut t, batch, gen);
                     (t, regrafted, cleaned, spliced)
-                });
+                };
                 // a batch that fails leaves the shown tree as it is and frees the queue
-                let msg = match std::panic::catch_unwind(work) {
+                let msg = match crash::caught(work) {
                     Ok((t, regrafted, cleaned, spliced)) => Msg::Mutated(vi, gen, t, regrafted, cleaned, spliced),
                     Err(_) => Msg::Mutated(vi, u64::MAX, Tree::default(), true, false, Vec::new()),
                 };
@@ -738,12 +782,16 @@ impl StrataApp {
         }
         let env = self.analysis_env(i);
         self.vols[i].analyzing = true;
+        self.vols[i].analysis_error = None;
         let gen = self.vols[i].gen;
         let tx = self.tx.clone();
         let ctx = self.ctx.clone();
         let dupes = self.vols[i].dupes.clone();
         let image = self.vols[i].kind == VolKind::Image;
-        rayon::spawn(move || {
+        let of = self.vols[i].root_path.clone();
+        spawn_work(tx, ctx, Work::Analysis(i, gen), move || {
+            let _job = crash::job(format!("analysis of {of}"));
+            crash::test_point("analysis");
             let mut a = insights::analyze(&tree, &env);
             // duplicates are found after the first analysis; their cards join the next ones
             if let Some(d) = &dupes {
@@ -753,8 +801,7 @@ impl StrataApp {
             if image {
                 insights::inform_only(&mut a);
             }
-            let _ = tx.send(Msg::Analyzed(i, gen, a));
-            ctx.request_repaint();
+            Some(Msg::Analyzed(i, gen, a))
         });
     }
 
@@ -806,26 +853,33 @@ impl StrataApp {
         let cancel = Arc::new(std::sync::atomic::AtomicBool::new(false));
         self.vols[i].dupes_cancel = cancel.clone();
         let demo = self.demo;
+        let of = self.vols[i].root_path.clone();
         let tx = self.tx.clone();
         let ctx = self.ctx.clone();
         std::thread::Builder::new()
             .name("dupes".into())
             .spawn(move || {
                 use strata_core::dupes;
-                let groups = dupes::size_groups(&tree, 32 << 20, 6000);
-                let folders = dupes::folder_groups(&tree, 32 << 20, 100_000);
-                let (files, dirs) = if demo {
-                    (dupes::by_name_and_size(&tree, &groups), dupes::folders_by_name(&tree, &folders))
-                } else {
-                    crate::cleanup::find_duplicates(&tree, &groups, &folders, &cancel)
-                };
-                let _ = tx.send(Msg::Dupes(i, gen, dupes::index(&tree, &files, &dirs)));
+                let found = crash::caught(|| {
+                    let _job = crash::job(format!("duplicate search in {of}"));
+                    crash::test_point("duplicates");
+                    let groups = dupes::size_groups(&tree, 32 << 20, 6000);
+                    let folders = dupes::folder_groups(&tree, 32 << 20, 100_000);
+                    let (files, dirs) = if demo {
+                        (dupes::by_name_and_size(&tree, &groups), dupes::folders_by_name(&tree, &folders))
+                    } else {
+                        crate::cleanup::find_duplicates(&tree, &groups, &folders, &cancel)
+                    };
+                    dupes::index(&tree, &files, &dirs)
+                });
+                let _ = tx.send(found.map_or_else(|why| Msg::Broke(Work::Dupes(i, gen), why), |d| Msg::Dupes(i, gen, d)));
                 ctx.request_repaint();
             })
             .ok();
     }
 
     fn install_tree(&mut self, i: usize, tree: Tree, from_scan: bool) {
+        crash::learn_users(&tree);
         let scope = self.side_scope(i);
         if let Some(old) = self.vols[i].tree.clone() {
             self.keep_search_pick(i, &old);
@@ -867,6 +921,7 @@ impl StrataApp {
         v.tree = Some(tree.clone());
         v.scan = ScanState::Done;
         v.analysis = None;
+        v.analysis_error = None;
         v.cleanup = Arc::new(FxHashMap::default());
         v.dupes = None;
         v.dupes_gen = 0;
@@ -1060,16 +1115,15 @@ impl StrataApp {
         let cancel = self.search_cancel.clone();
         let now = if self.demo { strata_core::demo::NOW } else { now_min() };
         self.search.running = true;
-        rayon::spawn(move || {
+        spawn_work(tx, ctx, Work::Search(gen), move || {
             let mut out = Vec::new();
             for (i, t) in trees {
                 if cancel.load(Ordering::Relaxed) != gen {
-                    return;
+                    return None;
                 }
                 out.push((i, query::search(&t, &q, now, 5000, &cancel, gen)));
             }
-            let _ = tx.send(Msg::Search(gen, out));
-            ctx.request_repaint();
+            Some(Msg::Search(gen, out))
         });
     }
 
@@ -1161,6 +1215,7 @@ impl StrataApp {
                     }
                     let applied = self.vols[i].gen == gen && self.vols[i].tree.is_some();
                     if applied {
+                        crash::learn_users(&t);
                         let scope = self.side_scope(i);
                         if let Some(old) = self.vols[i].tree.clone() {
                             self.keep_search_pick(i, &old);
@@ -1259,6 +1314,7 @@ impl StrataApp {
                         self.run_analysis(i);
                     }
                 }
+                Msg::Broke(what, why) => self.work_broke(what, why),
                 Msg::Picked(p) => self.scan_path(p, true),
                 // only the latest walk asked for: an older one finishing late would show another folder
                 Msg::TypeStats(key, kinds, exts) => {
@@ -1422,6 +1478,57 @@ impl StrataApp {
                 Msg::Rescanned(i, id, parts, errors, drive, df) => self.rescanned(i, id, parts, errors, drive, df),
             }
         }
+    }
+
+    /// Work broke off with an internal error: what waits for it stops
+    /// waiting, and it is not started again by itself, to break off again.
+    fn work_broke(&mut self, what: Work, why: String) {
+        let name = match what {
+            Work::Analysis(i, gen) => {
+                let v = &mut self.vols[i];
+                v.analyzing = false;
+                let rerun = std::mem::take(&mut v.analysis_dirty);
+                if v.gen == gen {
+                    v.analysis_error = Some(why);
+                    // ticks made on the earlier insights wait for the next ones
+                    if let Some(s) = v.stale.take() {
+                        self.carry_items(i, Some(&s.tree), None, false);
+                    }
+                }
+                if rerun {
+                    self.run_analysis(i);
+                }
+                format!("The insights of {}", self.vols[i].name)
+            }
+            Work::Dupes(i, gen) => {
+                let v = &mut self.vols[i];
+                v.dupes_running = false;
+                if v.gen == gen {
+                    v.dupes_gen = gen;
+                } else if !v.analyzing && self.dupes_due(i) {
+                    self.start_dupes(i);
+                }
+                format!("The duplicate search in {}", self.vols[i].name)
+            }
+            Work::Treemap(key) => {
+                self.tm.pending = None;
+                self.tm.broke = Some(key);
+                "The treemap".to_string()
+            }
+            Work::Search(gen) => {
+                if gen != self.search.gen {
+                    return;
+                }
+                self.search.running = false;
+                self.search.results.clear();
+                self.search.per_vol.clear();
+                self.search.hl = None;
+                self.search.hl_gen += 1;
+                "The search".to_string()
+            }
+            Work::Stats => "Counting this folder".to_string(),
+        };
+        self.toast(format!("{name} broke off with an internal error"), false);
     }
 
     /// The insights panel hides on narrow windows unless asked for (Ctrl+B).
@@ -2226,9 +2333,13 @@ impl StrataApp {
         let ctx = self.ctx.clone();
         std::thread::spawn(move || {
             // whatever happens, the dialog gets an answer and unlocks
-            let rep = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| crate::cleanup::execute(&job))).unwrap_or_else(|_| {
-                let why = "stopped by an internal error; rescan (F5) to see what was removed";
-                CleanReport { errors: vec![("cleanup".into(), why.into())], run: crate::cleanlog::failed(&job, why), ..Default::default() }
+            let work = || {
+                let _job = crash::job("cleanup");
+                crate::cleanup::execute(&job)
+            };
+            let rep = crash::caught(work).unwrap_or_else(|why| {
+                let why = format!("stopped by an {why}; rescan (F5) to see what was removed");
+                CleanReport { errors: vec![("cleanup".into(), why.clone())], run: crate::cleanlog::failed(&job, &why), ..Default::default() }
             });
             let _ = tx.send(Msg::Cleaned(rep));
             ctx.request_repaint();
@@ -3067,6 +3178,9 @@ impl eframe::App for StrataApp {
     fn ui(&mut self, ui: &mut Ui, _frame: &mut eframe::Frame) {
         let ctx = ui.ctx().clone();
         self.hover_node = None;
+        if self.drawn {
+            crash::test_point("window");
+        }
         self.track_window(&ctx);
         self.process_msgs();
         self.check_theme(&ctx);
@@ -3087,6 +3201,7 @@ impl eframe::App for StrataApp {
 
         let pal = self.pal;
         egui::Panel::top("top").frame(Frame::NONE).show(ui, |ui| self.top_bar(ui));
+        self.crash_offer_ui(ui);
         egui::Panel::bottom("status").frame(Frame::NONE).show(ui, |ui| self.status_bar(ui));
         if self.side_visible(&ctx) {
             let max_w = (ctx.content_rect().width() * 0.5).max(320.0);
@@ -3133,6 +3248,11 @@ impl eframe::App for StrataApp {
             ctx.request_repaint_after(std::time::Duration::from_millis(50));
         }
         if self.tm.anim.is_some() {
+            ctx.request_repaint();
+        }
+        if !self.drawn {
+            self.drawn = true;
+            self.crash_offer = crash::window_up(self.hwnd);
             ctx.request_repaint();
         }
     }
@@ -3309,6 +3429,46 @@ mod tests {
         assert!(!prog.cancelled() && app.on_drive.is_empty() && !app.vols[f].scan.busy() && app.vols[d].scan.busy());
         // a folder on no drive tab is walked
         assert_eq!(app.drive_of(0), None);
+    }
+
+    #[test]
+    fn work_that_breaks_off_leaves_nothing_waiting() {
+        let cc = eframe::CreationContext::_new_kittest(egui::Context::default());
+        let mut app = StrataApp::new(&cc, Opts { demo: true, no_autoscan: true, ..Default::default() });
+        while !matches!(app.rx.recv_timeout(std::time::Duration::from_secs(120)), Ok(Msg::Analyzed(..)) | Err(_)) {}
+        let gen = app.vols[0].gen;
+        let send = |app: &mut StrataApp, m: Msg| {
+            app.tx.send(m).unwrap();
+            app.process_msgs();
+        };
+        let broke = |w: Work| Msg::Broke(w, "internal error: x".into());
+        // the analysis: said so in its place, until the next one
+        assert!(app.vols[0].analyzing);
+        send(&mut app, broke(Work::Analysis(0, gen)));
+        assert!(!app.vols[0].analyzing && app.vols[0].analysis_error.is_some());
+        app.run_analysis(0);
+        assert!(app.vols[0].analyzing && app.vols[0].analysis_error.is_none());
+        // asked for again while it ran: that one still runs
+        app.run_analysis(0);
+        send(&mut app, broke(Work::Analysis(0, gen)));
+        assert!(app.vols[0].analyzing && !app.vols[0].analysis_dirty);
+        app.vols[0].analyzing = false;
+        // the duplicates of this tree: not looked for again
+        app.vols[0].dupes_running = true;
+        assert!(app.vols[0].dupes_gen != gen);
+        send(&mut app, broke(Work::Dupes(0, gen)));
+        assert!(!app.vols[0].dupes_running && !app.dupes_due(0));
+        // the search shown
+        app.search.running = true;
+        let search = app.search.gen;
+        send(&mut app, broke(Work::Search(search)));
+        assert!(!app.search.running);
+        // a scan: failed, and the next one can start
+        app.vols[0].scan = ScanState::Scanning { prog: Arc::new(Progress::default()), started: Instant::now() };
+        send(&mut app, Msg::Scanned(0, crash::scan("scan of a test".into(), || panic!("bad record"))));
+        assert!(matches!(&app.vols[0].scan, ScanState::Failed(e) if e == "internal error: bad record"));
+        app.rescan_volume(0);
+        assert!(app.vols[0].scan.busy());
     }
 
     #[test]

@@ -2230,6 +2230,34 @@ pub fn attach_console() {
     }
 }
 
+/// Shows an error in a message box and waits until it is closed: the way to
+/// tell something without a window or a console.
+pub fn error_box(title: &str, text: &str) {
+    #[cfg(windows)]
+    unsafe {
+        use windows::core::HSTRING;
+        use windows::Win32::UI::WindowsAndMessaging::{MessageBoxW, MB_ICONERROR, MB_SETFOREGROUND};
+        MessageBoxW(None, &HSTRING::from(text), &HSTRING::from(title), MB_ICONERROR | MB_SETFOREGROUND);
+    }
+    #[cfg(not(windows))]
+    {
+        eprintln!("{title}: {text}");
+    }
+}
+
+/// When the PC was started, in Unix seconds.
+pub fn up_since() -> Option<i64> {
+    #[cfg(windows)]
+    {
+        let up = unsafe { windows::Win32::System::SystemInformation::GetTickCount64() };
+        Some(now_secs() - (up / 1000) as i64)
+    }
+    #[cfg(not(windows))]
+    {
+        None
+    }
+}
+
 pub fn set_dark_titlebar(hwnd: isize, dark: bool) {
     #[cfg(windows)]
     unsafe {

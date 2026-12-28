@@ -398,10 +398,16 @@ impl StrataApp {
         let spawned = std::thread::Builder::new().name(format!("rescan-{vi}")).spawn(move || {
             // Docker's figures alongside the walk, for the toast to tell what a prune freed inside its disk
             let df = read_df.then(|| std::thread::spawn(platform::docker_df));
-            let work = std::panic::AssertUnwindSafe(|| if demo { (scan_demo(&t, &tg), Vec::new(), None) } else { scan_again(&tg, &disks, &prog, drive.as_deref()) });
+            let work = || {
+                let _job = crate::crash::job(format!("rescan of {}", tg.paths().join(", ")));
+                if demo {
+                    (scan_demo(&t, &tg), Vec::new(), None)
+                } else {
+                    scan_again(&tg, &disks, &prog, drive.as_deref())
+                }
+            };
             // a rescan that fails still answers, so the volume is free for the next one
-            let (parts, errors, drive) =
-                std::panic::catch_unwind(work).unwrap_or_else(|_| (Vec::new(), vec![(tg.paths().into_iter().next().unwrap_or_default(), "internal error".into())], None));
+            let (parts, errors, drive) = crate::crash::caught(work).unwrap_or_else(|why| (Vec::new(), vec![(tg.paths().into_iter().next().unwrap_or_default(), why)], None));
             let df = df.and_then(|h| h.join().ok().flatten());
             let _ = tx.send(Msg::Rescanned(vi, id, parts, errors, drive, df));
             ctx.request_repaint();
