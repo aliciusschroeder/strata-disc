@@ -821,6 +821,7 @@ impl StrataApp {
             env.games = self.games.clone();
             env.user = platform::user_name();
             env.user_sid = self.user_sid.clone();
+            env.windows = platform::running_windows();
             env.large_file = 1 << 30;
         }
         env.min_bytes = self.settings.min_insight_mb << 20;
