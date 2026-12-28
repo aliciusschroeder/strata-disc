@@ -107,9 +107,11 @@ check "a sign-out is no crash" "$(markers)" 0
 # ---- no window
 fresh
 DISPLAY=:96 start --demo
-check "without OpenGL a message box says so" "$(yes_no until_ok 30 env DISPLAY=:96 xdotool search --name '^Strata$')" yes
-check "and a report is saved" "$(field 'r["kind"]')" start
-sleep 1; DISPLAY=:96 shot no-window
+# the window that fails has the same title as the box, which comes after the report
+check "without OpenGL a report is saved" "$(until_ok 30 one_report; field 'r["kind"]')" start
+sleep 1
+check "and a message box says so" "$(yes_no until_ok 10 env DISPLAY=:96 xdotool search --name '^Strata$')" yes
+DISPLAY=:96 shot no-window
 DISPLAY=:96 xdotool search --name '^Strata$' windowfocus --sync key Return
 ended
 check "the start ends" "$?" 1
