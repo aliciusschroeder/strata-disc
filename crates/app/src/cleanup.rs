@@ -1443,6 +1443,11 @@ mod tests {
             assert_eq!(removed(&rep), vec![format!("C:\\{pk}\\Foo,version=1")]);
             assert_eq!(rep.freed, 8192);
         }
+        // a file kept in a folder whose contents go (the trace a running client still writes)
+        let mut e = entry(&t, "Temp", Clean::Contents, true);
+        e.keep = vec![t.resolve("Temp\\junk.tmp").unwrap()];
+        let rep = execute(&job(&t, vec![e], &[], true, None));
+        assert_eq!((removed(&rep), rep.freed), (vec!["C:\\Temp\\keepme".to_string()], 8192));
     }
 
     #[test]
