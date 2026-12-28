@@ -2,6 +2,8 @@
 
 ## [Unreleased]
 
+## [1.3.0] - 2026-12-28
+
 ### Added
 
 - The address bar can be edited: a click in the empty space after the path, or Ctrl+L, shows the whole path as text to copy or change. Enter or leaving the field goes to the path typed (a folder or file in this or another scanned drive; a path without a drive is taken from the drive shown), Esc puts it back. Ctrl+L does nothing while a dialog is open.
@@ -130,6 +132,7 @@ Initial release.
 - Command line: scan given folders, `--demo`, `--no-scan`, `--no-elevate`, `--bench`, `--bench-demo`.
 - CI, build and release workflows.
 
+[1.3.0]: https://github.com/aliciusschroeder/strata-disc/compare/v1.2.0...v1.3.0
 [1.2.0]: https://github.com/aliciusschroeder/strata-disc/compare/v1.1.0...v1.2.0
 [1.1.0]: https://github.com/aliciusschroeder/strata-disc/compare/v1.0.0...v1.1.0
 [1.0.0]: https://github.com/aliciusschroeder/strata-disc/releases/tag/v1.0.0
