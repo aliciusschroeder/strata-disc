@@ -5,6 +5,9 @@ use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::time::Instant;
 use strata_core::codec::HelperInfo;
+use strata_core::diag::Phases;
+#[cfg(windows)]
+use strata_core::diag::{Cause, Fallback, Step};
 use strata_core::insights::{Cmd, DockerDf, WslDistro};
 use strata_core::tree::{flags, ScanMethod, Tree, TreeBuilder, TreeInfo};
 use strata_core::walk::{self, Progress};
@@ -63,6 +66,19 @@ pub fn user_name() -> Option<String> {
     {
         std::env::var("USER").ok()
     }
+}
+
+/// Names of the people with an account on this PC, the current user first: the
+/// profile folder's name, the account's (they can differ), then every other profile.
+pub fn user_names() -> Vec<String> {
+    let mut out: Vec<String> = user_name().into_iter().collect();
+    #[cfg(windows)]
+    {
+        out.extend(std::env::var("USERNAME"));
+        let profiles = std::env::var_os("USERPROFILE").map(PathBuf::from).and_then(|p| std::fs::read_dir(p.parent()?).ok());
+        out.extend(profiles.into_iter().flatten().flatten().filter(|e| e.path().is_dir()).map(|e| e.file_name().to_string_lossy().into_owned()));
+    }
+    out
 }
 
 /// String SID of the current user, e.g. S-1-5-21-…-1001.
@@ -471,24 +487,21 @@ pub fn scan_drive(d: &Drive, elevated: bool, prog: &Progress) -> Result<Tree, St
     let builder: TreeBuilder = {
         let mut b: Option<TreeBuilder> = None;
         if d.fs.eq_ignore_ascii_case("NTFS") && elevated {
-            if let Ok(vol) = strata_core::win::WinVolume::open(d.letter) {
-                use strata_core::ntfs::VolumeReader;
-                let io = if vol.rotational() { 1 } else { 8 };
-                let parse = std::thread::available_parallelism().map(|n| n.get()).unwrap_or(4);
-                match strata_core::ntfs::scan(&vol, &name, prog, io, parse) {
-                    Ok(s) => {
-                        info.method = ScanMethod::Mft;
-                        info.records = s.records;
-                        info.bytes_read = s.bytes_read;
-                        info.serial = s.serial;
-                        b = Some(s.builder);
-                    }
-                    Err(e) => {
-                        if e.kind() == std::io::ErrorKind::Interrupted {
-                            return Err("cancelled".into());
-                        }
-                        prog.cancel.store(false, Ordering::Relaxed);
-                    }
+            match scan_mft(d.letter, &name, prog) {
+                Ok(s) => {
+                    info.method = ScanMethod::Mft;
+                    info.records = s.records;
+                    info.bytes_read = s.bytes_read;
+                    info.serial = s.serial;
+                    info.diag.mft = Some(s.counts);
+                    info.diag.phases = Phases { read: Some(s.read_ms), parse: Some(s.parse_ms), assemble: Some(s.assemble_ms) };
+                    b = Some(s.builder);
+                }
+                Err(e) if e.cancelled() => return Err("cancelled".into()),
+                Err(e) => {
+                    info.diag.fallback = Some(Fallback { step: e.step, cause: Cause::from(&e.error) });
+                    // the scan stops its own readers through the cancel flag
+                    prog.cancel.store(false, Ordering::Relaxed);
                 }
             }
         }
@@ -498,7 +511,10 @@ pub fn scan_drive(d: &Drive, elevated: bool, prog: &Progress) -> Result<Tree, St
                 prog.total.store(0, Ordering::Relaxed);
                 // server file ids on network drives are not unique enough to merge links
                 let be = walk::windows::WinFs::new(d.kind != DriveKind::Network);
-                walk::walk(&be, walk::windows::wide_path(&d.root), &name, true, prog, threads)
+                let t0 = Instant::now();
+                let b = walk::walk(&be, walk::windows::wide_path(&d.root), &name, true, prog, threads);
+                info.diag.phases.read = Some(ms_since(t0));
+                b
             }
         }
     };
@@ -506,18 +522,44 @@ pub fn scan_drive(d: &Drive, elevated: bool, prog: &Progress) -> Result<Tree, St
     let builder: TreeBuilder = {
         let _ = elevated;
         let be = walk::linux::LinuxFs::for_path(&d.root).map_err(|e| e.to_string())?;
-        walk::walk(&be, walk::linux::dir_path(&d.root), &name, false, prog, threads)
+        let b = walk::walk(&be, walk::linux::dir_path(&d.root), &name, false, prog, threads);
+        info.diag.phases.read = Some(ms_since(t0));
+        b
     };
     if prog.cancelled() {
         return Err("cancelled".into());
     }
     info.errors = prog.errors.load(Ordering::Relaxed);
-    let mut tree = builder.finalize(info);
-    tree.info.scan_ms = t0.elapsed().as_millis() as u64;
+    info.diag.unread = prog.take_unread(&d.root);
+    let mut tree = finalize_timed(builder, info);
+    tree.info.scan_ms = ms_since(t0);
     if tree.info.records == 0 {
         tree.info.records = tree.nodes.len() as u64;
     }
     Ok(finish_volume(tree, d.total, d.free))
+}
+
+/// Reads the file table of drive `letter`.
+#[cfg(windows)]
+fn scan_mft(letter: char, name: &str, prog: &Progress) -> Result<strata_core::ntfs::NtfsScan, strata_core::ntfs::ScanError> {
+    use strata_core::ntfs::{self, VolumeReader};
+    let vol = strata_core::win::WinVolume::open(letter).map_err(|error| ntfs::ScanError { step: Step::OpenVolume, error })?;
+    let io = if vol.rotational() { 1 } else { 8 };
+    let parse = std::thread::available_parallelism().map(|n| n.get()).unwrap_or(4);
+    ntfs::scan(&vol, name, prog, io, parse)
+}
+
+fn ms_since(t0: Instant) -> u64 {
+    t0.elapsed().as_millis() as u64
+}
+
+/// `b` as a tree; the time it takes joins the scan's assembling.
+fn finalize_timed(b: TreeBuilder, info: TreeInfo) -> Tree {
+    let t0 = Instant::now();
+    let mut t = b.finalize(info);
+    let p: &mut Phases = &mut t.info.diag.phases;
+    p.assemble = Some(p.assemble.unwrap_or(0) + ms_since(t0));
+    t
 }
 
 /// Scans an arbitrary folder with the directory walker.
@@ -528,7 +570,7 @@ pub fn scan_folder(path: &str, prog: &Progress) -> Result<Tree, String> {
     let t0 = Instant::now();
     let threads = walk::default_threads();
     let label = path.trim_end_matches(['\\', '/']).rsplit(['\\', '/']).next().unwrap_or(path).to_string();
-    let info = TreeInfo { label: label.clone(), root_path: path.to_string(), method: ScanMethod::Walk, scanned_at: now_secs(), linux: !cfg!(windows), ..Default::default() };
+    let mut info = TreeInfo { label: label.clone(), root_path: path.to_string(), method: ScanMethod::Walk, scanned_at: now_secs(), linux: !cfg!(windows), ..Default::default() };
     // file ids on network and WSL shares (\\server\…, \\wsl.localhost\…) are not
     // unique across the mounts below them, so files there are never merged as hard links
     #[cfg(windows)]
@@ -541,8 +583,11 @@ pub fn scan_folder(path: &str, prog: &Progress) -> Result<Tree, String> {
     if prog.cancelled() {
         return Err("cancelled".into());
     }
-    let mut t = b.finalize(info);
-    t.info.scan_ms = t0.elapsed().as_millis() as u64;
+    info.diag.phases.read = Some(ms_since(t0));
+    info.errors = prog.errors.load(Ordering::Relaxed);
+    info.diag.unread = prog.take_unread(path);
+    let mut t = finalize_timed(b, info);
+    t.info.scan_ms = ms_since(t0);
     t.info.records = t.nodes.len() as u64;
     Ok(t)
 }

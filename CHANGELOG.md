@@ -8,6 +8,7 @@
 - Explorer's right-click menu: Settings › Explorer adds "Analyze with Strata" to folders, to the background of an open folder, to drives and to virtual disk files (`.vhdx`, `.avhdx`, `.vmdk`) (`--register-shell` and `--unregister-shell` do the same from a script). The entries are written for the current user, without administrator rights. Windows 11 lists them under "Show more options", which Shift + right-click opens directly. When the program is moved, renamed or replaced by a newer download, the entries follow it the next time it starts; entries of another copy that still exists are left alone, and Settings offers to take them over.
 - Strata runs as one window per user: a start while it is running hands its folders, drives and disk images to that window, which opens each as a tab and comes to the front, also from minimized. Several folders selected in Explorer become several tabs; at most three scan at a time and a tab that waits says so. `--demo` stays a window of its own.
 - A drive named on the command line or sent from Explorer (`C:\`) opens the drive's own tab and is scanned as a drive (raw MFT when elevated, WSL disks, history) instead of a folder tab.
+- The diagnostics export says how each scan went: whether it is done, running, failed (with the error) or was not started; the step and error code that made an NTFS drive be walked instead of read from its MFT; the folders that could not be opened, counted per error code with up to three example paths each, also inside WSL; MFT records and names that could not be used; the time per phase; and the last history snapshot that could not be saved. The file has a `schema` number.
 
 ### Changed
 
@@ -15,6 +16,7 @@
 - "Restart as administrator" reopens the tabs that were scanned in the elevated window, with folders on mapped network drives given by their share, which the elevated window can reach.
 - Paths on the command line are completed against the folder Strata was started from.
 - A folder tab on a drive that is scanned already is taken from the drive's tree instead of being walked. With administrator rights, a folder on an NTFS drive (from Explorer's menu, the command line or Scan a folder) scans the whole drive from its MFT first and is taken from it, which is much faster than walking the folder; the folder's tab shows the drive's progress meanwhile, and cancelling it lets the drive's scan go on. F5 on such a folder scans the drive again. A folder the drive's scan does not find, and folders elsewhere, are walked as before.
+- The setting that replaces user names and account SIDs in reports, on by default, now covers the diagnostics export too: paths, cleanup runs, exclusions and error texts.
 
 ### Fixed
 

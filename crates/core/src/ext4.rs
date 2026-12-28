@@ -402,8 +402,8 @@ impl Backend for Ext<'_> {
     /// An inode number.
     type Dir = u32;
 
-    fn read_dir(&self, dir: &u32, entries: &mut Vec<Entry>, names: &mut Vec<u8>) -> bool {
-        self.list(*dir, entries, names).is_ok()
+    fn read_dir(&self, dir: &u32, entries: &mut Vec<Entry>, names: &mut Vec<u8>) -> io::Result<()> {
+        self.list(*dir, entries, names)
     }
 
     fn child(&self, _: &u32, _: &[u8], e: &Entry) -> u32 {

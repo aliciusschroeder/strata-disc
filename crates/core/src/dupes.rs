@@ -64,6 +64,8 @@ pub struct DupIndex {
     pub sets: Vec<DupSet>,
     /// copy node -> its set (the first one when a node is in two)
     pub of: FxHashMap<u32, u32>,
+    /// How long looking for them took.
+    pub ms: u64,
 }
 
 /// OS and app install locations: duplicates there are owned by installers.

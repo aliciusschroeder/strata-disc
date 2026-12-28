@@ -32,6 +32,9 @@ pub struct HelperInfo {
     pub files: u64,
     pub dirs: u64,
     pub errors: u64,
+    /// The folders `errors` counts, by error.
+    #[serde(default)]
+    pub unread: Vec<crate::diag::Unread>,
     pub nodes: u64,
     pub mounts: Vec<MountInfo>,
     pub homes: Vec<String>,

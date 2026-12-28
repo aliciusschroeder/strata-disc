@@ -65,6 +65,15 @@ pub fn run(args: &[String]) {
                     dt,
                     t.info.scan_ms
                 );
+                let diag = &t.info.diag;
+                let ms = |p: Option<u64>| p.map_or("-".to_string(), |ms| format!("{ms} ms"));
+                println!("  read {}, parse {}, assemble {}", ms(diag.phases.read), ms(diag.phases.parse), ms(diag.phases.assemble));
+                if let Some(f) = &diag.fallback {
+                    println!("  walked, as the file table could not be read ({:?}): {}", f.step, f.cause.message);
+                }
+                for u in &diag.unread {
+                    println!("  {} not opened: {}, e.g. {}", fmt::count_of(u.count, "folder", "folders"), u.cause.message, u.examples.join(", "));
+                }
                 let env = insights::Env {
                     now: fmt::now_minutes(),
                     min_bytes: 64 << 20,

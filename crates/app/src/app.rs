@@ -173,6 +173,8 @@ pub struct StrataApp {
     pub(crate) cleanlog: crate::cleanlog::History,
     /// Clean mode picked per insight item (see `insights::Item::mode`), keyed like `item_sel`; absent means 0, the item's own.
     pub(crate) item_mode: FxHashMap<(usize, u64, u32, u64), usize>,
+    /// The last history snapshot that could not be saved.
+    pub(crate) snapshot_error: Arc<parking_lot::Mutex<Option<crate::cleanlog::SnapshotError>>>,
     /// A report is being written (one at a time).
     pub(crate) report_busy: bool,
     /// Number of the latest rescan started (see `Volume::rescan`).
@@ -282,6 +284,7 @@ impl StrataApp {
             scope_cache: None,
             cleanlog: crate::cleanlog::History::new(opts.demo),
             item_mode: FxHashMap::default(),
+            snapshot_error: Default::default(),
             report_busy: false,
             rescan_seq: 0,
             rescan_offer: Vec::new(),
@@ -564,6 +567,8 @@ impl StrataApp {
                     method: t.info.method,
                     scanned_at: t.info.scanned_at,
                     linux: t.info.linux,
+                    // the counts are the drive's, the reason it was walked is the folder's too
+                    diag: strata_core::diag::ScanDiag { fallback: t.info.diag.fallback.clone(), ..Default::default() },
                     ..Default::default()
                 };
                 let mut sub = t.subtree(n, &name, info);
@@ -812,6 +817,7 @@ impl StrataApp {
             .name("dupes".into())
             .spawn(move || {
                 use strata_core::dupes;
+                let t0 = Instant::now();
                 let groups = dupes::size_groups(&tree, 32 << 20, 6000);
                 let folders = dupes::folder_groups(&tree, 32 << 20, 100_000);
                 let (files, dirs) = if demo {
@@ -819,7 +825,9 @@ impl StrataApp {
                 } else {
                     crate::cleanup::find_duplicates(&tree, &groups, &folders, &cancel)
                 };
-                let _ = tx.send(Msg::Dupes(i, gen, dupes::index(&tree, &files, &dirs)));
+                let mut idx = dupes::index(&tree, &files, &dirs);
+                idx.ms = t0.elapsed().as_millis() as u64;
+                let _ = tx.send(Msg::Dupes(i, gen, idx));
                 ctx.request_repaint();
             })
             .ok();
@@ -1014,6 +1022,7 @@ impl StrataApp {
             return;
         }
         let keep = self.settings.keep_history;
+        let (volume, error) = (self.vols[i].name.clone(), self.snapshot_error.clone());
         self.vols[i].growth_seq += 1;
         let seq = self.vols[i].growth_seq;
         let tx = self.tx.clone();
@@ -1029,7 +1038,9 @@ impl StrataApp {
                 g
             });
             let snap = history::take(&tree, &key, now, 32 << 20);
-            let _ = history::save(&base, &snap, keep);
+            if let Err(e) = history::save(&base, &snap, keep) {
+                *error.lock() = Some(crate::cleanlog::SnapshotError { at: now, volume, cause: (&e).into() });
+            }
             let _ = tx.send(Msg::Growth(i, growth, old, seq));
             ctx.request_repaint();
         });

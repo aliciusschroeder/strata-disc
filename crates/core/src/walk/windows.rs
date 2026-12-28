@@ -106,7 +106,7 @@ pub fn attr_flags(attr: u32, reparse_tag: u32) -> u32 {
 impl Backend for WinFs {
     type Dir = WidePath;
 
-    fn read_dir(&self, dir: &WidePath, entries: &mut Vec<Entry>, names: &mut Vec<u8>) -> bool {
+    fn read_dir(&self, dir: &WidePath, entries: &mut Vec<Entry>, names: &mut Vec<u8>) -> std::io::Result<()> {
         let h = unsafe {
             CreateFileW(
                 dir.as_ptr(),
@@ -119,7 +119,7 @@ impl Backend for WinFs {
             )
         };
         if h == INVALID_HANDLE_VALUE {
-            return false;
+            return Err(std::io::Error::last_os_error());
         }
         BUF.with(|b| {
             let mut buf = b.borrow_mut();
@@ -181,7 +181,7 @@ impl Backend for WinFs {
             }
         });
         unsafe { CloseHandle(h) };
-        true
+        Ok(())
     }
 
     fn child(&self, parent: &WidePath, name: &[u8], _: &Entry) -> WidePath {

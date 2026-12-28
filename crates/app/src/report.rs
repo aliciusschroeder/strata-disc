@@ -139,12 +139,7 @@ impl StrataApp {
             ReportScope::Folder(vi, _) | ReportScope::Drive(vi) => vec![vi],
             ReportScope::System => (0..self.vols.len()).filter(|&i| !self.vols[i].hidden).collect(),
         };
-        // the user running Strata first, so it becomes <user1>
-        let mut anon = Anon::new(self.settings.anonymize_reports);
-        let user = if self.demo { self.vols.iter().find_map(|v| v.env.user.clone()) } else { platform::user_name() };
-        if let Some(u) = user {
-            anon.learn(&u);
-        }
+        let mut anon = self.anon();
         let mut jobs = Vec::new();
         for vi in vis {
             let Some(t) = self.vols.get(vi).and_then(|v| v.tree.clone()).filter(|t| !t.is_empty()) else {
@@ -158,7 +153,6 @@ impl StrataApp {
             let mut env = self.analysis_env(vi);
             env.min_bytes = 1;
             env.excluded.clear();
-            anon.seed(&t);
             jobs.push((vi, t, env, scope));
         }
         if jobs.is_empty() && what != ReportScope::System {
@@ -210,6 +204,21 @@ impl StrataApp {
         }
     }
 
+    /// What replaces the names in files meant for others: it knows everyone with
+    /// a profile on this PC or on a scanned volume, the user running Strata
+    /// first, who becomes <user1>.
+    pub(crate) fn anon(&self) -> Anon {
+        let mut anon = Anon::new(self.settings.anonymize_reports);
+        let users = if self.demo { self.vols.iter().filter_map(|v| v.env.user.clone()).collect() } else { platform::user_names() };
+        for u in users {
+            anon.learn(&u);
+        }
+        for t in self.vols.iter().filter_map(|v| v.tree.as_ref()) {
+            anon.seed(t);
+        }
+        anon
+    }
+
     /// A report finished: the spinner goes, the file is shown or the error said.
     pub(crate) fn report_done(&mut self, title: &str, r: Result<PathBuf, String>) {
         self.report_busy = false;
@@ -222,9 +231,11 @@ impl StrataApp {
 
     /// The machine around the scans: Windows, volumes, WSL, Docker, the rules
     /// Strata has and where tool caches were moved to.
-    fn system_json(&self, anon: &mut Anon) -> serde_json::Value {
+    pub(crate) fn system_json(&self, anon: &mut Anon) -> serde_json::Value {
         let distros: Vec<WslDistro> = self.distros.iter().map(|d| WslDistro { vhdx: anon.path(&d.vhdx), ..d.clone() }).collect();
         // the host's variables say nothing about the demo machine
+        let mut volumes = serde_json::Value::Array(self.volumes_json());
+        anon.json(&mut volumes, cleanlog::OWN_WORDS);
         let cache_env = if self.demo { serde_json::Map::new() } else { cache_env(|k| std::env::var(k).ok(), anon) };
         serde_json::json!({
             "os": cleanlog::os_info(),
@@ -233,7 +244,7 @@ impl StrataApp {
             "ram": self.ram,
             "threads": std::thread::available_parallelism().map_or(1, |n| n.get()),
             "data_dir": anon.path(&platform::data_dir().to_string_lossy()),
-            "volumes": self.volumes_json(&mut |s| anon.path(s)),
+            "volumes": volumes,
             "wsl_distros": distros,
             "docker": self.docker,
             "steam_games": self.games.len(),
