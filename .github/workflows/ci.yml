@@ -78,9 +78,13 @@ jobs:
       - uses: actions/checkout@v7
       - uses: dtolnay/rust-toolchain@stable
         with:
-          # the target that is released
-          targets: x86_64-pc-windows-gnu
+          # The target that is released. The host has to match: on an MSVC host the build
+          # script makes a resource file that the mingw linker cannot read
+          toolchain: stable-x86_64-pc-windows-gnu
       - uses: Swatinem/rust-cache@v2
+        with:
+          # a failed test leaves a good build behind
+          cache-on-failure: true
       - run: mkdir -p target && head -c 2048 /dev/zero > "$STRATA_WSL_HELPER"
         shell: bash
       # --lib --bins: the core examples build on Linux only
