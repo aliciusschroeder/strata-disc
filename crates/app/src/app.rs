@@ -34,6 +34,8 @@ pub enum Msg {
     Treemap(TmKey, Rendered),
     Search(u64, Vec<(usize, Results)>),
     Cleaned(CleanReport),
+    /// How the commands in a cleanup's terminal window stand: (run id, window, what is known).
+    Window(String, usize, crate::cmdrun::Seen),
     Distros(Vec<WslDistro>),
     Docker(Option<DockerDf>),
     Games(Vec<insights::Game>),
@@ -74,8 +76,8 @@ pub enum Act {
     ScanWsl(String),
     Clean(CleanPlan),
     /// Asks before running an insight's command: (title, command, the places it
-    /// works on, offered for a rescan once it ran).
-    RunCmd(String, Cmd, Vec<String>),
+    /// works on, scanned again once it ran, the id and safety level of the insight).
+    RunCmd(String, Cmd, Vec<String>, Option<(String, Safety)>),
     Copy(String),
     Explorer(String),
     Open(String),
@@ -180,6 +182,11 @@ pub struct StrataApp {
     /// Places a cleanup's commands work on, offered for a rescan in the status
     /// bar once its dialog is closed: (volume, path).
     pub(crate) rescan_offer: Vec<(usize, String)>,
+    /// Runs whose commands still run in their windows (see `follow`).
+    pub(crate) follows: Vec<crate::follow::Follow>,
+    /// Places their commands are through with, waiting for their volume to be
+    /// free: scanned again by themselves.
+    pub(crate) measures: Vec<(usize, crate::follow::Measure)>,
     /// Starts hand the places they were asked to scan to this instance through it.
     pub(crate) instance: Option<crate::instance::Instance>,
     flags: Vec<String>,
@@ -285,6 +292,8 @@ impl StrataApp {
             report_busy: false,
             rescan_seq: 0,
             rescan_offer: Vec::new(),
+            follows: Vec::new(),
+            measures: Vec::new(),
             instance: opts.instance,
             flags: opts.flags,
             shell_menu: None,
@@ -874,7 +883,12 @@ impl StrataApp {
         v.queue.clear();
         if let Some(r) = v.rescan.take() {
             r.prog.cancel.store(true, Ordering::Relaxed);
+            // (what the commands of a cleanup freed is measured all the same)
+            if let Some(m) = r.measure {
+                self.measure(i, m);
+            }
         }
+        let v = &mut self.vols[i];
         v.dupes_cancel.store(true, Ordering::Relaxed);
         self.forget_ids(i);
         let v = &mut self.vols[i];
@@ -1076,7 +1090,7 @@ impl StrataApp {
     // ------------------------------------------------------------------
     // Messages
 
-    fn process_msgs(&mut self) {
+    pub(crate) fn process_msgs(&mut self) {
         while let Ok(m) = self.rx.try_recv() {
             match m {
                 Msg::Scanned(i, r) => {
@@ -1202,7 +1216,10 @@ impl StrataApp {
                         if !spliced.is_empty() {
                             let docker = self.vols[i].rescan_docker.take();
                             let (text, good) = crate::rescan::rescan_summary(&spliced, docker.as_ref());
-                            self.toast_for(text, good, 9.0);
+                            // (what a cleanup's commands freed was told as measured around them)
+                            if !std::mem::take(&mut self.vols[i].rescan_told) || !good {
+                                self.toast_for(text, good, 9.0);
+                            }
                         }
                     }
                     let v = &self.vols[i];
@@ -1362,6 +1379,7 @@ impl StrataApp {
                     self.search.hl_gen += 1;
                 }
                 Msg::Cleaned(rep) => self.finish_clean(rep),
+                Msg::Window(run, no, seen) => self.window_news(&run, no, seen),
                 Msg::Distros(d) => {
                     self.distros = d;
                     self.distros_known = true;
@@ -1703,7 +1721,11 @@ impl StrataApp {
                 }
                 Act::Rescan(i) => self.rescan_volume(i),
                 Act::RescanItems(i, paths) => self.rescan_items(i, paths),
-                Act::CancelRescan(i) => self.cancel_rescan(i),
+                Act::CancelRescan(i) => {
+                    if let Some(m) = self.cancel_rescan(i) {
+                        self.offer_measure(i, m);
+                    }
+                }
                 Act::Cancel(i) => {
                     // a folder waiting for its drive lets the drive's scan go on
                     if self.stop_waiting(i) {
@@ -1714,9 +1736,13 @@ impl StrataApp {
                 }
                 Act::ScanWsl(d) => self.start_wsl_scan(d),
                 Act::Clean(plan) => self.open_plan(plan),
-                Act::RunCmd(title, c, places) => {
+                Act::RunCmd(title, c, places, insight) => {
                     let mut e = self.entry_for(self.cur, &Tree::default(), u32::MAX, 0, title.clone(), Clean::Command, Some(c.clone()), c.admin);
                     e.path = String::new();
+                    if let Some((id, safety)) = insight {
+                        e.group = title.clone();
+                        e.origin = Origin { insight: id, safety: Some(safety), ..Default::default() };
+                    }
                     let mut plan = CleanPlan::new(title, PlanKind::Command, vec![e], false);
                     plan.rescan = places.into_iter().filter_map(|p| Some((self.vol_holding(&p)?, p))).collect();
                     self.open_plan(plan);
@@ -2123,7 +2149,23 @@ impl StrataApp {
     pub(crate) fn entry_for(&self, vi: usize, t: &Tree, n: u32, bytes: u64, label: String, mode: Clean, cmd: Option<Cmd>, admin: bool) -> CleanEntry {
         let (linux, path) =
             if (n as usize) < t.nodes.len() { (t.graft_of(n).map(|g| (g.distro.clone(), t.linux_path(n).unwrap_or_default())), t.path(n)) } else { (None, String::new()) };
-        CleanEntry { vol: vi, node: n, path, linux, bytes, label, mode, cmd, admin, group: String::new(), on: true, danger: None, keep: Vec::new(), dup: None }
+        CleanEntry {
+            vol: vi,
+            node: n,
+            path,
+            linux,
+            bytes,
+            label,
+            mode,
+            cmd,
+            admin,
+            group: String::new(),
+            origin: Default::default(),
+            on: true,
+            danger: None,
+            keep: Vec::new(),
+            dup: None,
+        }
     }
 
     /// The account whose Recycle Bin is "yours" on volume `vi` (the demo has its own).
@@ -2189,6 +2231,7 @@ impl StrataApp {
         let disks: Vec<String> = self.protected_disks().into_iter().map(|d| d.0).collect();
         let user_sid = self.sid_for(self.cur);
         let log = self.plan.as_ref().map(|p| self.run_log(p)).unwrap_or_default();
+        let places = self.plan.as_ref().map(|p| self.command_places(p)).unwrap_or_default();
         let Some(plan) = self.plan.as_mut() else {
             return;
         };
@@ -2200,7 +2243,10 @@ impl StrataApp {
         // a rescan running now could put back what this deletes: it stops
         let stop: Vec<usize> = (0..self.vols.len()).filter(|&vi| self.vols[vi].rescan.is_some() && self.cleaning(vi)).collect();
         for vi in stop {
-            self.cancel_rescan(vi);
+            if let Some(m) = self.cancel_rescan(vi) {
+                // goes on once the cleanup is done
+                self.measure(vi, m);
+            }
             self.toast(format!("Rescan of {} stopped for the cleanup", self.vols[vi].name), false);
         }
         let Some(plan) = self.plan.as_mut() else {
@@ -2220,6 +2266,7 @@ impl StrataApp {
             now: if self.demo { strata_core::demo::NOW } else { now_min() },
             demo: self.demo,
             progress,
+            places,
             log,
         };
         let tx = self.tx.clone();
@@ -2236,7 +2283,9 @@ impl StrataApp {
     }
 
     fn finish_clean(&mut self, mut rep: CleanReport) {
-        self.cleanlog.add(std::mem::take(&mut rep.run));
+        let run = std::mem::take(&mut rep.run);
+        let windows = std::mem::take(&mut rep.windows);
+        self.cleanlog.add(run.clone());
         let mut per_vol: FxHashMap<usize, Vec<(u32, String, Dest)>> = FxHashMap::default();
         for r in &rep.removed {
             per_vol.entry(r.vol).or_default().push((r.node, r.path.clone(), r.dest));
@@ -2257,8 +2306,12 @@ impl StrataApp {
             self.vols[vi].queue.push_back(Mutation::Clean { removed, gen, sid, free });
             self.pump(vi);
         }
+        // what cannot be followed is offered for a rescan by hand
         let rescan = self.plan.as_ref().map(|p| self.rescan_after(p, &rep)).unwrap_or_default();
+        let rescan = self.not_followed(rescan, &run, &windows);
+        self.follow_run(&run, windows);
         if let Some(p) = self.plan.as_mut() {
+            p.run = run.id;
             p.running = false;
             p.done = Some(rep.clone());
             p.rescan = rescan;
@@ -2746,6 +2799,10 @@ impl StrataApp {
                 text.push_str(&format!("  ·  WSL {name}: {} files, {:.0} s", fmt::count(prog.files.load(Ordering::Relaxed)), started.elapsed().as_secs_f64()));
             }
         }
+        match self.commands_running() {
+            0 => {}
+            n => text.push_str(&format!("  ·  {} running in a terminal", fmt::count_of(n as u64, "command", "commands"))),
+        }
         // last, with a cross after it that stops it
         let rescanning = self.vol().and_then(|v| v.rescan.as_ref());
         if let Some(r) = rescanning {
@@ -3069,6 +3126,7 @@ impl eframe::App for StrataApp {
         self.hover_node = None;
         self.track_window(&ctx);
         self.process_msgs();
+        self.pump_measures();
         self.check_theme(&ctx);
         if self.search.dirty && ctx.input(|i| i.time) - self.search.last_change > 0.12 {
             self.search.dirty = false;
@@ -3147,11 +3205,15 @@ impl eframe::App for StrataApp {
             let until = Instant::now() + std::time::Duration::from_secs(2);
             let mut reported = false;
             while let Ok(m) = self.rx.recv_deadline(until) {
-                if let Msg::Cleaned(mut rep) = m {
-                    rep.run.closed = true;
-                    self.cleanlog.add(rep.run);
-                    reported = true;
-                    break;
+                match m {
+                    Msg::Cleaned(mut rep) => {
+                        rep.run.closed = true;
+                        self.cleanlog.add(rep.run);
+                        reported = true;
+                        break;
+                    }
+                    Msg::Window(run, _, seen) => self.cleanlog.update(&run, |r| r.take(&seen)),
+                    _ => {}
                 }
             }
             if !reported {
@@ -3161,6 +3223,12 @@ impl eframe::App for StrataApp {
                 log.version = env!("CARGO_PKG_VERSION").into();
                 log.errors.push(crate::cleanlog::ErrRec::new("cleanup", "Strata was closed while this cleanup ran; what it removed is not known (rescan to see)"));
                 self.cleanlog.add(log);
+            }
+        }
+        // commands that ended just now; how those still running end stays unknown
+        while let Ok(m) = self.rx.try_recv() {
+            if let Msg::Window(run, _, seen) = m {
+                self.cleanlog.update(&run, |r| r.take(&seen));
             }
         }
         // runs still being written get two seconds of their own

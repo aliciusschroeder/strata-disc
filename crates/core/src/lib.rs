@@ -1,3 +1,4 @@
+pub mod cmdscript;
 pub mod codec;
 pub mod demo;
 pub mod dupes;

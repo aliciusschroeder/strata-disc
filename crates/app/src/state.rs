@@ -248,6 +248,8 @@ pub struct Volume {
     /// Docker's data disk by name, and what Docker could reclaim before and
     /// after the rescan whose splice is on its way: its toast tells it.
     pub rescan_docker: Option<(String, u64, u64)>,
+    /// The latest rescan's effect was told already, measured around the commands.
+    pub rescan_told: bool,
     /// The insights shown before the tree was replaced, kept up (dimmed) until the new tree's arrive.
     pub stale: Option<Stale>,
 }
@@ -273,6 +275,8 @@ pub struct RescanJob {
     pub started: Instant,
     /// Docker Desktop's data disk is among the places (its name): Docker's figures follow.
     pub docker: Option<String>,
+    /// Started by itself for the commands of a cleanup: what it finds goes to their record.
+    pub measure: Option<crate::follow::Measure>,
 }
 
 /// What a rescan found at some places of one volume, in one fresh tree.
@@ -343,6 +347,7 @@ impl Volume {
             rescan_wsl: false,
             rescan: None,
             rescan_docker: None,
+            rescan_told: false,
             stale: None,
         }
     }
@@ -524,6 +529,7 @@ pub struct CleanEntry {
     pub admin: bool,
     /// Insight the entry came from (empty for manual deletes).
     pub group: String,
+    pub origin: Origin,
     /// Ticked in the confirmation dialog.
     pub on: bool,
     /// Why deleting this is dangerous (system folder, WSL disk…).
@@ -546,6 +552,18 @@ impl CleanEntry {
     pub fn tick(&mut self, on: bool) {
         self.on = on && !self.dup.as_ref().is_some_and(|d| d.keep);
     }
+}
+
+/// Why an entry is in a cleanup plan, for the history.
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct Origin {
+    /// Id and safety level of the insight, and the rule that found the item
+    /// (empty for what the analysis finds by itself, and for manual deletes).
+    pub insight: String,
+    pub safety: Option<strata_core::insights::Safety>,
+    pub rule: String,
+    /// The analysis suggests it: ticked without the user's doing.
+    pub suggested: bool,
 }
 
 /// One copy of a duplicate set in a cleanup plan.
@@ -667,6 +685,8 @@ pub struct CleanPlan {
     /// Places the plan's commands work on, by (volume, path): offered for a
     /// rescan once they ran (see `StrataApp::rescan_after`).
     pub rescan: Vec<(usize, String)>,
+    /// Its record in the history, once it ran.
+    pub run: String,
 }
 
 impl CleanPlan {
@@ -684,6 +704,7 @@ impl CleanPlan {
             keep: FxHashMap::default(),
             progress: None,
             rescan: Vec::new(),
+            run: String::new(),
         }
     }
 }
@@ -737,6 +758,8 @@ pub struct CleanReport {
     pub ms: u64,
     /// The full record for the cleanup history.
     pub run: crate::cleanlog::Run,
+    /// The windows its commands run in, to follow.
+    pub windows: Vec<Arc<crate::cmdrun::Window>>,
 }
 
 impl CleanReport {
@@ -944,6 +967,7 @@ mod tests {
             cmd: None,
             admin: false,
             group: String::new(),
+            origin: Default::default(),
             on,
             danger: None,
             keep: Vec::new(),

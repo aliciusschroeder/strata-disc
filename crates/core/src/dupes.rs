@@ -759,6 +759,7 @@ fn set_item(t: &Tree, s: &DupSet, env: &Env) -> Option<Item> {
         alts: Vec::new(),
         keep: Vec::new(),
         copies,
+        rule: String::new(),
     })
 }
 
