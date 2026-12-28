@@ -65,6 +65,28 @@ pub fn user_name() -> Option<String> {
     }
 }
 
+/// The Windows this runs on: its folder and its build with the update revision.
+pub fn running_windows() -> Option<strata_core::insights::RunningWindows> {
+    #[cfg(windows)]
+    {
+        let dir = std::env::var("SystemRoot").or_else(|_| std::env::var("WINDIR")).ok()?;
+        let (build, ubr) = os_build();
+        Some(strata_core::insights::RunningWindows { dir, build: build?.trim().parse().ok()?, ubr: ubr? })
+    }
+    #[cfg(not(windows))]
+    {
+        None
+    }
+}
+
+/// Build number and update revision ("26300", 9711), from the registry.
+#[cfg(windows)]
+pub fn os_build() -> (Option<String>, Option<u32>) {
+    use windows::Win32::System::Registry::HKEY_LOCAL_MACHINE;
+    let key = "SOFTWARE\\Microsoft\\Windows NT\\CurrentVersion";
+    (win::reg_string_in(HKEY_LOCAL_MACHINE, key, "CurrentBuild"), win::reg_dword_in(HKEY_LOCAL_MACHINE, key, "UBR"))
+}
+
 /// String SID of the current user, e.g. S-1-5-21-…-1001.
 pub fn user_sid() -> Option<String> {
     #[cfg(windows)]
@@ -132,17 +154,24 @@ mod win {
     pub const CREATE_NO_WINDOW: u32 = 0x0800_0000;
 
     pub fn reg_dword(path: &str, value: &str) -> Option<u32> {
-        let mut data = 0u32;
-        let mut len = 4u32;
-        let r =
-            unsafe { RegGetValueW(HKEY_CURRENT_USER, &HSTRING::from(path), &HSTRING::from(value), RRF_RT_REG_DWORD, None, Some(&mut data as *mut u32 as *mut _), Some(&mut len)) };
-        r.is_ok().then_some(data)
+        reg_dword_in(HKEY_CURRENT_USER, path, value)
     }
 
     pub fn reg_string(path: &str, value: &str) -> Option<String> {
+        reg_string_in(HKEY_CURRENT_USER, path, value)
+    }
+
+    pub fn reg_dword_in(root: HKEY, path: &str, value: &str) -> Option<u32> {
+        let mut data = 0u32;
+        let mut len = 4u32;
+        let r = unsafe { RegGetValueW(root, &HSTRING::from(path), &HSTRING::from(value), RRF_RT_REG_DWORD, None, Some(&mut data as *mut u32 as *mut _), Some(&mut len)) };
+        r.is_ok().then_some(data)
+    }
+
+    pub fn reg_string_in(root: HKEY, path: &str, value: &str) -> Option<String> {
         let mut buf = vec![0u16; 1024];
         let mut len = (buf.len() * 2) as u32;
-        let r = unsafe { RegGetValueW(HKEY_CURRENT_USER, &HSTRING::from(path), &HSTRING::from(value), RRF_RT_REG_SZ, None, Some(buf.as_mut_ptr() as *mut _), Some(&mut len)) };
+        let r = unsafe { RegGetValueW(root, &HSTRING::from(path), &HSTRING::from(value), RRF_RT_REG_SZ, None, Some(buf.as_mut_ptr() as *mut _), Some(&mut len)) };
         if r.is_err() {
             return None;
         }

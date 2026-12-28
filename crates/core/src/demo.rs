@@ -175,6 +175,20 @@ fn win_tree(seed: u64) -> (Tree, u32, u32) {
         let d = s.dir(sd, &format!("{hx:032x}"));
         s.many(d, 8, &["cab", "psf", "msu"], 10 * MB, 160 * MB, (15, 60));
     }
+    // one installed cumulative update with the checkpoint it builds on, one waiting for a restart
+    for (hash, kbs, versions, mb, age) in [
+        ("42b16667ca4781c7", &["KB5065426", "KB5043080"][..], &["26100.6584.1.12", "26100.1742.1.10"][..], 2900, 3),
+        ("c54b01c4ed09cbab", &["KB5065789"], &["26100.6725.1.9"], 610, 0),
+    ] {
+        let d = s.dir(sd, hash);
+        for kb in kbs {
+            s.fl(d, &format!("Windows11.0-{kb}-x64.mumx.esd"), mb / kbs.len() as u64 * MB, age, 0);
+        }
+        for v in versions {
+            let x = s.path(d, &format!("Package_for_RollupFix~~amd64~~{v}\\$dpx$.tmp"));
+            s.fl(x, "job.xml", 40 * MB, age, 0);
+        }
+    }
     let wtemp = s.dir(win, "Temp");
     s.many(wtemp, 200, &["tmp", "log", "etl"], 10 * 1024, 30 * MB, (0, 200));
     let lkr = s.dir(win, "LiveKernelReports");
@@ -834,6 +848,7 @@ pub fn build(seed: u64) -> (Tree, Env) {
         min_bytes: 64 * MB,
         user: Some("sam".into()),
         user_sid: Some("S-1-5-21-3623811015-3361044348-30300820-1001".into()),
+        windows: Some(crate::insights::RunningWindows { dir: "C:\\Windows".into(), build: 26100, ubr: 6584 }),
         excluded: vec![],
         large_file: GB,
         wsl_cards: Default::default(),

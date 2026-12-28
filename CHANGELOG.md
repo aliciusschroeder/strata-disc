@@ -8,6 +8,7 @@
 - Explorer's right-click menu: Settings › Explorer adds "Analyze with Strata" to folders, to the background of an open folder, to drives and to virtual disk files (`.vhdx`, `.avhdx`, `.vmdk`) (`--register-shell` and `--unregister-shell` do the same from a script). The entries are written for the current user, without administrator rights. Windows 11 lists them under "Show more options", which Shift + right-click opens directly. When the program is moved, renamed or replaced by a newer download, the entries follow it the next time it starts; entries of another copy that still exists are left alone, and Settings offers to take them over.
 - Strata runs as one window per user: a start while it is running hands its folders, drives and disk images to that window, which opens each as a tab and comes to the front, also from minimized. Several folders selected in Explorer become several tabs; at most three scan at a time and a tab that waits says so. `--demo` stays a window of its own.
 - A drive named on the command line or sent from Explorer (`C:\`) opens the drive's own tab and is scanned as a drive (raw MFT when elevated, WSL disks, history) instead of a folder tab.
+- Windows Update downloads: cumulative updates that are already installed are listed on their own ("Installed update 26100.9711", with its KB numbers), told by comparing their build with the running Windows. An unpacked one that waits to be installed is kept when the download folder is cleaned.
 
 ### Changed
 
@@ -18,6 +19,7 @@
 
 ### Fixed
 
+- A folder tab opened on the Windows folder or a folder inside it (`C:\Windows\SoftwareDistribution`) shows the insights a scan of the drive finds there; it showed none.
 - A drive passed in quotes (`strata "C:\"`, as Explorer writes it) was read as `C:"` and not found.
 - With many folder tabs, the tab on screen no longer runs under the search box: the tabs before it move into the "…" menu.
 
