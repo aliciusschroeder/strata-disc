@@ -11,6 +11,8 @@
 
 - Crash reports: an internal error, a window that cannot be created and a run that ended without closing (a crash in a driver, a kill) each leave a `strata-crash-<date>.json` in `%LOCALAPPDATA%\Strata`: the message, where in the source, the backtrace, the version, the Windows build, and what was running and happened before. Nothing is sent. The next start offers the report once, with "Show report" and "Dismiss". User names and account SIDs are replaced as in the other reports, also inside the message. Releases come with their debug symbols, which `tools/symbolize.py` resolves a report's backtrace with.
 - `--crash-test=WHERE` forces an internal error, to see a report.
+- Size check: every scan of a drive compares what it counted with what Windows reports as used, before and after the scan. The diagnostics export and the reports list the signed difference for each drive in bytes and percent, how much of it reserved storage, a change of free space during the scan and orphaned files account for, the shadow copies, the number of unreadable folders, and what is left without a cause (`size_check`). A figure that could not be read is `null` and named with the reason.
+- When a scan counts clearly too much (more than 256 MB and more than 1% of the used space, the limits "Unaccounted space" has), the status bar says so, with the possible causes on hover.
 
 ### Changed
 
@@ -24,6 +26,9 @@
 - An internal error in the insights, the search, the treemap or the figures of the Details and Types tabs ended Strata without a word. It now ends that work only, and Strata says so.
 - A scan or duplicate search that hit an internal error left its drive on "Scanning" or busy for good, with F5 ignored. The scan now ends as failed, with the reason, and F5 scans again.
 - Without a working OpenGL driver Strata did not start and said nothing. A message box now gives the reason and the report's path.
+- F5 used the free space a drive had when Strata started, so after a large download or delete "Free space", "Unaccounted space", the drive's tab and the growth card were wrong until a restart. Size and free space are read again with every scan.
+- When a drive's free space could not be read after a cleanup or a rescan of single items, it was taken as 0; the last known value stays now.
+- The exports gave a scanned folder a size and free space of 0; both are `null` now.
 - A drive passed in quotes (`strata "C:\"`, as Explorer writes it) was read as `C:"` and not found.
 - With many folder tabs, the tab on screen no longer runs under the search box: the tabs before it move into the "…" menu.
 

@@ -886,6 +886,10 @@ impl StrataApp {
         }
         let v = &mut self.vols[i];
         v.last_scan_ms = tree.info.scan_ms;
+        // the size and free space read with the scan, for the tab
+        if let (Some(d), Some(s)) = (v.drive.as_mut(), tree.info.check.as_ref().and_then(|c| c.after.or(c.before))) {
+            (d.total, d.free) = (s.total, s.free);
+        }
         match v.tree.take() {
             // keep the view where it was: by path, and inside WSL once the interiors are back
             Some(old) => {
@@ -2356,12 +2360,10 @@ impl StrataApp {
             let gen = rep.gens.get(&vi).copied().unwrap_or(u64::MAX);
             // the volume's real free space after deleting
             let mut free = None;
-            #[cfg(windows)]
             if let Some(d) = self.vols[vi].drive.as_mut() {
-                if let Some(info) = strata_core::win::volume_info(&d.root) {
-                    d.free = info.free;
-                    d.total = info.total;
-                    free = Some(info.free);
+                if let Some(now) = platform::disk_space(&d.root) {
+                    (d.total, d.free) = (now.total, now.free);
+                    free = Some(now.free);
                 }
             }
             let sid = self.sid_for(vi);
@@ -2891,11 +2893,21 @@ impl StrataApp {
         if resp.sense.senses_click() && resp.on_hover_cursor(egui::CursorIcon::PointingHand).clicked() {
             self.acts.push(Act::RestartAdmin);
         }
-        // insights hidden on a narrow window: say what is waiting there
         let mut left_end = self.rescan_offer_ui(ui, rect, r.min.x - 16.0);
         if !self.rescan_offer.is_empty() {
             left_end -= 12.0;
         }
+        // more counted than is used: the opposite of the "Unaccounted space" row, which a tree cannot hold
+        let check = self.vol().filter(|v| !v.scan.busy()).and_then(|v| v.tree.as_ref()?.info.check.as_ref());
+        if let Some((more, note)) = check.and_then(|c| Some((c.surplus()?, c.surplus_note()?))) {
+            let g = ui.fonts_mut(|f| f.layout_no_wrap(format!("{} counted too much", fmt::size(more)), font(12.0), Color32::PLACEHOLDER));
+            let nr = Rect::from_min_size(pos2(left_end - g.size().x - 20.0, rect.min.y + 3.0), vec2(g.size().x + 20.0, 20.0));
+            icons::paint(&p, Rect::from_min_size(pos2(nr.min.x, nr.center().y - 7.0), vec2(14.0, 14.0)), Icon::Warning, pal.review);
+            p.galley(pos2(nr.min.x + 20.0, nr.center().y - g.size().y / 2.0), g, pal.review);
+            ui.interact(nr, ui.scope_id().with("surplus"), Sense::hover()).on_hover_text(note);
+            left_end = nr.min.x - 12.0;
+        }
+        // insights hidden on a narrow window: say what is waiting there
         if !self.side_visible(ui.ctx()) {
             let ready = self.ready_bytes(self.cur);
             if ready > 0 {
@@ -3330,6 +3342,43 @@ mod tests {
         apply_batch(&mut t, vec![clean(old), sxs_rescanned(&t0)], 3);
         assert!(t.resolve(&path).is_none());
         assert_eq!(t.used(), alone.used());
+    }
+
+    #[test]
+    fn every_scan_of_a_drive_reads_its_free_space_again() {
+        let cc = eframe::CreationContext::_new_kittest(egui::Context::default());
+        let mut app = StrataApp::new(&cc, Opts { demo: true, no_autoscan: true, ..Default::default() });
+        let dir = std::env::temp_dir().join(format!("strata-space-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(dir.join("a.bin"), vec![1u8; 100_000]).unwrap();
+        let root = dir.to_string_lossy().into_owned();
+        // a drive listed with figures that no longer hold
+        let dr = platform::Drive { letter: 'X', root: root.clone(), label: String::new(), fs: "test".into(), total: 5, free: 3, kind: DriveKind::Fixed, serial: 0 };
+        let t = platform::scan_drive(&dr, false, &Progress::default()).unwrap();
+        let c = t.info.check.clone().unwrap();
+        let (before, after) = (c.before.unwrap(), c.after.unwrap());
+        assert!(before.total == after.total && after.total > 5 && c.counted >= 100_000 && !c.elevated);
+        assert_eq!((t.info.total_bytes, t.info.free_bytes), (after.total, after.free));
+        // the tab takes them over
+        app.vols.push(Volume::new("X:".into(), String::new(), Some(dr), VolKind::Drive, root.clone()));
+        let i = app.vols.len() - 1;
+        app.install_tree(i, t, false);
+        let d = app.vols[i].drive.as_ref().unwrap();
+        assert_eq!((d.total, d.free), (after.total, after.free));
+        // the export compares drives; a folder has no used space of its own
+        let sub = dir.join("sub").to_string_lossy().into_owned();
+        std::fs::create_dir_all(&sub).unwrap();
+        let f = app.open_tab(&sub).unwrap();
+        let t = platform::scan_folder(&sub, &Progress::default()).unwrap();
+        app.install_tree(f, t, false);
+        let js = app.volumes_json(&mut |s| s.to_string());
+        assert_eq!(js[i]["size_check"]["difference"].as_i64(), Some(c.counted as i64 - after.used() as i64));
+        assert_eq!(js[i]["size_check"]["scan_method"], "Walk");
+        assert!(js[f].get("size_check").is_none() && js[f]["total"].is_null() && js[f]["free"].is_null(), "{}", js[f]);
+        // the demo's drive: 9 GB missing, 7 of them reserved
+        let demo = &js[0]["size_check"];
+        assert_eq!((demo["difference"].as_i64(), demo["unexplained"].as_i64()), (Some(-(9i64 << 30)), Some(-(2i64 << 30))));
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]
